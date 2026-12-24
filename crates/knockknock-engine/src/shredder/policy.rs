@@ -379,6 +379,45 @@ impl ProtectedLocations {
         fold_case: bool,
         protect_system_files: bool,
     ) -> Result<Place, FailureReason> {
+        self.check_item_with(
+            place,
+            identity,
+            reported,
+            fold_case,
+            protect_system_files,
+            false,
+        )
+    }
+
+    /// A child met inside the selection. A mount point there is refused
+    /// whatever the setting: only a selected root may be a mount root.
+    pub(crate) fn check_child(
+        &self,
+        place: Place,
+        identity: Identity,
+        reported: &Path,
+        fold_case: bool,
+        protect_system_files: bool,
+    ) -> Result<Place, FailureReason> {
+        self.check_item_with(
+            place,
+            identity,
+            reported,
+            fold_case,
+            protect_system_files,
+            true,
+        )
+    }
+
+    fn check_item_with(
+        &self,
+        place: Place,
+        identity: Identity,
+        reported: &Path,
+        fold_case: bool,
+        protect_system_files: bool,
+        inside: bool,
+    ) -> Result<Place, FailureReason> {
         let marks = self.marks(identity);
         let by_identity = if marks.app {
             Some(Rule::App)
@@ -390,10 +429,11 @@ impl ProtectedLocations {
             (marks.system || marks.above_system || place.in_system).then_some(Rule::System)
         };
         let by_path = self.text_rule(reported, IGNORES_CASE || fold_case)?;
-        enforce(
-            by_identity.into_iter().chain(by_path).min(),
-            protect_system_files,
-        )?;
+        let rule = by_identity.into_iter().chain(by_path).min();
+        if inside && rule == Some(Rule::MountRoot) {
+            return Err(Rule::MountRoot.reason());
+        }
+        enforce(rule, protect_system_files)?;
         Ok(place.inside(marks))
     }
 
@@ -1171,6 +1211,37 @@ mod tests {
             at.check_requested(Path::new("/srv/apps/kk"), false),
             Err(FailureReason::AppFolder)
         );
+    }
+
+    #[test]
+    fn a_mount_point_inside_a_selection_is_refused_whatever_the_setting() {
+        let at = recorded();
+        let start = Place::default();
+        for protect_system_files in [true, false] {
+            // By identity and by reported path.
+            for (number, reported) in [(11, "/tmp/another-name"), (90, "/mnt/disk")] {
+                assert_eq!(
+                    at.check_child(
+                        start,
+                        (1, number),
+                        Path::new(reported),
+                        false,
+                        protect_system_files,
+                    ),
+                    Err(FailureReason::ProtectedMountRoot),
+                    "{reported}"
+                );
+            }
+        }
+        // A selected root that is a mount point follows the setting.
+        assert_eq!(
+            at.check_item(start, (1, 11), Path::new("/tmp/another-name"), false, false),
+            Ok(Place::default())
+        );
+        // Other rules inside a selection still follow the setting.
+        assert!(at
+            .check_child(start, (1, 5), Path::new("/tmp/another-name"), false, false)
+            .is_ok());
     }
 
     #[test]

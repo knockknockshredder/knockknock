@@ -569,17 +569,26 @@ impl Run<'_> {
         identity: NodeIdentity,
         place: Place,
         stable_ids: bool,
+        inside: bool,
     ) -> Result<Place, ShredError> {
-        self.protection
-            .locations
-            .check_item(
+        let checked = if inside {
+            self.protection.locations.check_child(
                 place,
                 (identity.mount_id(), identity.id()),
                 &self.io.reported_path(node)?,
                 !stable_ids,
                 self.protection.protect_system_files,
             )
-            .map_err(protected)
+        } else {
+            self.protection.locations.check_item(
+                place,
+                (identity.mount_id(), identity.id()),
+                &self.io.reported_path(node)?,
+                !stable_ids,
+                self.protection.protect_system_files,
+            )
+        };
+        checked.map_err(protected)
     }
 
     fn fail_root(&self, tally: &mut Tally, request: &ExecuteRootRequest, error: &ShredError) {
@@ -696,7 +705,7 @@ impl Run<'_> {
             ));
         }
         let stable_ids = self.io.has_stable_ids(&parent)?;
-        let place = self.check_protection(node, identity, place, stable_ids)?;
+        let place = self.check_protection(node, identity, place, stable_ids, false)?;
         let on_ssd = self.check_media(path, identity.mount_id())?;
         Ok((identity, on_ssd, stable_ids, place))
     }
@@ -881,8 +890,13 @@ impl Run<'_> {
         };
         let presence = match self.io.identity(&node) {
             Ok(identity) if identity.mount_id() == directory.identity.mount_id() => {
-                match self.check_protection(&node, identity, directory.place, directory.stable_ids)
-                {
+                match self.check_protection(
+                    &node,
+                    identity,
+                    directory.place,
+                    directory.stable_ids,
+                    true,
+                ) {
                     Ok(place) => self.item(
                         &Item {
                             parent: dir,

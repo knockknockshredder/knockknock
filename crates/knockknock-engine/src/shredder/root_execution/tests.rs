@@ -2713,6 +2713,48 @@ fn a_protected_directory_below_the_target_is_not_entered() {
 }
 
 #[test]
+fn a_mount_point_child_is_refused_with_protection_off() {
+    let root = home_child("selected");
+    let mounted = root.join("mounted");
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory(1, vec![(2, "mounted"), (3, "mine")]),
+        )
+        .add_node(2, directory(2, vec![(4, "tool")]))
+        .add_node(3, regular(3))
+        .add_node(4, regular(4));
+    let locations = ProtectedLocations {
+        mount_roots: vec![mounted.clone()],
+        ..ProtectedLocations::default()
+    };
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        locations,
+        false,
+    );
+
+    assert_eq!(
+        refusals(&result),
+        [(mounted, FailureReason::ProtectedMountRoot)]
+    );
+    assert_eq!(
+        io.count("unlink"),
+        1,
+        "only the file beside the mount point"
+    );
+    assert_eq!(io.count("enumerate"), 1, "the mount point is not entered");
+    assert_eq!(
+        io.count("remove_dir"),
+        0,
+        "the folder keeps the mount point"
+    );
+}
+
+#[test]
 fn the_reported_path_of_a_handle_is_checked() {
     let system = home_child("fake-system");
     let root = home_child("selected");

@@ -510,8 +510,10 @@ fn open_at<Fd: AsFd>(parent: Fd, name: &OsStr, flags: OFlags) -> Result<OwnedFd,
             result => return result,
         }
     }
-    // Linux bind mounts can share a device ID, so the st_dev checks of this
-    // fallback cannot distinguish them. It remains no-follow and fails closed.
+    // Without openat2 there is no kernel-side crossing check here. The walk's
+    // own device comparison still refuses another device, and a listed mount
+    // point is refused as a child whatever the setting; a same-device bind
+    // mount created after detection is not seen.
     rustix::fs::openat(&parent, name, flags, Mode::empty())
 }
 
