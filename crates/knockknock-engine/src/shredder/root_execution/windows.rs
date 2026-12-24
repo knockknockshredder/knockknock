@@ -66,6 +66,18 @@ const FOS_FILEMUSTEXIST: u32 = 0x1000;
 const FOS_ALLOWMULTISELECT: u32 = 0x200;
 const FOS_NODEREFERENCELINKS: u32 = 0x0010_0000;
 
+/// How much access a retained handle holds.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum HandleLevel {
+    /// Identity and attribute queries only.
+    Inspect,
+    /// A folder whose entries are listed and removed through it: list, flush
+    /// and rename-destination rights, never DELETE.
+    List,
+    /// An item being destroyed: full mutation access including DELETE.
+    Destructive,
+}
+
 struct HandleEntry {
     handle: OwnedHandle,
     identity: NodeIdentity,
@@ -73,8 +85,7 @@ struct HandleEntry {
     parent_id: Option<u64>,
     /// For a directory opened by path, every directory passed on the way.
     ancestors: Vec<NodeIdentity>,
-    /// Holds read, write and delete access; otherwise attributes only.
-    upgraded: bool,
+    level: HandleLevel,
 }
 
 #[derive(Default)]
@@ -107,22 +118,29 @@ impl HandleTable {
         Ok(entry)
     }
 
-    /// Replace an attributes-only handle with a destructive one of the same
+    /// Reopen the name under the held parent for more access on the same
     /// object. `ReOpenFile` is denied write access on directories, so the name
-    /// is opened again under the held parent. The old handle stays open until
-    /// the identity has matched, so that identity cannot have been reused.
-    fn upgrade(&mut self, id: u64) -> Result<(), ShredError> {
+    /// is opened again. The old handle stays open until the identity has
+    /// matched, so that identity cannot have been reused. Asking for
+    /// `Destructive` on a folder held open without delete sharing fails only
+    /// here, when the folder itself is about to be removed.
+    fn upgrade(&mut self, id: u64, target: HandleLevel) -> Result<(), ShredError> {
         let entry = self.verified(id)?;
-        if entry.upgraded {
+        if entry.level == target || entry.level == HandleLevel::Destructive {
             return Ok(());
         }
+        let role = match target {
+            HandleLevel::Inspect => return Ok(()),
+            HandleLevel::List => OpenRole::List,
+            HandleLevel::Destructive => OpenRole::Destructive,
+        };
         let parent_id = entry.parent_id.ok_or_else(|| {
             ShredError::ValidationFailed("secure Windows handle has no parent".to_string())
         })?;
         let opened = open_relative(
             self.directory(parent_id)?.handle.as_raw_handle(),
             &entry.name,
-            OpenRole::Destructive,
+            role,
         )?;
         if opened.identity != entry.identity {
             return Err(ShredError::refused(
@@ -134,7 +152,7 @@ impl HandleTable {
             ShredError::ValidationFailed("secure Windows handle disappeared".to_string())
         })?;
         entry.handle = opened.handle;
-        entry.upgraded = true;
+        entry.level = target;
         Ok(())
     }
 
@@ -215,7 +233,7 @@ impl WindowsSecureTreeIo {
                 name: OsString::new(),
                 parent_id: None,
                 ancestors,
-                upgraded: true,
+                level: HandleLevel::List,
             },
         )?;
         Ok(DirHandle::new(id))
@@ -288,17 +306,22 @@ enum OpenRole {
     /// omits DELETE so a directory pinned by the shell without
     /// FILE_SHARE_DELETE can still be opened.
     RenameParent,
+    /// A folder opened to list its entries and host removal of them: list,
+    /// flush and rename-destination rights, never DELETE. A folder held open
+    /// without delete sharing can still be opened with these rights, so its
+    /// contents are removed before the folder itself asks for DELETE.
+    List,
     /// An item being destroyed: full mutation access including DELETE.
     Destructive,
 }
 
 fn access(role: OpenRole) -> u32 {
+    let list_and_rename =
+        FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | FILE_ADD_FILE | FILE_DELETE_CHILD;
     match role {
         OpenRole::Inspect => FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         OpenRole::Traverse => FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        OpenRole::RenameParent => {
-            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | FILE_ADD_FILE | FILE_DELETE_CHILD
-        }
+        OpenRole::RenameParent | OpenRole::List => list_and_rename,
         OpenRole::Destructive => {
             FILE_READ_DATA
                 | FILE_READ_ATTRIBUTES
@@ -353,7 +376,7 @@ impl SecureTreeIo for WindowsSecureTreeIo {
                 name: name.to_os_string(),
                 parent_id: Some(parent.id()),
                 ancestors: Vec::new(),
-                upgraded: false,
+                level: HandleLevel::Inspect,
             },
         )?;
         Ok(NodeHandle::new(id))
@@ -362,7 +385,7 @@ impl SecureTreeIo for WindowsSecureTreeIo {
     fn open_directory(&self, node: &NodeHandle) -> Result<DirHandle, ShredError> {
         let mut table = self.lock_table()?;
         table.directory(node.id())?;
-        table.upgrade(node.id())?;
+        table.upgrade(node.id(), HandleLevel::List)?;
         Ok(node.as_dir())
     }
 
@@ -396,7 +419,7 @@ impl SecureTreeIo for WindowsSecureTreeIo {
                 "secure shred open requires a regular file".to_string(),
             ));
         }
-        table.upgrade(node.id())?;
+        table.upgrade(node.id(), HandleLevel::Destructive)?;
         let duplicate = duplicate_raw_handle(table.entry(node.id())?.handle.as_raw_handle())?;
         // SAFETY: `duplicate` is a newly owned handle returned by DuplicateHandle;
         // ownership is transferred exactly once to the returned File.
@@ -412,7 +435,7 @@ impl SecureTreeIo for WindowsSecureTreeIo {
         validate_component(new_name)?;
         let mut table = self.lock_table()?;
         table.verify_name(parent, node)?;
-        table.upgrade(node.id())?;
+        table.upgrade(node.id(), HandleLevel::Destructive)?;
         let source = &table.entry(node.id())?.handle;
         let root_directory = table.directory(parent.id())?.handle.as_raw_handle();
         let destination = encode_component(new_name)?;
@@ -466,7 +489,7 @@ impl SecureTreeIo for WindowsSecureTreeIo {
                     "unlink_leaf received a directory handle".to_string(),
                 ));
             }
-            table.upgrade(node.id())?;
+            table.upgrade(node.id(), HandleLevel::Destructive)?;
         }
         self.delete(parent, node)
     }
@@ -480,7 +503,8 @@ impl SecureTreeIo for WindowsSecureTreeIo {
             let mut table = self.lock_table()?;
             table.verify_name(parent, node)?;
             table.directory(node.id())?;
-            table.upgrade(node.id())?;
+            // DELETE is asked for only now, when the folder itself is removed.
+            table.upgrade(node.id(), HandleLevel::Destructive)?;
         }
         self.delete(parent, node)
     }
@@ -1424,6 +1448,56 @@ mod tests {
             0,
             "pinned directory must be empty after destruction"
         );
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn pinned_folder_is_listed_and_emptied_without_delete_before_its_own_removal() {
+        crate::test_support::require_disposable();
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let folder = fixture.path().join("pinned-folder");
+        fs::create_dir(&folder).expect("pinned folder");
+        let child_path = folder.join("secret.txt");
+        fs::write(&child_path, b"top secret").expect("child file");
+
+        let _pin = pin_directory_without_delete_share(&folder);
+        assert_delete_open_of_pinned_directory_is_rejected(&folder);
+
+        let io = WindowsSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open parent");
+        let root = io
+            .inspect(&parent, OsStr::new("pinned-folder"))
+            .expect("inspect pinned folder");
+        let listing = io
+            .open_directory(&root)
+            .expect("list pinned folder without DELETE");
+        let names: Vec<OsString> = io
+            .enumerate(&listing)
+            .expect("enumerate pinned folder")
+            .into_iter()
+            .map(|name| name.as_os_str().to_os_string())
+            .collect();
+        assert_eq!(names, vec![OsString::from("secret.txt")]);
+
+        let child = io
+            .inspect(&listing, OsStr::new("secret.txt"))
+            .expect("inspect child");
+        drop(
+            io.open_regular_for_shred(&child)
+                .expect("open child for shred"),
+        );
+        io.unlink_leaf(&listing, &child)
+            .expect("remove child through pinned folder");
+
+        let error = io
+            .remove_empty_dir(&parent, &root)
+            .expect_err("a pinned folder must not be removed");
+        assert_eq!(error.failure_reason(), FailureReason::InUse);
+        assert!(
+            !child_path.exists(),
+            "the pinned folder's contents must be destroyed"
+        );
+        assert!(folder.exists(), "the pinned folder must survive");
     }
 
     #[cfg(feature = "disposable-tests")]
