@@ -76,6 +76,8 @@ struct FakeIo {
     /// Directories passed on the way to a parent, when not just the parent.
     passed: HashMap<PathBuf, Vec<NodeIdentity>>,
     fail_reported_path: HashSet<u64>,
+    /// Nodes whose name was removed and must not be found again.
+    removed: Mutex<HashSet<u64>>,
 }
 
 impl FakeIo {
@@ -107,6 +109,7 @@ impl FakeIo {
             reported: HashMap::new(),
             passed: HashMap::new(),
             fail_reported_path: HashSet::new(),
+            removed: Mutex::new(HashSet::new()),
         }
     }
 
@@ -330,6 +333,7 @@ impl SecureTreeIo for FakeIo {
                 .map(|(_, handle)| *handle),
         }
         .filter(|handle| !self.vanished.contains(handle))
+        .filter(|handle| !self.removed.lock().unwrap().contains(handle))
         .ok_or_else(not_found)?;
         let mut events = self.events.lock().unwrap();
         events.open_handles.insert(handle);
@@ -423,26 +427,28 @@ impl SecureTreeIo for FakeIo {
         Ok(RenamedNode::new())
     }
 
-    fn unlink_leaf(&self, _parent: &DirHandle, _node: &NodeHandle) -> Result<Removal, ShredError> {
+    fn unlink_leaf(&self, _parent: &DirHandle, node: &NodeHandle) -> Result<Removal, ShredError> {
         self.record("unlink");
         if self.fail_unlink {
             return Err(ShredError::ValidationFailed(
                 "injected deletion failure".to_string(),
             ));
         }
-        Ok(if self.unconfirmed {
-            Removal::Unconfirmed
+        if !self.unconfirmed {
+            self.removed.lock().unwrap().insert(node.id());
+            Ok(Removal::Confirmed)
         } else {
-            Removal::Confirmed
-        })
+            Ok(Removal::Unconfirmed)
+        }
     }
 
     fn remove_empty_dir(
         &self,
         _parent: &DirHandle,
-        _node: &NodeHandle,
+        node: &NodeHandle,
     ) -> Result<Removal, ShredError> {
         self.record("remove_dir");
+        self.removed.lock().unwrap().insert(node.id());
         Ok(Removal::Confirmed)
     }
 
@@ -1311,6 +1317,66 @@ fn the_same_path_twice_is_a_duplicate_target() {
     assert_eq!(
         failed(&result.roots[1]),
         vec![(root, FailureReason::DuplicateTarget, false)]
+    );
+    assert_eq!(shredder.calls.lock().unwrap().len(), 1);
+}
+
+#[cfg(windows)]
+#[test]
+fn a_differently_cased_sibling_is_not_skipped_in_a_case_sensitive_folder() {
+    let root = home_child("walk-case-siblings");
+    let inner = root.join("File");
+    let sibling = root.join("file");
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory(1, vec![(2, "File"), (3, "file")]),
+        )
+        .root(inner.clone(), 2, regular(2))
+        .add_node(3, regular(3));
+    let shredder = FakeShredder::new();
+
+    let result = run(
+        request(&[(&inner, TargetKind::File), (&root, TargetKind::Directory)]),
+        &io,
+        &shredder,
+    );
+
+    let shredded: Vec<PathBuf> = shredder
+        .calls
+        .lock()
+        .unwrap()
+        .iter()
+        .map(|call| call.diagnostic_path().to_path_buf())
+        .collect();
+    assert!(shredded.contains(&sibling), "{shredded:?}");
+    assert_eq!(io.count("unlink"), 2);
+    assert!(result.roots[0].root_removed);
+    assert!(!result.roots[1].root_removed);
+}
+
+#[cfg(windows)]
+#[test]
+fn two_spellings_of_one_item_are_not_both_reported_as_removed() {
+    let parent = home_child("walk-case-spelling");
+    let first = parent.join("File");
+    let second = parent.join("FILE");
+    let io = FakeIo::new()
+        .root(first.clone(), 2, regular(2))
+        .root(second.clone(), 2, regular(2));
+    let shredder = FakeShredder::new();
+
+    let result = run(
+        request(&[(&first, TargetKind::File), (&second, TargetKind::File)]),
+        &io,
+        &shredder,
+    );
+
+    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
+    assert_eq!(
+        failed(&result.roots[1]),
+        vec![(second, FailureReason::NotFound, false)]
     );
     assert_eq!(shredder.calls.lock().unwrap().len(), 1);
 }

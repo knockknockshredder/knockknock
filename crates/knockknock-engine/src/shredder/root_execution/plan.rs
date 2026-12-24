@@ -248,11 +248,21 @@ fn new_run_id() -> String {
     format!("{:032x}", u128::from_ne_bytes(bytes))
 }
 
-/// Path components for comparing selected roots; case-folded where the usual
-/// filesystem ignores case. `OsString` keeps names that are not Unicode apart.
+/// Exact path components for comparing selected roots. `OsString` keeps names
+/// that are not Unicode apart.
 type PathKey = Vec<OsString>;
 
 fn path_key(path: &Path) -> PathKey {
+    path.components()
+        .map(|component| component.as_os_str().to_os_string())
+        .collect()
+}
+
+/// Path components for ordering selected roots. On Windows the usual
+/// filesystem ignores case, so a selected root still runs before the root that
+/// contains it when the two were typed with different case. Never used to
+/// decide that two names are equal.
+fn folded_path_key(path: &Path) -> PathKey {
     path.components()
         .map(|component| {
             let part = component.as_os_str();
@@ -280,21 +290,31 @@ impl RootOrder {
             .iter()
             .map(|root| path_key(Path::new(&root.path)))
             .collect();
+        let folded: Vec<PathKey> = roots
+            .iter()
+            .map(|root| folded_path_key(Path::new(&root.path)))
+            .collect();
         let mut first: HashMap<&[OsString], usize> = HashMap::new();
         let duplicate: Vec<bool> = keys
             .iter()
             .enumerate()
             .map(|(index, key)| *first.entry(key.as_slice()).or_insert(index) != index)
             .collect();
+        let mut first_folded: HashMap<&[OsString], usize> = HashMap::new();
+        for (index, key) in folded.iter().enumerate() {
+            if !duplicate[index] {
+                first_folded.entry(key.as_slice()).or_insert(index);
+            }
+        }
         let mut nested = vec![Vec::new(); roots.len()];
         let mut top = vec![true; roots.len()];
-        for (index, key) in keys.iter().enumerate() {
+        for (index, key) in folded.iter().enumerate() {
             if duplicate[index] {
                 continue;
             }
             let ancestor = (1..key.len())
                 .rev()
-                .find_map(|length| first.get(&key[..length]));
+                .find_map(|length| first_folded.get(&key[..length]));
             if let Some(&ancestor) = ancestor {
                 nested[ancestor].push(index);
                 top[index] = false;
