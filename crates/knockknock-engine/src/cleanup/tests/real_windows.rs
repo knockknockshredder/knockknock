@@ -22,9 +22,12 @@ fn diskpart(dir: &Path, script: &str) -> Output {
 }
 
 fn free_letter() -> char {
+    // A drive without media is assigned although its root does not exist.
+    // SAFETY: the call takes no arguments.
+    let assigned = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
     ('D'..='Z')
         .rev()
-        .find(|letter| !Path::new(&format!("{letter}:\\")).exists())
+        .find(|&letter| assigned & (1 << (letter as u32 - 'A' as u32)) == 0)
         .expect("a free drive letter")
 }
 
@@ -48,8 +51,9 @@ impl Disk {
         let created = diskpart(dir.path(), &script);
         assert!(
             created.status.success(),
-            "diskpart failed: {}",
-            String::from_utf8_lossy(&created.stdout)
+            "diskpart failed: {}\n{}",
+            String::from_utf8_lossy(&created.stdout),
+            String::from_utf8_lossy(&diskpart(dir.path(), "list volume\r\n").stdout)
         );
         Self { dir, letter }
     }
