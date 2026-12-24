@@ -60,8 +60,14 @@ pub async fn execute_roots(
 /// What a run may not delete. Protection stays on until the setting that can
 /// lift it exists; no request can turn it off.
 pub(crate) fn protection() -> Result<Protection, String> {
+    protection_from(ProtectedLocations::detect)
+}
+
+fn protection_from(
+    detect: impl FnOnce() -> Result<ProtectedLocations, ShredError>,
+) -> Result<Protection, String> {
     Ok(Protection {
-        locations: ProtectedLocations::detect().map_err(|error| error.to_string())?,
+        locations: detect().map_err(|error| error.to_string())?,
         protect_system_files: true,
     })
 }
@@ -187,9 +193,16 @@ fn collect_file_metadata(
 
 #[tauri::command]
 pub fn validate_paths(paths: Vec<String>) -> Result<(Vec<FileMetadata>, Vec<String>), String> {
+    validate_paths_with(paths, protection())
+}
+
+fn validate_paths_with(
+    paths: Vec<String>,
+    protection: Result<Protection, String>,
+) -> Result<(Vec<FileMetadata>, Vec<String>), String> {
     let mut valid = Vec::new();
     let errors = Vec::new();
-    let protection = protection()?;
+    let protection = protection?;
     for path_str in paths {
         let path = std::path::Path::new(&path_str);
 
@@ -605,10 +618,97 @@ pub fn get_all_drive_info(paths: Vec<String>) -> Result<Vec<DriveInfo>, String> 
 
 #[cfg(test)]
 mod tests {
-    use super::{validate_paths, validate_targets};
+    use super::{
+        protection_from, validate_paths, validate_paths_with, validate_target, validate_targets,
+    };
+    use knockknock_engine::shredder::errors::ShredError;
+    use knockknock_engine::shredder::policy::{ProtectedLocations, Protection};
     use knockknock_engine::shredder::root_execution::types::{
         TargetAvailability, TargetKind, VaultTarget,
     };
+    use knockknock_engine::shredder::types::FailureReason;
+
+    #[test]
+    fn a_failed_detection_refuses_protection() {
+        let error = protection_from(|| {
+            Err(ShredError::Refused {
+                reason: FailureReason::Io,
+                detail: "injected detection failure".to_string(),
+            })
+        })
+        .expect_err("a failed detection must refuse protection");
+
+        assert!(error.contains("injected detection failure"), "{error}");
+    }
+
+    #[test]
+    fn validate_paths_refuses_a_failed_detection() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory");
+        let file = temp.path().join("file.txt");
+        std::fs::write(&file, b"data").expect("write fixture");
+
+        let error = validate_paths_with(
+            vec![file.to_string_lossy().into_owned()],
+            Err("protected locations could not be determined".to_string()),
+        )
+        .expect_err("a failed detection must block validation");
+
+        assert_eq!(error, "protected locations could not be determined");
+    }
+
+    #[test]
+    fn a_failed_detection_blocks_targets_that_exist() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory");
+        let file = temp.path().join("file.txt");
+        std::fs::write(&file, b"data").expect("write fixture");
+        let target = VaultTarget {
+            path: file.to_string_lossy().into_owned(),
+            kind: TargetKind::File,
+        };
+        let protection: Result<Protection, String> =
+            Err("protected locations could not be determined".to_string());
+
+        let metadata = validate_target(&target, &protection);
+
+        assert_eq!(metadata.availability, TargetAvailability::Blocked);
+        assert_eq!(
+            metadata.reason.as_deref(),
+            Some("protected locations could not be determined")
+        );
+    }
+
+    #[test]
+    fn validate_paths_leaves_out_paths_the_protection_check_refuses() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory");
+        let protected_dir = temp.path().join("protected");
+        std::fs::create_dir(&protected_dir).expect("create protected directory");
+        let refused = protected_dir.join("file.txt");
+        std::fs::write(&refused, b"protected").expect("write protected fixture");
+        let allowed = temp.path().join("allowed.txt");
+        std::fs::write(&allowed, b"allowed").expect("write allowed fixture");
+        let mut locations = ProtectedLocations::default();
+        locations.system = vec![protected_dir];
+        let protection = Protection {
+            locations,
+            protect_system_files: true,
+        };
+
+        let (valid, errors) = validate_paths_with(
+            vec![
+                refused.to_string_lossy().into_owned(),
+                allowed.to_string_lossy().into_owned(),
+            ],
+            Ok(protection),
+        )
+        .expect("validate paths");
+
+        assert!(
+            errors.is_empty(),
+            "unexpected validation errors: {errors:?}"
+        );
+        let paths: Vec<&str> = valid.iter().map(|entry| entry.path.as_str()).collect();
+        assert_eq!(paths, vec![allowed.to_string_lossy().as_ref()]);
+    }
 
     #[test]
     fn validate_targets_command_returns_one_record_per_target() {
