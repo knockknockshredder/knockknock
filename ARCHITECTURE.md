@@ -311,6 +311,15 @@ The vault contains target metadata.
 
 It does not contain or encrypt the contents of the target files themselves.
 
+Content the vault no longer holds is overwritten with one pass of the deletion engine, not only unlinked (`knockknock-engine`'s `erase` module):
+
+* an empty list is saved by renaming the vault to `.vault.json.erase-*.tmp`, syncing the rename, overwriting it and removing it; a missing vault loads as an empty list;
+* a non-empty list is replaced atomically, and the old content is then overwritten through a handle opened before the replacement;
+* nothing is overwritten until the rename or replacement was synced;
+* at the next unlock, a complete temporary file is restored if the vault is missing, and every other temporary or erase file is erased.
+
+PIN change, PIN removal, app reset and clearing the vault use the same code. A failed erase is returned as `saved_list_erase_failed` and never changes a deletion result.
+
 ### `paths`
 
 Defines where KnockKnock-managed persistent application data is stored.

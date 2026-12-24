@@ -216,6 +216,8 @@ The target list is encrypted using:
 
 After unlocking KnockKnock with the configured PIN, persisted targets can be restored.
 
+Successfully deleted items leave the saved list; failed and not-started items stay so you can retry them. KnockKnock tries to overwrite the previous saved copy. Earlier copies [may remain](LIMITATIONS.md#encrypted-target-list).
+
 > The encrypted vault protects **KnockKnock's persisted target information**. It does not move the target files into an encrypted container or encrypt the contents of those files.
 
 ---

@@ -316,6 +316,22 @@ This protects target metadata managed by KnockKnock.
 
 It does **not** encrypt the target files themselves.
 
+When the list changes, KnockKnock tries to overwrite its previous saved copy. This is best effort:
+
+* SSDs, copy-on-write filesystems (such as APFS and Btrfs), snapshots, and backups can keep earlier copies;
+* if KnockKnock is interrupted between replacing a non-empty list and overwriting the old copy, the old copy stays in free space;
+* the recovery journal is not erased this way and can hold paths in plain text.
+
+## Picked Files and Recent Lists
+
+On Windows, KnockKnock asks the file picker not to add picked items to the recent-files list.
+
+Other records are outside its control or not changed by it:
+
+* on Linux, the GTK file chooser may add picked items to the desktop's recently-used list;
+* on macOS, the file panel may remember the last folder used in the app's preferences;
+* drag and drop, the file manager, and the operating system keep their own records.
+
 ## Application Data
 
 KnockKnock stores its own persistent state under:
