@@ -273,6 +273,28 @@ mod tests {
     }
 
     #[test]
+    fn recoverable_reason_serializes_snake_case_and_round_trips() {
+        use super::RecoverableReason::*;
+        for (reason, expected) in [
+            (FilesystemNotInPlace, "filesystem_not_in_place"),
+            (FilesystemUnknown, "filesystem_unknown"),
+            (SharedExtents, "shared_extents"),
+            (Compressed, "compressed"),
+            (Sparse, "sparse"),
+            (DataJournaling, "data_journaling"),
+            (StoredInMetadata, "stored_in_metadata"),
+            (AllocationUnknown, "allocation_unknown"),
+            (OverwriteIncomplete, "overwrite_incomplete"),
+            (WriteCheckFailed, "write_check_failed"),
+            (StreamOverwriteFailed, "stream_overwrite_failed"),
+            (RemovalNotConfirmed, "removal_not_confirmed"),
+            (Encrypted, "encrypted"),
+        ] {
+            assert_snake_case_round_trip(reason, expected);
+        }
+    }
+
+    #[test]
     fn deletion_policy_round_trips_with_serde() {
         let policy = DeletionPolicy {
             method: DeletionMethod::LegacyThreePass,
