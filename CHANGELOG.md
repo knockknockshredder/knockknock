@@ -5,6 +5,20 @@ All notable changes to KnockKnock will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Review before deletion** — The confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
+- **Per-item results** — Each selected item is processed on its own; a failure does not stop the remaining items, and every failure stays listed with its path and reason. A folder remains if something inside it could not be removed.
+- **Protect system files setting** — On by default. Protected locations are re-checked in the deletion path, and KnockKnock's own program and data folder are always refused.
+- **Optional free-space cleanup** — Off by default. After deletion, KnockKnock can ask the operating system to trim free space on affected volumes. It covers all free space on the volume and never changes a deletion result. On Linux it uses `fstrim` with one admin prompt per volume; on Windows it uses `Defrag.exe /L` and does not confirm whether the trim happened; on macOS it offers only a restart hint.
+- **Browser closing before cleanup** — Before deleting selected browser data, KnockKnock closes the selected browser and confirms it has exited. Closing the browser also closes its other profiles. Browser data is not touched while the browser is running or its state cannot be confirmed. Only processes in the selected browser's recognised installation and owned by the current user are ended.
+
+### Changed
+
+- **Legacy 3-pass validation** — Each target's volume is checked before that target is changed. A volume not confirmed as a magnetic HDD fails that target while other targets continue.
+
 ## [0.6.0] — 2026-08-16
 
 ### "Secure Shredding Engine V2 & Browser Cleanup Safety"
