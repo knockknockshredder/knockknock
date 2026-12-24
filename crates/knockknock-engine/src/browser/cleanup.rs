@@ -4,6 +4,7 @@ use crate::browser;
 use crate::browser::types::*;
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::journal::JournalStore;
+use crate::shredder::policy::Protection;
 use crate::shredder::root_execution::types::{ExecuteRootRequest, ExecuteRootsRequest, TargetKind};
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::DeletionPolicy;
@@ -21,6 +22,7 @@ use std::sync::Arc;
 /// 5. return the structured `BatchRootResult`.
 pub fn shred_browser_core(
     request: BrowserShredRequest,
+    protection: &Protection,
     progress: Arc<dyn ProgressReporter>,
     cancel: &CancellationToken,
     journal: &JournalStore,
@@ -104,6 +106,7 @@ pub fn shred_browser_core(
     Ok(crate::shredder::execute_roots_core(
         ExecuteRootsRequest { roots },
         policy,
+        protection,
         progress,
         cancel,
         journal,
@@ -433,6 +436,8 @@ mod tests {
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::journal::JournalStore;
     #[cfg(feature = "disposable-tests")]
+    use crate::shredder::policy::ProtectedLocations;
+    #[cfg(feature = "disposable-tests")]
     use crate::shredder::progress::NoopProgressReporter;
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::root_execution::types::BatchRootResult;
@@ -708,8 +713,13 @@ mod tests {
     fn run(request: BrowserShredRequest) -> Result<BatchRootResult, String> {
         let journal_directory = tempfile::tempdir().expect("temporary journal directory");
         let journal = JournalStore::at(journal_directory.path().join("journal.json"));
+        let protection = Protection {
+            locations: ProtectedLocations::detect().expect("protected locations"),
+            protect_system_files: true,
+        };
         shred_browser_core(
             request,
+            &protection,
             Arc::new(NoopProgressReporter),
             &CancellationToken::new(),
             &journal,

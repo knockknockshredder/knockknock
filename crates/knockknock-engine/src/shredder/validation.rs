@@ -3,32 +3,6 @@
 use crate::shredder::errors::ShredError;
 use std::path::{Path, PathBuf};
 
-const SYSTEM_PATHS: &[&str] = &[
-    // Windows
-    "C:\\Windows",
-    "C:\\Program Files",
-    "C:\\Program Files (x86)",
-    "C:\\ProgramData",
-    // macOS
-    "/System",
-    "/System/Library",
-    "/Applications",
-    "/Library",
-    // Linux
-    "/usr",
-    "/etc",
-    "/bin",
-    "/sbin",
-    "/boot",
-    "/dev",
-    "/proc",
-    "/sys",
-    "/lib",
-    "/lib64",
-    "/opt",
-    "/var",
-];
-
 /// Result of classifying a path before shredding.
 ///
 /// `Normal` covers regular files and directories (including broken or malformed
@@ -144,42 +118,8 @@ fn validate_path_inner(path: &Path) -> Result<(), ShredError> {
         return Err(ShredError::InvalidPathType(path.to_path_buf()));
     }
 
-    let canonical = std::fs::canonicalize(path)
-        .map_err(|e| ShredError::from_io_error(path.to_path_buf(), e))?;
-
-    // Strip UNC prefix on Windows for system path comparison
-    let canonical_str = canonical.to_string_lossy();
-    let canonical_normalized = canonical_str
-        .strip_prefix(r"\\?\")
-        .unwrap_or(&canonical_str);
-
-    #[cfg(windows)]
-    let canonical_lower = canonical_normalized.to_lowercase();
-    #[cfg(not(windows))]
-    let canonical_lower = canonical_normalized.to_string();
-
-    for sys_path in SYSTEM_PATHS {
-        #[cfg(windows)]
-        let matches = canonical_lower.starts_with(&sys_path.to_lowercase());
-        #[cfg(not(windows))]
-        let matches = canonical_lower.starts_with(sys_path);
-
-        if matches {
-            return Err(ShredError::SystemFile(canonical));
-        }
-    }
-
-    // Protect app's own binary
-    if let Ok(app_exe) = std::env::current_exe() {
-        if let Ok(Some(app_dir)) = app_exe.parent().map(|p| p.canonicalize()).transpose() {
-            if canonical.starts_with(&app_dir) {
-                return Err(ShredError::SystemFile(canonical));
-            }
-        }
-    }
-
     if !metadata.file_type().is_file() && !metadata.file_type().is_dir() {
-        return Err(ShredError::InvalidPathType(canonical));
+        return Err(ShredError::InvalidPathType(path.to_path_buf()));
     }
 
     Ok(())

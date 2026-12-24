@@ -3,6 +3,7 @@ use crate::shredder::cancel::CancellationToken;
 use crate::shredder::engine::OverwriteState;
 use crate::shredder::errors::ShredError;
 use crate::shredder::journal::{JournalEntry, JournalStore};
+use crate::shredder::policy::{Place, Protection};
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::{
     validate_storage_for_method, BatchRootResult, DeletionPolicy, ExecuteRootRequest,
@@ -182,6 +183,7 @@ pub(crate) struct FileShredResult {
 pub(crate) fn execute_roots(
     request: ExecuteRootsRequest,
     policy: DeletionPolicy,
+    protection: &Protection,
     io: &dyn SecureTreeIo,
     file_shredder: &dyn OpenFileShredder,
     journal: &JournalStore,
@@ -193,6 +195,7 @@ pub(crate) fn execute_roots(
     let order = RootOrder::of(&roots);
     let mut run = Run {
         policy,
+        protection,
         io,
         file_shredder,
         journal,
@@ -408,6 +411,8 @@ struct Item<'a> {
     stable_ids: bool,
     /// What the volume allows for entries without content to overwrite.
     volume: Option<RecoverableReason>,
+    /// Where its children are, for the protection check.
+    place: Place,
 }
 
 /// The name is gone, and whether its removal was confirmed durable.
@@ -418,6 +423,7 @@ struct Removed {
 
 struct Run<'a> {
     policy: DeletionPolicy,
+    protection: &'a Protection,
     io: &'a dyn SecureTreeIo,
     file_shredder: &'a dyn OpenFileShredder,
     journal: &'a JournalStore,
@@ -427,22 +433,24 @@ struct Run<'a> {
     media: HashMap<u64, MediaType>,
     /// The last root's parent, kept so that consecutive file roots of one
     /// folder open it once.
-    parent: Option<(PathBuf, DirHandle, NodeIdentity)>,
+    parent: Option<(PathBuf, DirHandle, NodeIdentity, Place)>,
     /// Roots selected inside the current one.
     skip: HashSet<PathKey>,
 }
 
 impl Run<'_> {
     fn release_parent(&mut self) {
-        if let Some((_, handle, _)) = self.parent.take() {
+        if let Some((_, handle, ..)) = self.parent.take() {
             self.io.close(&handle.as_node());
         }
     }
 
-    fn open_parent(&mut self, path: &Path) -> Result<(DirHandle, NodeIdentity), ShredError> {
-        if let Some((cached, handle, identity)) = &self.parent {
+    /// Open the folder that holds a root and check every directory passed on
+    /// the way.
+    fn open_parent(&mut self, path: &Path) -> Result<(DirHandle, NodeIdentity, Place), ShredError> {
+        if let Some((cached, handle, identity, place)) = &self.parent {
             if cached == path {
-                return Ok((*handle, *identity));
+                return Ok((*handle, *identity, *place));
             }
         }
         self.release_parent();
@@ -458,8 +466,49 @@ impl Run<'_> {
                 ));
             }
         };
-        self.parent = Some((path.to_path_buf(), handle, identity));
-        Ok((handle, identity))
+        let place = match self.enter(&handle) {
+            Ok(place) => place,
+            Err(error) => {
+                self.io.close(&handle.as_node());
+                return Err(error);
+            }
+        };
+        self.parent = Some((path.to_path_buf(), handle, identity, place));
+        Ok((handle, identity, place))
+    }
+
+    fn enter(&self, dir: &DirHandle) -> Result<Place, ShredError> {
+        let ancestors: Vec<_> = self
+            .io
+            .ancestors(dir)?
+            .iter()
+            .map(|identity| (identity.mount_id(), identity.id()))
+            .collect();
+        self.protection
+            .locations
+            .enter(&ancestors)
+            .map_err(protected)
+    }
+
+    /// The protection check on the handle deletion is about to use. Returns
+    /// where the children of the item are.
+    fn check_protection(
+        &self,
+        node: &NodeHandle,
+        identity: NodeIdentity,
+        place: Place,
+        stable_ids: bool,
+    ) -> Result<Place, ShredError> {
+        self.protection
+            .locations
+            .check_item(
+                place,
+                (identity.mount_id(), identity.id()),
+                &self.io.reported_path(node)?,
+                !stable_ids,
+                self.protection.protect_system_files,
+            )
+            .map_err(protected)
     }
 
     fn fail_root(&self, tally: &mut Tally, request: &ExecuteRootRequest, error: &ShredError) {
@@ -486,14 +535,15 @@ impl Run<'_> {
     /// removed and whether it lives on an SSD.
     fn root(&mut self, request: &ExecuteRootRequest, tally: &mut Tally) -> (bool, bool) {
         let path = PathBuf::from(&request.path);
-        let checked =
-            validate_root_path(&path).and_then(|()| match (path.parent(), path.file_name()) {
+        let checked = validate_root_path(&path, self.protection).and_then(|()| {
+            match (path.parent(), path.file_name()) {
                 (Some(parent), Some(name)) => Ok((parent, name)),
                 _ => Err(ShredError::refused(
                     FailureReason::InvalidPath,
                     "execution target has no original basename",
                 )),
-            });
+            }
+        });
         let (parent_path, name) = match checked {
             Ok(parts) => parts,
             Err(error) => {
@@ -501,7 +551,7 @@ impl Run<'_> {
                 return (false, false);
             }
         };
-        let (parent, parent_identity) = match self.open_parent(parent_path) {
+        let (parent, parent_identity, place) = match self.open_parent(parent_path) {
             Ok(parent) => parent,
             Err(_) if self.cancel.is_cancelled() => {
                 tally.stopped = true;
@@ -526,9 +576,9 @@ impl Run<'_> {
                 return (false, false);
             }
         };
-        let checked = self.check_root(request, &path, &node, parent, parent_identity);
+        let checked = self.check_root(request, &path, &node, parent, parent_identity, place);
         let outcome = match checked {
-            Ok((identity, on_ssd, stable_ids)) => {
+            Ok((identity, on_ssd, stable_ids, place)) => {
                 let volume = self.io.volume_expectation(&parent);
                 let gone = self.item(
                     &Item {
@@ -539,6 +589,7 @@ impl Run<'_> {
                         depth: 0,
                         stable_ids,
                         volume,
+                        place,
                     },
                     tally,
                 );
@@ -560,7 +611,8 @@ impl Run<'_> {
         node: &NodeHandle,
         parent: DirHandle,
         parent_identity: NodeIdentity,
-    ) -> Result<(NodeIdentity, bool, bool), ShredError> {
+        place: Place,
+    ) -> Result<(NodeIdentity, bool, bool, Place), ShredError> {
         let identity = self.io.identity(node)?;
         validate_root_kind(request.kind, identity.kind())?;
         if identity.mount_id() != parent_identity.mount_id() {
@@ -569,9 +621,10 @@ impl Run<'_> {
                 "mount crossing detected at the execution root",
             ));
         }
-        let on_ssd = self.check_media(path, identity.mount_id())?;
         let stable_ids = self.io.has_stable_ids(&parent)?;
-        Ok((identity, on_ssd, stable_ids))
+        let place = self.check_protection(node, identity, place, stable_ids)?;
+        let on_ssd = self.check_media(path, identity.mount_id())?;
+        Ok((identity, on_ssd, stable_ids, place))
     }
 
     /// One classification per volume. The legacy 3-pass method needs a
@@ -749,18 +802,32 @@ impl Run<'_> {
             }
         };
         let gone = match self.io.identity(&node) {
-            Ok(identity) if identity.mount_id() == directory.identity.mount_id() => self.item(
-                &Item {
-                    parent: dir,
-                    node,
-                    identity,
-                    path,
-                    depth: directory.depth + 1,
-                    stable_ids: directory.stable_ids,
-                    volume: directory.volume,
-                },
-                tally,
-            ),
+            Ok(identity) if identity.mount_id() == directory.identity.mount_id() => {
+                match self.check_protection(&node, identity, directory.place, directory.stable_ids)
+                {
+                    Ok(place) => self.item(
+                        &Item {
+                            parent: dir,
+                            node,
+                            identity,
+                            path,
+                            depth: directory.depth + 1,
+                            stable_ids: directory.stable_ids,
+                            volume: directory.volume,
+                            place,
+                        },
+                        tally,
+                    ),
+                    Err(error) => {
+                        if identity.kind() == NodeKind::RegularFile {
+                            self.fail_file(tally, path, &error, false);
+                        } else {
+                            tally.fail(path, &error, false);
+                        }
+                        error.failure_reason() == FailureReason::NotFound
+                    }
+                }
+            }
             Ok(_) => {
                 tally.fail(
                     path,
@@ -955,7 +1022,11 @@ impl Run<'_> {
     }
 }
 
-fn validate_root_path(path: &Path) -> Result<(), ShredError> {
+fn protected(reason: FailureReason) -> ShredError {
+    ShredError::refused(reason, "protected location")
+}
+
+fn validate_root_path(path: &Path, protection: &Protection) -> Result<(), ShredError> {
     if !path.is_absolute() {
         return Err(ShredError::refused(
             FailureReason::InvalidPath,
@@ -980,6 +1051,12 @@ fn validate_root_path(path: &Path) -> Result<(), ShredError> {
     if crate::shredder::validation::is_network_drive(path) {
         return Err(ShredError::NetworkDrive(path.to_path_buf()));
     }
+    // By name, before anything is opened: the walk refuses a mount crossing
+    // before it could say what lies behind it.
+    protection
+        .locations
+        .check_requested(path, protection.protect_system_files)
+        .map_err(protected)?;
 
     let home = std::env::home_dir()
         .ok_or_else(|| ShredError::ValidationFailed("home directory is unavailable".to_string()))?;

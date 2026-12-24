@@ -1,0 +1,1257 @@
+//! The one protection check: whether a path may be deleted.
+//!
+//! Deletion applies it to the handles its walk really uses. A protected folder
+//! is recognised three ways, because another name defeats any one of them:
+//! by the identity recorded for it, by the path the system reports for an open
+//! handle and, on Linux, by where that path lies inside its filesystem.
+
+use crate::shredder::errors::ShredError;
+use crate::shredder::types::FailureReason;
+use std::collections::HashMap;
+use std::ffi::OsString;
+use std::io;
+use std::path::{Component, Path, PathBuf};
+
+/// The system locations that stay protected even if the system reports none.
+#[cfg(windows)]
+const SYSTEM_PATHS: &[&str] = &[
+    r"C:\Windows",
+    r"C:\Program Files",
+    r"C:\Program Files (x86)",
+    r"C:\ProgramData",
+];
+#[cfg(unix)]
+const SYSTEM_PATHS: &[&str] = &[
+    // macOS
+    "/System",
+    "/System/Library",
+    "/Applications",
+    "/Library",
+    #[cfg(target_os = "macos")]
+    "/private/etc",
+    #[cfg(target_os = "macos")]
+    "/private/var",
+    // Linux
+    "/usr",
+    "/etc",
+    "/bin",
+    "/sbin",
+    "/boot",
+    "/dev",
+    "/proc",
+    "/sys",
+    "/lib",
+    "/lib64",
+    "/opt",
+    "/var",
+];
+
+/// What must not be deleted on this computer.
+#[derive(Debug, Default)]
+pub struct ProtectedLocations {
+    pub system: Vec<PathBuf>,
+    pub mount_roots: Vec<PathBuf>,
+    pub home: Option<PathBuf>,
+    /// The running program and its data folder.
+    pub app: Vec<PathBuf>,
+    pub(crate) identities: HashMap<Identity, Marks>,
+    /// The mount table; empty where paths are not views into a filesystem.
+    pub(crate) mounts: Vec<Mount>,
+    /// The same locations as positions inside their filesystems.
+    pub(crate) in_filesystem: Option<Box<ProtectedLocations>>,
+}
+
+/// The locations and the stored protection setting one run uses.
+#[derive(Debug)]
+pub struct Protection {
+    pub locations: ProtectedLocations,
+    /// Off allows system locations, mount roots and the home. The program and
+    /// its data folder are refused either way.
+    pub protect_system_files: bool,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProtectedKind {
+    System,
+    MountRoot,
+    Home,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetDecision {
+    Allowed,
+    Protected(ProtectedKind),
+    Refused(FailureReason),
+}
+
+/// A mounted filesystem, as the Linux mount table lists it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct Mount {
+    /// `major:minor` of the filesystem.
+    device: String,
+    /// The directory of the filesystem that is visible at `point`.
+    root: PathBuf,
+    point: PathBuf,
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    filesystem: String,
+}
+
+/// A device or volume with a file number on it.
+pub(crate) type Identity = (u64, u128);
+
+/// What a recorded identity is.
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct Marks {
+    app: bool,
+    mount_root: bool,
+    home: bool,
+    above_home: bool,
+    system: bool,
+    above_system: bool,
+}
+
+/// Whether a walk is inside a system directory.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub(crate) struct Place {
+    in_system: bool,
+}
+
+impl Place {
+    /// The place inside a directory with these marks.
+    fn inside(self, marks: Marks) -> Self {
+        // The home may itself lie under a system prefix. A home that is, or
+        // contains, a system directory exempts nothing.
+        let leaves_system = marks.home && !marks.system && !marks.above_system;
+        Self {
+            in_system: !leaves_system && (self.in_system || marks.system),
+        }
+    }
+}
+
+/// The rules that refuse a path, strongest first.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Rule {
+    App,
+    MountRoot,
+    Home,
+    System,
+}
+
+impl Rule {
+    fn decision(self) -> TargetDecision {
+        match self {
+            Rule::App => TargetDecision::Refused(FailureReason::AppFolder),
+            Rule::MountRoot => TargetDecision::Protected(ProtectedKind::MountRoot),
+            Rule::Home => TargetDecision::Protected(ProtectedKind::Home),
+            Rule::System => TargetDecision::Protected(ProtectedKind::System),
+        }
+    }
+
+    fn reason(self) -> FailureReason {
+        match self {
+            Rule::App => FailureReason::AppFolder,
+            Rule::MountRoot => FailureReason::ProtectedMountRoot,
+            Rule::Home => FailureReason::ProtectedHome,
+            Rule::System => FailureReason::ProtectedSystem,
+        }
+    }
+}
+
+fn enforce(rule: Option<Rule>, protect_system_files: bool) -> Result<(), FailureReason> {
+    match rule {
+        Some(rule) if protect_system_files || rule == Rule::App => Err(rule.reason()),
+        _ => Ok(()),
+    }
+}
+
+/// Windows and macOS filesystems usually ignore case.
+const IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
+
+fn key(path: &Path, fold: bool) -> Vec<OsString> {
+    path.components()
+        .map(|component| {
+            let part = component.as_os_str();
+            if fold {
+                part.to_string_lossy().to_lowercase().into()
+            } else {
+                part.to_os_string()
+            }
+        })
+        .collect()
+}
+
+/// Whether `inner` is `outer` or lies inside it.
+fn within(inner: &Path, outer: &Path, fold: bool) -> bool {
+    key(inner, fold).starts_with(&key(outer, fold))
+}
+
+impl ProtectedLocations {
+    fn rule(&self, path: &Path, fold: bool) -> Option<Rule> {
+        if self.app.iter().any(|app| within(path, app, fold)) {
+            return Some(Rule::App);
+        }
+        if path.parent().is_none()
+            || self
+                .mount_roots
+                .iter()
+                .any(|root| key(root, fold) == key(path, fold))
+        {
+            return Some(Rule::MountRoot);
+        }
+        if let Some(home) = &self.home {
+            if within(home, path, fold) {
+                return Some(Rule::Home);
+            }
+            // As in `Place::inside`, for text.
+            if within(path, home, fold)
+                && !self.system.iter().any(|system| within(system, home, fold))
+            {
+                return None;
+            }
+        }
+        self.system
+            .iter()
+            .any(|system| within(path, system, fold) || within(system, path, fold))
+            .then_some(Rule::System)
+    }
+
+    /// Where `path` lies inside its filesystem. Bind mounts and second mounts
+    /// give one position several paths.
+    fn position(&self, path: &Path) -> Option<PathBuf> {
+        // The last of several mounts on one point is the visible one.
+        let mount = self
+            .mounts
+            .iter()
+            .filter(|mount| path.starts_with(&mount.point))
+            .max_by_key(|mount| mount.point.components().count())?;
+        let mut position = Path::new("/").join(&mount.device);
+        position.extend(
+            mount
+                .root
+                .components()
+                .filter(|component| matches!(component, Component::Normal(_))),
+        );
+        position.extend(path.strip_prefix(&mount.point).ok()?.components());
+        Some(position)
+    }
+
+    /// The strongest rule that refuses this text, as a path and as a position.
+    fn text_rule(&self, path: &Path, fold: bool) -> Result<Option<Rule>, FailureReason> {
+        let by_path = self.rule(path, fold);
+        let Some(in_filesystem) = &self.in_filesystem else {
+            return Ok(by_path);
+        };
+        // Without a position an alias cannot be ruled out.
+        let position = self.position(path).ok_or(FailureReason::Io)?;
+        let by_position = in_filesystem.rule(&position, fold);
+        Ok(by_path.into_iter().chain(by_position).min())
+    }
+
+    /// Record the identity of every location, so that another name for one of
+    /// them is still recognised.
+    pub(crate) fn record(
+        mut self,
+        mounts: Vec<Mount>,
+        network_mounts: &[PathBuf],
+        identity_of: &dyn Fn(&Path) -> io::Result<Identity>,
+    ) -> io::Result<Self> {
+        let mut identities: HashMap<Identity, Marks> = HashMap::new();
+        let mut mark = |path: &Path, set: fn(&mut Marks)| match identity_of(path) {
+            Ok(identity) => {
+                set(identities.entry(identity).or_default());
+                Ok(())
+            }
+            // What does not exist cannot be reached by another name.
+            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            Err(error) => Err(io::Error::new(
+                error.kind(),
+                format!("{}: {error}", path.display()),
+            )),
+        };
+        for path in &self.system {
+            mark(path, |marks| marks.system = true)?;
+            for above in path.ancestors().skip(1) {
+                mark(above, |marks| marks.above_system = true)?;
+            }
+        }
+        if let Some(home) = &self.home {
+            mark(home, |marks| marks.home = true)?;
+            for above in home.ancestors().skip(1) {
+                mark(above, |marks| marks.above_home = true)?;
+            }
+        }
+        for path in &self.app {
+            mark(path, |marks| marks.app = true)?;
+        }
+        for path in &self.mount_roots {
+            // A volume that cannot be opened now (locked, not ready, another
+            // user's) cannot be walked into either; its path stays protected.
+            // A network filesystem is not asked, since it may never answer.
+            if !network_mounts.contains(path) {
+                let _ = mark(path, |marks| marks.mount_root = true);
+            }
+        }
+        self.identities = identities;
+
+        self.mounts = mounts;
+        if !self.mounts.is_empty() {
+            self.in_filesystem = Some(Box::new(self.positions()));
+        }
+        Ok(self)
+    }
+
+    fn positions(&self) -> ProtectedLocations {
+        let home = self.home.as_deref().and_then(|home| self.position(home));
+        // A filesystem mounted inside a protected folder is part of it, unless
+        // the home is on it or above it.
+        let mounted_inside = |folders: &[PathBuf]| -> Vec<PathBuf> {
+            self.mounts
+                .iter()
+                .map(|mount| &mount.point)
+                .filter(|point| {
+                    folders
+                        .iter()
+                        .any(|folder| point.starts_with(folder) && *point != folder)
+                })
+                .filter(|point| {
+                    let related = |home: &Path, other: &Path| {
+                        other.starts_with(home) || home.starts_with(other)
+                    };
+                    let by_path = self.home.as_deref().is_some_and(|h| related(h, point));
+                    let by_position = home
+                        .as_deref()
+                        .zip(self.position(point))
+                        .is_some_and(|(h, position)| related(h, &position));
+                    !by_path && !by_position
+                })
+                .cloned()
+                .collect()
+        };
+        let positions = |folders: &[PathBuf]| -> Vec<PathBuf> {
+            folders
+                .iter()
+                .chain(&mounted_inside(folders))
+                .filter_map(|folder| self.position(folder))
+                .collect()
+        };
+        ProtectedLocations {
+            system: positions(&self.system),
+            app: positions(&self.app),
+            home,
+            ..ProtectedLocations::default()
+        }
+    }
+
+    /// The text of the requested path, before anything is opened.
+    pub(crate) fn check_requested(
+        &self,
+        path: &Path,
+        protect_system_files: bool,
+    ) -> Result<(), FailureReason> {
+        enforce(self.text_rule(path, IGNORES_CASE)?, protect_system_files)
+    }
+
+    /// The directories passed on the way to an item, from the volume root to
+    /// the one that holds it.
+    pub(crate) fn enter(&self, ancestors: &[Identity]) -> Result<Place, FailureReason> {
+        ancestors.iter().try_fold(Place::default(), |place, id| {
+            let marks = self.marks(*id);
+            if marks.app {
+                return Err(FailureReason::AppFolder);
+            }
+            Ok(place.inside(marks))
+        })
+    }
+
+    /// One item about to be deleted or entered: the identity and the reported
+    /// path of its open handle. `fold_case` marks a volume without stable
+    /// identifiers. Returns the place inside it.
+    pub(crate) fn check_item(
+        &self,
+        place: Place,
+        identity: Identity,
+        reported: &Path,
+        fold_case: bool,
+        protect_system_files: bool,
+    ) -> Result<Place, FailureReason> {
+        let marks = self.marks(identity);
+        let by_identity = if marks.app {
+            Some(Rule::App)
+        } else if marks.mount_root {
+            Some(Rule::MountRoot)
+        } else if marks.home || marks.above_home {
+            Some(Rule::Home)
+        } else {
+            (marks.system || marks.above_system || place.in_system).then_some(Rule::System)
+        };
+        let by_path = self.text_rule(reported, IGNORES_CASE || fold_case)?;
+        enforce(
+            by_identity.into_iter().chain(by_path).min(),
+            protect_system_files,
+        )?;
+        Ok(place.inside(marks))
+    }
+
+    fn marks(&self, identity: Identity) -> Marks {
+        self.identities.get(&identity).copied().unwrap_or_default()
+    }
+
+    /// Add the identities and the mount table to a list of locations.
+    pub(crate) fn recorded(self) -> Result<Self, ShredError> {
+        let network: Vec<PathBuf> = mount_points()
+            .map_err(detection_error)?
+            .into_iter()
+            .filter_map(|(path, network)| network.then_some(path))
+            .collect();
+        self.record(
+            mount_table().map_err(detection_error)?,
+            &network,
+            &identity_of,
+        )
+        .map_err(detection_error)
+    }
+
+    /// The protected locations of this computer.
+    pub fn detect() -> Result<Self, ShredError> {
+        let mut system = Vec::new();
+        for path in system_paths().map_err(detection_error)? {
+            // Both the name and what it resolves to, such as `/bin` and
+            // `/usr/bin`.
+            let resolved = resolve(&path).map_err(detection_error)?;
+            if resolved != path {
+                system.push(resolved);
+            }
+            system.push(path);
+        }
+        let home = account_home().and_then(|home| resolve(&home));
+        ProtectedLocations {
+            system,
+            mount_roots: mount_points()
+                .map_err(detection_error)?
+                .into_iter()
+                .map(|(path, _)| path)
+                .collect(),
+            home: Some(home.map_err(detection_error)?),
+            app: app_locations().map_err(detection_error)?,
+            ..ProtectedLocations::default()
+        }
+        .recorded()
+    }
+}
+
+fn detection_error(error: io::Error) -> ShredError {
+    ShredError::refused(
+        FailureReason::Io,
+        format!("protected locations could not be determined: {error}"),
+    )
+}
+
+/// Decide from the text of `path` alone.
+pub fn classify_target(path: &Path, at: &ProtectedLocations) -> TargetDecision {
+    at.rule(path, IGNORES_CASE)
+        .map_or(TargetDecision::Allowed, Rule::decision)
+}
+
+/// Decide for a target that is being added: the check deletion applies, on
+/// handles opened the way deletion opens them.
+pub fn check_target(
+    path: &Path,
+    at: &ProtectedLocations,
+    protect_system_files: bool,
+) -> Result<(), FailureReason> {
+    at.check_requested(path, protect_system_files)?;
+    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+        return Ok(());
+    };
+    // Deletion refuses links on the way; adding follows them to the folder
+    // that really holds the target.
+    let parent = resolve(parent).map_err(|_| FailureReason::Io)?;
+    let io = crate::shredder::platform_adapter();
+    let reason = |error: ShredError| error.failure_reason();
+    let dir = io.open_dir_for_check(&parent).map_err(reason)?;
+    let ancestors: Vec<Identity> = io
+        .ancestors(&dir)
+        .map_err(reason)?
+        .iter()
+        .map(|identity| (identity.mount_id(), identity.id()))
+        .collect();
+    let place = at.enter(&ancestors)?;
+    let node = io.inspect(&dir, name).map_err(reason)?;
+    let identity = io.identity(&node).map_err(reason)?;
+    at.check_item(
+        place,
+        (identity.mount_id(), identity.id()),
+        &io.reported_path(&node).map_err(reason)?,
+        !io.has_stable_ids(&dir).map_err(reason)?,
+        protect_system_files,
+    )
+    .map(|_| ())
+}
+
+/// Canonical form of a path; a path that does not exist stays as it is.
+fn resolve(path: &Path) -> io::Result<PathBuf> {
+    match std::fs::canonicalize(path) {
+        Ok(resolved) => Ok(without_verbatim_prefix(resolved)),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(path.to_path_buf()),
+        Err(error) => Err(error),
+    }
+}
+
+/// Windows reports resolved paths as `\\?\C:\...`.
+pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
+    #[cfg(windows)]
+    {
+        use std::path::Prefix;
+        if let Some(Component::Prefix(prefix)) = path.components().next() {
+            if matches!(prefix.kind(), Prefix::VerbatimDisk(_)) {
+                if let Some(plain) = path.to_str().and_then(|text| text.strip_prefix(r"\\?\")) {
+                    return PathBuf::from(plain);
+                }
+            }
+        }
+    }
+    path
+}
+
+/// The running program, its bundle or AppImage, and the data folder.
+fn app_locations() -> io::Result<Vec<PathBuf>> {
+    let program = resolve(&std::env::current_exe()?)?;
+    #[cfg(target_os = "macos")]
+    let container = program
+        .ancestors()
+        .find(|path| path.extension().is_some_and(|extension| extension == "app"))
+        .map(Path::to_path_buf);
+    #[cfg(target_os = "linux")]
+    let container = std::env::var_os("APPIMAGE")
+        .filter(|image| !image.is_empty())
+        .map(|image| resolve(Path::new(&image)))
+        .transpose()?;
+    #[cfg(not(any(target_os = "macos", target_os = "linux")))]
+    let container: Option<PathBuf> = None;
+    let data = resolve(&crate::paths::data_dir_path().map_err(io::Error::other)?)?;
+    Ok([Some(program), container, Some(data)]
+        .into_iter()
+        .flatten()
+        .collect())
+}
+
+#[cfg(unix)]
+fn system_paths() -> io::Result<Vec<PathBuf>> {
+    Ok(SYSTEM_PATHS.iter().map(PathBuf::from).collect())
+}
+
+#[cfg(windows)]
+fn system_paths() -> io::Result<Vec<PathBuf>> {
+    use windows::Win32::UI::Shell::{
+        FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Windows,
+    };
+    let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
+    for folder in [
+        &FOLDERID_Windows,
+        &FOLDERID_ProgramFiles,
+        &FOLDERID_ProgramFilesX86,
+        &FOLDERID_ProgramData,
+    ] {
+        paths.push(known_folder(folder)?);
+    }
+    Ok(paths)
+}
+
+#[cfg(windows)]
+fn known_folder(folder: &windows::core::GUID) -> io::Result<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows::Win32::System::Com::CoTaskMemFree;
+    use windows::Win32::UI::Shell::{SHGetKnownFolderPath, KF_FLAG_DONT_VERIFY};
+
+    // SAFETY: `folder` is a known folder id and no token means this user.
+    let pointer = unsafe { SHGetKnownFolderPath(folder, KF_FLAG_DONT_VERIFY, None) }
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    // SAFETY: success returns a NUL-terminated string owned by the caller.
+    let path = PathBuf::from(OsString::from_wide(unsafe { pointer.as_wide() }));
+    // SAFETY: the string came from the COM allocator and is freed once.
+    unsafe { CoTaskMemFree(Some(pointer.0 as *const _)) };
+    Ok(path)
+}
+
+/// The home of this account, from the account database rather than `HOME`.
+#[cfg(windows)]
+fn account_home() -> io::Result<PathBuf> {
+    known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile)
+}
+
+/// The home of this account, from the account database rather than `HOME`.
+#[cfg(unix)]
+fn account_home() -> io::Result<PathBuf> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    // Grown until the entry fits, so the first size decides nothing.
+    let mut buffer = vec![0u8; 1024];
+    loop {
+        let mut record = std::mem::MaybeUninit::<libc::passwd>::uninit();
+        let mut found = std::ptr::null_mut();
+        // SAFETY: the record, the buffer with its length and the result pointer
+        // are all writable for the duration of the call.
+        let status = unsafe {
+            libc::getpwuid_r(
+                libc::getuid(),
+                record.as_mut_ptr(),
+                buffer.as_mut_ptr().cast(),
+                buffer.len(),
+                &mut found,
+            )
+        };
+        if status == libc::ERANGE {
+            buffer.resize(buffer.len() * 2, 0);
+            continue;
+        }
+        if status != 0 {
+            return Err(io::Error::from_raw_os_error(status));
+        }
+        // SAFETY: a non-null result points to the initialized record, whose
+        // strings live in `buffer`.
+        let home = unsafe { found.as_ref().map(|entry| CStr::from_ptr(entry.pw_dir)) };
+        return match home {
+            Some(home) if !home.is_empty() => Ok(PathBuf::from(OsStr::from_bytes(home.to_bytes()))),
+            _ => Err(io::Error::other("the account database has no home folder")),
+        };
+    }
+}
+
+#[cfg(unix)]
+pub(crate) fn identity_of(path: &Path) -> io::Result<Identity> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = std::fs::metadata(path)?;
+    // `dev` is what the deletion walk calls the mount id.
+    Ok((metadata.dev(), u128::from(metadata.ino())))
+}
+
+#[cfg(windows)]
+pub(crate) fn identity_of(path: &Path) -> io::Result<Identity> {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(path)?;
+    let identity = crate::shredder::root_execution::windows::query_identity(file.as_raw_handle())
+        .map_err(|error| io::Error::other(error.to_string()))?;
+    Ok((identity.mount_id(), identity.id()))
+}
+
+/// Every mount point, and whether it is a network filesystem.
+#[cfg(target_os = "linux")]
+fn mount_points() -> io::Result<Vec<(PathBuf, bool)>> {
+    Ok(mount_table()?
+        .into_iter()
+        .map(|mount| {
+            let kind = mount.filesystem.as_str();
+            let network = matches!(
+                kind,
+                "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "9p" | "afs" | "ncpfs"
+            ) || kind.starts_with("fuse");
+            (mount.point, network)
+        })
+        .collect())
+}
+
+#[cfg(target_os = "linux")]
+fn mount_table() -> io::Result<Vec<Mount>> {
+    let table = std::fs::read("/proc/self/mountinfo")?;
+    parse_mountinfo(&table).ok_or_else(|| io::Error::other("unreadable mount table"))
+}
+
+#[cfg(not(target_os = "linux"))]
+fn mount_table() -> io::Result<Vec<Mount>> {
+    Ok(Vec::new())
+}
+
+/// The format of `proc_pid_mountinfo(5)`: the device is the third field, the
+/// root the fourth, the mount point the fifth, and the filesystem follows `-`.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn parse_mountinfo(table: &[u8]) -> Option<Vec<Mount>> {
+    use std::os::unix::ffi::OsStringExt;
+
+    let text = |field: &[u8]| String::from_utf8(field.to_vec()).ok();
+    // Spaces, tabs, newlines and backslashes are written as `\ooo`.
+    let path = |field: &[u8]| {
+        let mut bytes = Vec::with_capacity(field.len());
+        let mut rest = field;
+        while let Some((&byte, after)) = rest.split_first() {
+            if byte == b'\\' {
+                let code = std::str::from_utf8(after.get(..3)?).ok()?;
+                bytes.push(u8::from_str_radix(code, 8).ok()?);
+                rest = &after[3..];
+            } else {
+                bytes.push(byte);
+                rest = after;
+            }
+        }
+        Some(PathBuf::from(OsString::from_vec(bytes)))
+    };
+
+    table
+        .split(|&byte| byte == b'\n')
+        .filter(|line| !line.is_empty())
+        .map(|line| {
+            let fields: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
+            let separator = fields.iter().position(|&field| field == b"-")?;
+            Some(Mount {
+                device: text(fields.get(2)?)?,
+                root: path(fields.get(3)?)?,
+                point: path(fields.get(4)?)?,
+                filesystem: text(fields.get(separator + 1)?)?,
+            })
+        })
+        .collect()
+}
+
+#[cfg(target_os = "macos")]
+fn mount_points() -> io::Result<Vec<(PathBuf, bool)>> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+
+    // SAFETY: a null buffer asks only for the number of filesystems.
+    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+    let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
+    let mut list = Vec::<libc::statfs>::with_capacity(count);
+    let size = libc::c_int::try_from(count * std::mem::size_of::<libc::statfs>())
+        .map_err(io::Error::other)?;
+    // SAFETY: `list` has room for `size` bytes.
+    let filled = unsafe { libc::getfsstat(list.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+    let filled = usize::try_from(filled).map_err(|_| io::Error::last_os_error())?;
+    // SAFETY: the call initialized `filled` records, within the capacity.
+    unsafe { list.set_len(filled.min(count)) };
+    Ok(list
+        .iter()
+        .map(|entry| {
+            // SAFETY: the system NUL-terminates `f_mntonname`.
+            let point = unsafe { CStr::from_ptr(entry.f_mntonname.as_ptr()) };
+            (
+                PathBuf::from(OsStr::from_bytes(point.to_bytes())),
+                entry.f_flags & libc::MNT_LOCAL as u32 == 0,
+            )
+        })
+        .collect())
+}
+
+/// Drive letters and folder mounts of every volume. A `subst` drive is not a
+/// volume, so the folder behind it is not treated as a mount root.
+#[cfg(windows)]
+fn mount_points() -> io::Result<Vec<(PathBuf, bool)>> {
+    use std::os::windows::ffi::OsStringExt;
+    use windows_sys::Win32::Foundation::{
+        ERROR_MORE_DATA, ERROR_NO_MORE_FILES, INVALID_HANDLE_VALUE,
+    };
+    use windows_sys::Win32::Storage::FileSystem::{
+        FindFirstVolumeW, FindNextVolumeW, FindVolumeClose, GetVolumePathNamesForVolumeNameW,
+    };
+
+    let last_error_is = |code: u32| io::Error::last_os_error().raw_os_error() == Some(code as i32);
+    // A volume GUID path is 49 characters; MAX_PATH leaves room.
+    let mut volume = [0u16; 260];
+    // SAFETY: `volume` is writable for its stated length.
+    let search = unsafe { FindFirstVolumeW(volume.as_mut_ptr(), volume.len() as u32) };
+    if search == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
+    let mut points = Vec::new();
+    let result = loop {
+        let mut names = vec![0u16; 260];
+        let mut needed = 0u32;
+        let listed = loop {
+            // SAFETY: `volume` is NUL-terminated and `names` is writable for
+            // its stated length.
+            let ok = unsafe {
+                GetVolumePathNamesForVolumeNameW(
+                    volume.as_ptr(),
+                    names.as_mut_ptr(),
+                    names.len() as u32,
+                    &mut needed,
+                )
+            };
+            if ok != 0 {
+                break Ok(());
+            }
+            if !last_error_is(ERROR_MORE_DATA) {
+                break Err(io::Error::last_os_error());
+            }
+            names.resize(needed as usize, 0);
+        };
+        if let Err(error) = listed {
+            break Err(error);
+        }
+        points.extend(
+            names
+                .split(|&unit| unit == 0)
+                .take_while(|name| !name.is_empty())
+                .map(|name| (PathBuf::from(OsString::from_wide(name)), false)),
+        );
+        // SAFETY: `search` is open and `volume` is writable for its length.
+        if unsafe { FindNextVolumeW(search, volume.as_mut_ptr(), volume.len() as u32) } == 0 {
+            break if last_error_is(ERROR_NO_MORE_FILES) {
+                Ok(())
+            } else {
+                Err(io::Error::last_os_error())
+            };
+        }
+    };
+    // SAFETY: `search` came from FindFirstVolumeW and is closed once.
+    unsafe { FindVolumeClose(search) };
+    result.map(|()| points)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn paths(list: &[&str]) -> Vec<PathBuf> {
+        list.iter().map(PathBuf::from).collect()
+    }
+
+    fn locations(home: &str) -> ProtectedLocations {
+        ProtectedLocations {
+            system: paths(&["/usr", "/library", "/var", "/private/var"]),
+            mount_roots: paths(&["/", "/mnt/disk"]),
+            home: Some(PathBuf::from(home)),
+            app: paths(&["/home/u/tools/knockknock", "/home/u/tools/KnockKnock-data"]),
+            ..ProtectedLocations::default()
+        }
+    }
+
+    fn classify(path: &str, at: &ProtectedLocations) -> TargetDecision {
+        classify_target(Path::new(path), at)
+    }
+
+    const SYSTEM: TargetDecision = TargetDecision::Protected(ProtectedKind::System);
+    const MOUNT_ROOT: TargetDecision = TargetDecision::Protected(ProtectedKind::MountRoot);
+    const HOME: TargetDecision = TargetDecision::Protected(ProtectedKind::Home);
+    const APP: TargetDecision = TargetDecision::Refused(FailureReason::AppFolder);
+
+    #[test]
+    fn protects_system_mount_roots_and_home_by_component() {
+        let at = locations("/home/u");
+        for (path, expected) in [
+            ("/usr/bin/x", SYSTEM),
+            ("/usr", SYSTEM),
+            ("/private/var/db", SYSTEM),
+            ("/private", SYSTEM),
+            ("/", MOUNT_ROOT),
+            ("/mnt/disk", MOUNT_ROOT),
+            ("/home", HOME),
+            ("/home/u", HOME),
+            ("/usrlocal", TargetDecision::Allowed),
+            ("/library-notes", TargetDecision::Allowed),
+            ("/home/u/x", TargetDecision::Allowed),
+            ("/mnt/disk/x", TargetDecision::Allowed),
+        ] {
+            assert_eq!(classify(path, &at), expected, "{path}");
+        }
+    }
+
+    #[test]
+    fn a_home_under_a_system_prefix_stays_usable() {
+        let at = locations("/var/home/u");
+        assert_eq!(classify("/var/home/u/x", &at), TargetDecision::Allowed);
+        assert_eq!(classify("/var/log", &at), SYSTEM);
+        assert_eq!(classify("/var/home/other", &at), SYSTEM);
+        assert_eq!(classify("/var/home/u", &at), HOME);
+        assert_eq!(classify("/var/home", &at), HOME);
+    }
+
+    #[test]
+    fn a_system_home_exempts_nothing() {
+        let is_system = locations("/var");
+        assert_eq!(classify("/var/log", &is_system), SYSTEM);
+
+        // A home that contains a system directory.
+        let mut above = locations("/srv");
+        above.system = paths(&["/srv/system"]);
+        assert_eq!(classify("/srv/system/x", &above), SYSTEM);
+    }
+
+    #[test]
+    fn inside_home_exempts_only_from_system() {
+        let mut at = locations("/var/home/u");
+        at.mount_roots.push(PathBuf::from("/var/home/u/disk"));
+        at.app = paths(&["/var/home/u/knockknock"]);
+        assert_eq!(classify("/var/home/u/disk", &at), MOUNT_ROOT);
+        assert_eq!(classify("/var/home/u/knockknock", &at), APP);
+    }
+
+    #[test]
+    fn the_app_is_refused_but_its_neighbours_and_parents_are_not() {
+        let at = locations("/home/u");
+        assert_eq!(classify("/home/u/tools/knockknock", &at), APP);
+        assert_eq!(classify("/home/u/tools/KnockKnock-data", &at), APP);
+        assert_eq!(classify("/home/u/tools/KnockKnock-data/a/b", &at), APP);
+        assert_eq!(
+            classify("/home/u/tools/notes.txt", &at),
+            TargetDecision::Allowed
+        );
+        assert_eq!(classify("/home/u/tools", &at), TargetDecision::Allowed);
+    }
+
+    #[test]
+    fn case_matters_only_where_the_filesystem_ignores_it() {
+        let at = locations("/home/u");
+        let expected = if cfg!(any(windows, target_os = "macos")) {
+            SYSTEM
+        } else {
+            TargetDecision::Allowed
+        };
+        assert_eq!(classify("/USR/bin", &at), expected);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn protects_windows_drive_paths() {
+        let at = ProtectedLocations {
+            system: paths(&[r"C:\Windows", r"C:\Program Files"]),
+            home: Some(PathBuf::from(r"C:\Users\u")),
+            ..ProtectedLocations::default()
+        };
+        assert_eq!(classify(r"c:\windows\x", &at), SYSTEM);
+        assert_eq!(classify(r"C:\", &at), MOUNT_ROOT);
+        assert_eq!(classify(r"C:\Users", &at), HOME);
+        assert_eq!(classify(r"C:\Windows.old", &at), TargetDecision::Allowed);
+    }
+
+    /// Fake identities: every listed path has its own number, and two names
+    /// given the same number are the same object.
+    fn identities(
+        list: &'static [(&'static str, u128)],
+    ) -> impl Fn(&Path) -> std::io::Result<Identity> {
+        move |path: &Path| {
+            list.iter()
+                .find(|(name, _)| Path::new(name) == path)
+                .map(|&(_, number)| (1, number))
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        }
+    }
+
+    const FILES: &[(&str, u128)] = &[
+        ("/", 1),
+        ("/var", 2),
+        ("/var/home", 3),
+        ("/var/home/u", 4),
+        ("/usr", 5),
+        ("/srv", 6),
+        ("/srv/apps", 7),
+        ("/srv/apps/kk", 8),
+        ("/srv/apps/KnockKnock-data", 9),
+        ("/mnt", 10),
+        ("/mnt/disk", 11),
+    ];
+
+    fn recorded() -> ProtectedLocations {
+        ProtectedLocations {
+            system: paths(&["/usr", "/var", "/nowhere"]),
+            mount_roots: paths(&["/", "/mnt/disk"]),
+            home: Some(PathBuf::from("/var/home/u")),
+            app: paths(&["/srv/apps/kk", "/srv/apps/KnockKnock-data"]),
+            ..ProtectedLocations::default()
+        }
+        .record(Vec::new(), &[], &identities(FILES))
+        .expect("record fake locations")
+    }
+
+    /// Check an item whose reported path is harmless, so that only identities
+    /// can refuse it.
+    fn item(
+        at: &ProtectedLocations,
+        ancestors: &[u128],
+        number: u128,
+        protect: bool,
+    ) -> Result<Place, FailureReason> {
+        let ancestors: Vec<Identity> = ancestors.iter().map(|&number| (1, number)).collect();
+        let place = at.enter(&ancestors)?;
+        at.check_item(
+            place,
+            (1, number),
+            Path::new("/tmp/another-name"),
+            false,
+            protect,
+        )
+    }
+
+    #[test]
+    fn another_name_for_a_protected_folder_is_refused_by_identity() {
+        let at = recorded();
+        let refused = [
+            (&[1][..], 5, FailureReason::ProtectedSystem),
+            (&[1, 90], 5, FailureReason::ProtectedSystem),
+            // `/var` is a system folder and above the home: the home wins.
+            (&[1, 90], 2, FailureReason::ProtectedHome),
+            (&[1, 5], 90, FailureReason::ProtectedSystem),
+            (&[1, 90, 5, 91], 92, FailureReason::ProtectedSystem),
+            (&[1], 11, FailureReason::ProtectedMountRoot),
+            (&[1, 2, 3], 4, FailureReason::ProtectedHome),
+            (&[1, 2], 3, FailureReason::ProtectedHome),
+            (&[1], 8, FailureReason::AppFolder),
+            (&[1], 9, FailureReason::AppFolder),
+            (&[1, 9], 90, FailureReason::AppFolder),
+            (&[1, 9, 90], 91, FailureReason::AppFolder),
+        ];
+        for (ancestors, number, expected) in refused {
+            assert_eq!(
+                item(&at, ancestors, number, true),
+                Err(expected),
+                "{ancestors:?} -> {number}"
+            );
+        }
+        assert!(
+            item(&at, &[1, 6], 7, true).is_ok(),
+            "a parent of the program"
+        );
+    }
+
+    #[test]
+    fn passing_the_home_leaves_the_system_prefix_behind() {
+        let at = recorded();
+        assert!(item(&at, &[1, 2, 3, 4], 90, true).is_ok());
+        assert!(item(&at, &[1, 2, 3, 4, 90], 91, true).is_ok());
+        assert_eq!(
+            item(&at, &[1, 2, 3], 90, true),
+            Err(FailureReason::ProtectedSystem)
+        );
+        // A system directory reached again from inside the home, as a bind
+        // mount or a second mount would show it.
+        assert_eq!(
+            item(&at, &[1, 2, 3, 4], 5, true),
+            Err(FailureReason::ProtectedSystem)
+        );
+        assert_eq!(
+            item(&at, &[1, 2, 3, 4, 5], 90, true),
+            Err(FailureReason::ProtectedSystem)
+        );
+    }
+
+    #[test]
+    fn a_child_inherits_where_its_folder_is() {
+        let at = recorded();
+        let home = at.enter(&[(1, 1), (1, 2), (1, 3), (1, 4)]).unwrap();
+        let folder = at
+            .check_item(home, (1, 90), Path::new("/tmp/f"), false, true)
+            .unwrap();
+        assert!(at
+            .check_item(folder, (1, 91), Path::new("/tmp/f/x"), false, true)
+            .is_ok());
+        assert_eq!(
+            at.check_item(folder, (1, 5), Path::new("/tmp/f/usr"), false, true),
+            Err(FailureReason::ProtectedSystem)
+        );
+    }
+
+    #[test]
+    fn the_reported_path_refuses_what_identity_does_not_know() {
+        let at = recorded();
+        let ancestors = at.enter(&[(1, 1)]).unwrap();
+        for (path, expected) in [
+            ("/usr/share/x", FailureReason::ProtectedSystem),
+            ("/mnt/disk", FailureReason::ProtectedMountRoot),
+            ("/srv/apps/KnockKnock-data/x", FailureReason::AppFolder),
+        ] {
+            assert_eq!(
+                at.check_item(ancestors, (1, 90), Path::new(path), false, true),
+                Err(expected),
+                "{path}"
+            );
+        }
+    }
+
+    #[test]
+    fn names_compare_without_case_on_volumes_without_stable_ids() {
+        let at = recorded();
+        let start = Place::default();
+        assert_eq!(
+            at.check_item(start, (7, 90), Path::new("/SRV/APPS/KK"), true, true),
+            Err(FailureReason::AppFolder)
+        );
+    }
+
+    #[test]
+    fn switching_protection_off_still_refuses_the_app() {
+        let at = recorded();
+        for (ancestors, number) in [
+            (&[1][..], 5),
+            (&[1], 1),
+            (&[1], 11),
+            (&[1, 2, 3], 4),
+            (&[1, 5], 90),
+        ] {
+            assert!(item(&at, ancestors, number, false).is_ok(), "{number}");
+        }
+        for path in [
+            "/usr/bin/x",
+            "/usr",
+            "/",
+            "/var",
+            "/var/home/u",
+            "/mnt/disk",
+        ] {
+            assert_eq!(at.check_requested(Path::new(path), false), Ok(()), "{path}");
+        }
+        assert_eq!(item(&at, &[1], 8, false), Err(FailureReason::AppFolder));
+        assert_eq!(item(&at, &[1, 9], 90, false), Err(FailureReason::AppFolder));
+        assert_eq!(
+            at.check_requested(Path::new("/srv/apps/kk"), false),
+            Err(FailureReason::AppFolder)
+        );
+    }
+
+    #[test]
+    fn an_unreadable_identity_of_a_location_fails_the_detection() {
+        let denied = |_: &Path| -> std::io::Result<Identity> {
+            Err(std::io::ErrorKind::PermissionDenied.into())
+        };
+        let locations = ProtectedLocations {
+            system: paths(&["/usr"]),
+            ..ProtectedLocations::default()
+        };
+        assert!(locations.record(Vec::new(), &[], &denied).is_err());
+
+        // A volume that cannot be opened cannot be walked into either.
+        let locations = ProtectedLocations {
+            mount_roots: paths(&["/mnt/locked"]),
+            ..ProtectedLocations::default()
+        };
+        assert!(locations.record(Vec::new(), &[], &denied).is_ok());
+    }
+
+    fn mount(device: &str, root: &str, point: &str) -> Mount {
+        Mount {
+            device: device.to_string(),
+            root: PathBuf::from(root),
+            point: PathBuf::from(point),
+            filesystem: "ext4".to_string(),
+        }
+    }
+
+    fn with_mounts(home: &str, mounts: Vec<Mount>) -> ProtectedLocations {
+        let mut mount_roots: Vec<PathBuf> =
+            mounts.iter().map(|mount| mount.point.clone()).collect();
+        mount_roots.dedup();
+        ProtectedLocations {
+            system: paths(&["/usr", "/var"]),
+            mount_roots,
+            home: Some(PathBuf::from(home)),
+            app: paths(&["/home/u/apps/KnockKnock-data"]),
+            ..ProtectedLocations::default()
+        }
+        .record(mounts, &[], &|_: &Path| {
+            Err(std::io::ErrorKind::NotFound.into())
+        })
+        .expect("record fake mounts")
+    }
+
+    #[test]
+    fn a_mount_of_protected_data_is_refused_wherever_it_is() {
+        let at = with_mounts(
+            "/home/u",
+            vec![
+                mount("8:1", "/", "/"),
+                mount("8:1", "/usr/share", "/home/u/share"),
+                mount("8:1", "/", "/home/u/again"),
+                mount("8:1", "/home/u/apps/KnockKnock-data", "/home/u/data"),
+                mount("8:2", "/", "/usr/local"),
+                mount("8:2", "/", "/home/u/local"),
+                mount("8:1", "/home/u/music", "/home/u/songs"),
+                // The whole disk again, under a system folder.
+                mount("8:1", "/", "/var/lib/chroot"),
+            ],
+        );
+        for (path, expected) in [
+            ("/home/u/share/doc", FailureReason::ProtectedSystem),
+            ("/home/u/again/usr/bin", FailureReason::ProtectedSystem),
+            ("/home/u/local/x", FailureReason::ProtectedSystem),
+            ("/home/u/data/vault", FailureReason::AppFolder),
+            ("/home/u/share", FailureReason::ProtectedMountRoot),
+        ] {
+            assert_eq!(
+                at.check_requested(Path::new(path), true),
+                Err(expected),
+                "{path}"
+            );
+        }
+        for path in ["/home/u/songs/a", "/home/u/again/home/u/x", "/home/u/x"] {
+            assert_eq!(at.check_requested(Path::new(path), true), Ok(()), "{path}");
+        }
+        // The same on the path the system reports for a handle.
+        assert_eq!(
+            at.check_item(
+                Place::default(),
+                (1, 1),
+                Path::new("/home/u/share/doc"),
+                false,
+                true
+            ),
+            Err(FailureReason::ProtectedSystem)
+        );
+    }
+
+    #[test]
+    fn a_home_on_its_own_mount_under_a_system_prefix_stays_usable() {
+        let own_mount = with_mounts(
+            "/var/home/u",
+            vec![
+                mount("8:1", "/", "/"),
+                mount("8:2", "/", "/var/home/u"),
+                mount("8:3", "/", "/var/home/u/disk"),
+            ],
+        );
+        for path in ["/var/home/u/x", "/var/home/u/disk/x"] {
+            assert_eq!(
+                own_mount.check_requested(Path::new(path), true),
+                Ok(()),
+                "{path}"
+            );
+        }
+
+        // `/var` and `/home` are views into the same filesystem.
+        let shared = with_mounts(
+            "/var/home/u",
+            vec![
+                mount("8:1", "/", "/"),
+                mount("8:1", "/deploy/var", "/var"),
+                mount("8:1", "/deploy/var/home", "/home"),
+            ],
+        );
+        assert_eq!(shared.check_requested(Path::new("/home/u/x"), true), Ok(()));
+        assert_eq!(
+            shared.check_requested(Path::new("/var/log"), true),
+            Err(FailureReason::ProtectedSystem)
+        );
+    }
+
+    #[test]
+    fn a_path_outside_every_mount_is_refused() {
+        let at = with_mounts("/home/u", vec![mount("8:2", "/", "/data")]);
+        assert_eq!(
+            at.check_requested(Path::new("/home/u/x"), true),
+            Err(FailureReason::Io)
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_escaped_mount_points_and_refuses_a_broken_table() {
+        let table =
+            b"36 35 98:0 /sub\\040dir /mnt/a\\011b\\134c rw,noatime master:1 - ext4 /dev/root rw\n";
+        assert_eq!(
+            parse_mountinfo(table),
+            Some(vec![Mount {
+                device: "98:0".to_string(),
+                root: PathBuf::from("/sub dir"),
+                point: PathBuf::from("/mnt/a\tb\\c"),
+                filesystem: "ext4".to_string(),
+            }])
+        );
+        assert_eq!(parse_mountinfo(b"36 35 98:0 / /mnt rw\n"), None);
+    }
+}

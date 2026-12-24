@@ -8,7 +8,7 @@ use std::fs::File;
 use std::mem::{size_of, MaybeUninit};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard};
 
@@ -22,9 +22,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FlushFileBuffers,
     GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
-    FILE_DISPOSITION_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, SetFileInformationByHandle,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_INFO_BY_HANDLE_CLASS,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -71,6 +71,8 @@ struct HandleEntry {
     identity: NodeIdentity,
     name: OsString,
     parent_id: Option<u64>,
+    /// For a directory opened by path, every directory passed on the way.
+    ancestors: Vec<NodeIdentity>,
     /// Holds read, write and delete access; otherwise attributes only.
     upgraded: bool,
 }
@@ -165,6 +167,60 @@ pub(crate) struct WindowsSecureTreeIo {
 }
 
 impl WindowsSecureTreeIo {
+    /// Open `path` one component at a time; `last` is the access asked for
+    /// on the final directory.
+    fn walk(&self, path: &Path, last: OpenRole) -> Result<DirHandle, ShredError> {
+        let (drive_letter, components) = validate_dir_path(path)?;
+        let volume_root = format!("{}:\\", drive_letter as char);
+        let mut current = open_fixed_volume_root(&volume_root)?;
+        let volume_identity = query_identity(current.as_raw_handle())?;
+        let mut identity = volume_identity;
+        let mut ancestors = vec![volume_identity];
+
+        for (index, component) in components.iter().enumerate() {
+            let role = if index + 1 == components.len() {
+                last
+            } else {
+                OpenRole::Traverse
+            };
+            let opened = open_relative(current.as_raw_handle(), component, role)?;
+            if opened.identity.kind() == NodeKind::Link {
+                return Err(ShredError::refused(
+                    FailureReason::Link,
+                    "reparse point in execution root is not safe",
+                ));
+            }
+            if opened.identity.kind() != NodeKind::Directory {
+                return Err(ShredError::ValidationFailed(
+                    "root path component is not a directory".to_string(),
+                ));
+            }
+            if opened.identity.mount_id() != volume_identity.mount_id() {
+                return Err(ShredError::refused(
+                    FailureReason::OtherMount,
+                    "volume crossing detected while opening root",
+                ));
+            }
+            current = opened.handle;
+            identity = opened.identity;
+            ancestors.push(identity);
+        }
+
+        let mut table = self.lock_table()?;
+        let id = Self::insert_entry(
+            &mut table,
+            HandleEntry {
+                handle: current,
+                identity,
+                name: OsString::new(),
+                parent_id: None,
+                ancestors,
+                upgraded: true,
+            },
+        )?;
+        Ok(DirHandle::new(id))
+    }
+
     pub(crate) fn new() -> Self {
         Self {
             table: Mutex::new(HandleTable {
@@ -256,52 +312,24 @@ fn access(role: OpenRole) -> u32 {
 
 impl SecureTreeIo for WindowsSecureTreeIo {
     fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
-        let (drive_letter, components) = validate_dir_path(path)?;
-        let volume_root = format!("{}:\\", drive_letter as char);
-        let mut current = open_fixed_volume_root(&volume_root)?;
-        let volume_identity = query_identity(current.as_raw_handle())?;
-        let mut identity = volume_identity;
+        self.walk(path, OpenRole::RenameParent)
+    }
 
-        for (index, component) in components.iter().enumerate() {
-            let role = if index + 1 == components.len() {
-                OpenRole::RenameParent
-            } else {
-                OpenRole::Traverse
-            };
-            let opened = open_relative(current.as_raw_handle(), component, role)?;
-            if opened.identity.kind() == NodeKind::Link {
-                return Err(ShredError::refused(
-                    FailureReason::Link,
-                    "reparse point in execution root is not safe",
-                ));
-            }
-            if opened.identity.kind() != NodeKind::Directory {
-                return Err(ShredError::ValidationFailed(
-                    "root path component is not a directory".to_string(),
-                ));
-            }
-            if opened.identity.mount_id() != volume_identity.mount_id() {
-                return Err(ShredError::refused(
-                    FailureReason::OtherMount,
-                    "volume crossing detected while opening root",
-                ));
-            }
-            current = opened.handle;
-            identity = opened.identity;
-        }
+    fn open_dir_for_check(&self, path: &Path) -> Result<DirHandle, ShredError> {
+        self.walk(path, OpenRole::Traverse)
+    }
 
-        let mut table = self.lock_table()?;
-        let id = Self::insert_entry(
-            &mut table,
-            HandleEntry {
-                handle: current,
-                identity,
-                name: OsString::new(),
-                parent_id: None,
-                upgraded: true,
-            },
-        )?;
-        Ok(DirHandle::new(id))
+    fn ancestors(&self, dir: &DirHandle) -> Result<Vec<NodeIdentity>, ShredError> {
+        Ok(self.lock_table()?.entry(dir.id())?.ancestors.clone())
+    }
+
+    fn reported_path(&self, node: &NodeHandle) -> Result<PathBuf, ShredError> {
+        final_path(
+            self.lock_table()?
+                .verified(node.id())?
+                .handle
+                .as_raw_handle(),
+        )
     }
 
     fn enumerate(&self, dir: &DirHandle) -> Result<Vec<ChildName>, ShredError> {
@@ -324,6 +352,7 @@ impl SecureTreeIo for WindowsSecureTreeIo {
                 identity: opened.identity,
                 name: name.to_os_string(),
                 parent_id: Some(parent.id()),
+                ancestors: Vec::new(),
                 upgraded: false,
             },
         )?;
@@ -747,7 +776,7 @@ fn query_link_count(handle: RawHandle) -> Result<u64, ShredError> {
     Ok(information.nNumberOfLinks as u64)
 }
 
-fn query_identity(handle: RawHandle) -> Result<NodeIdentity, ShredError> {
+pub(crate) fn query_identity(handle: RawHandle) -> Result<NodeIdentity, ShredError> {
     let mut information = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
     // SAFETY: `information` is writable storage for the documented structure and
     // `handle` is owned by the caller.
@@ -885,6 +914,34 @@ fn filesystem_name(handle: RawHandle) -> Result<String, ShredError> {
         .position(|&unit| unit == 0)
         .unwrap_or(name.len());
     Ok(String::from_utf16_lossy(&name[..length]))
+}
+
+/// The path of an open handle, with long names and the real drive.
+fn final_path(handle: RawHandle) -> Result<PathBuf, ShredError> {
+    let mut buffer = vec![0u16; 260];
+    loop {
+        // SAFETY: `buffer` is writable for its stated length. Flags 0 are
+        // VOLUME_NAME_DOS and FILE_NAME_NORMALIZED.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                handle as HANDLE,
+                buffer.as_mut_ptr(),
+                buffer.len() as u32,
+                0,
+            )
+        } as usize;
+        if length == 0 {
+            return Err(io_error("handle path", std::io::Error::last_os_error()));
+        }
+        // A short buffer is answered with the size it needs.
+        if length < buffer.len() {
+            buffer.truncate(length);
+            return Ok(crate::shredder::policy::without_verbatim_prefix(
+                PathBuf::from(OsString::from_wide(&buffer)),
+            ));
+        }
+        buffer.resize(length, 0);
+    }
 }
 
 fn duplicate_raw_handle(handle: RawHandle) -> Result<HANDLE, ShredError> {
@@ -1251,6 +1308,36 @@ mod tests {
         }
         // SAFETY: CreateFileW returned a valid owned handle exactly once.
         Ok(unsafe { OwnedHandle::from_raw_handle(handle.0 as RawHandle) })
+    }
+
+    /// A drive that grants "Modify" does not let its users delete a folder's
+    /// children by the folder's rights. Checking a target only reads.
+    #[test]
+    fn checking_needs_no_rename_rights_on_the_containing_folder() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let folder = directory.path().join("modify-only");
+        std::fs::create_dir(&folder).expect("create folder");
+        let user = std::env::var("USERNAME").expect("user name");
+        let icacls = |arguments: &[&str]| {
+            let status = std::process::Command::new("icacls")
+                .arg(&folder)
+                .args(arguments)
+                .stdout(std::process::Stdio::null())
+                .status()
+                .expect("run icacls");
+            assert!(status.success(), "{arguments:?}");
+        };
+        icacls(&["/deny", &format!("{user}:(DC)")]);
+        let io = WindowsSecureTreeIo::new();
+        let folder_path = std::fs::canonicalize(&folder).expect("canonical folder");
+        let folder_path = crate::shredder::policy::without_verbatim_prefix(folder_path);
+
+        let for_deletion = io.open_dir_nofollow(&folder_path).map(|_| ());
+        let for_check = io.open_dir_for_check(&folder_path).map(|_| ());
+
+        icacls(&["/remove:d", &user]);
+        assert!(for_deletion.is_err(), "the denial did not take effect");
+        for_check.expect("open for checking");
     }
 
     /// Holds `path` open like the shell does: a share mode that excludes

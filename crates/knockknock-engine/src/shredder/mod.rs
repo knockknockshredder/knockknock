@@ -6,6 +6,7 @@ pub mod errors;
 pub mod journal;
 pub mod logging;
 pub mod platform;
+pub mod policy;
 pub mod progress;
 pub mod root_execution;
 pub mod traits;
@@ -239,6 +240,7 @@ fn platform_adapter() -> Arc<dyn SecureTreeIo> {
 pub fn execute_roots_core(
     request: ExecuteRootsRequest,
     policy: DeletionPolicy,
+    protection: &policy::Protection,
     progress: Arc<dyn ProgressReporter>,
     cancel: &CancellationToken,
     journal: &JournalStore,
@@ -253,6 +255,7 @@ pub fn execute_roots_core(
     run_roots(
         request,
         policy,
+        protection,
         adapter.as_ref(),
         &file_shredder,
         journal,
@@ -264,3 +267,5 @@ pub fn execute_roots_core(
 
 #[cfg(all(test, feature = "disposable-tests"))]
 mod execute_roots_tests;
+#[cfg(all(test, feature = "disposable-tests"))]
+mod protection_tests;

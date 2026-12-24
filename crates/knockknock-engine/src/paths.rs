@@ -63,6 +63,11 @@ fn app_root_dir() -> Result<PathBuf, String> {
     }
 }
 
+/// Where the data folder belongs, without creating it.
+pub(crate) fn data_dir_path() -> Result<PathBuf, String> {
+    Ok(app_root_dir()?.join("KnockKnock-data"))
+}
+
 /// `KnockKnock-data/` next to the app — the single root for all
 /// persisted state (PIN, vault, journal, settings, WebView data).
 ///
@@ -73,8 +78,7 @@ fn app_root_dir() -> Result<PathBuf, String> {
 /// (e.g. app placed in a read-only location). User-facing guidance is
 /// added by lib.rs's startup_fatal, not here.
 pub fn portable_data_dir() -> Result<PathBuf, String> {
-    let root = app_root_dir()?;
-    let data_dir = root.join("KnockKnock-data");
+    let data_dir = data_dir_path()?;
 
     std::fs::create_dir_all(&data_dir).map_err(|e| {
         format!(

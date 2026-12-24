@@ -11,6 +11,7 @@ use crate::shredder::errors::ShredError;
 #[cfg(feature = "disposable-tests")]
 use crate::shredder::journal::{JournalEntry, JournalNodeIdentity, JournalNodeKind};
 use crate::shredder::journal::{JournalIo, JournalStore};
+use crate::shredder::policy::{ProtectedLocations, Protection};
 use crate::shredder::progress::NoopProgressReporter;
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::{
@@ -68,6 +69,13 @@ struct FakeIo {
     cancel_token: Option<CancellationToken>,
     cancel_on_nth_event: Option<(String, usize)>,
     events: Arc<Mutex<FakeEvents>>,
+    /// Where each inspected node was found.
+    found: Mutex<HashMap<u64, PathBuf>>,
+    /// Paths the system reports instead of where a node was found.
+    reported: HashMap<u64, PathBuf>,
+    /// Directories passed on the way to a parent, when not just the parent.
+    passed: HashMap<PathBuf, Vec<NodeIdentity>>,
+    fail_reported_path: HashSet<u64>,
 }
 
 impl FakeIo {
@@ -95,6 +103,10 @@ impl FakeIo {
             cancel_token: None,
             cancel_on_nth_event: None,
             events: Arc::new(Mutex::new(FakeEvents::default())),
+            found: Mutex::new(HashMap::new()),
+            reported: HashMap::new(),
+            passed: HashMap::new(),
+            fail_reported_path: HashSet::new(),
         }
     }
 
@@ -267,6 +279,30 @@ impl SecureTreeIo for FakeIo {
         ))
     }
 
+    fn ancestors(&self, dir: &DirHandle) -> Result<Vec<NodeIdentity>, ShredError> {
+        match self
+            .parent_path(dir.id())
+            .and_then(|path| self.passed.get(&path))
+        {
+            Some(passed) => Ok(passed.clone()),
+            None => Ok(vec![self.identity(&dir.as_node())?]),
+        }
+    }
+
+    fn reported_path(&self, node: &NodeHandle) -> Result<PathBuf, ShredError> {
+        if self.fail_reported_path.contains(&node.id()) {
+            return Err(ShredError::refused(
+                FailureReason::Io,
+                "injected path failure",
+            ));
+        }
+        self.reported
+            .get(&node.id())
+            .cloned()
+            .or_else(|| self.found.lock().unwrap().get(&node.id()).cloned())
+            .ok_or_else(not_found)
+    }
+
     fn enumerate(&self, dir: &DirHandle) -> Result<Vec<ChildName>, ShredError> {
         self.record("enumerate");
         if self.fail_enumerate.contains(&dir.id()) {
@@ -298,6 +334,11 @@ impl SecureTreeIo for FakeIo {
         let mut events = self.events.lock().unwrap();
         events.open_handles.insert(handle);
         events.most_open_handles = events.most_open_handles.max(events.open_handles.len());
+        let folder = self
+            .parent_path(parent.id())
+            .or_else(|| self.found.lock().unwrap().get(&parent.id()).cloned())
+            .unwrap_or_default();
+        self.found.lock().unwrap().insert(handle, folder.join(name));
         Ok(NodeHandle::new(handle))
     }
 
@@ -700,8 +741,20 @@ fn run_full(
     cancel: &CancellationToken,
     classify: &dyn Fn(&Path) -> Result<MediaType, ShredError>,
 ) -> BatchRootResult {
+    let protection = Protection {
+        locations: ProtectedLocations::default(),
+        protect_system_files: true,
+    };
     execute_roots(
-        request, policy, io, shredder, journal, progress, cancel, classify,
+        request,
+        policy,
+        &protection,
+        io,
+        shredder,
+        journal,
+        progress,
+        cancel,
+        classify,
     )
 }
 
@@ -2243,4 +2296,289 @@ fn automatic_progress_within_bounds() {
     }
     let completes = progress.file_completes.lock().unwrap();
     assert_eq!(completes[0].3, 1, "completion total_passes must be 1");
+}
+
+// --- Protection check in the execution path ---
+
+/// Locations whose identities are given here, so that no path decides.
+fn recorded_locations(
+    locations: ProtectedLocations,
+    identities: &[(PathBuf, u64)],
+) -> ProtectedLocations {
+    let identities: HashMap<PathBuf, u64> = identities.iter().cloned().collect();
+    locations
+        .record(Vec::new(), &[], &move |path: &Path| {
+            identities
+                .get(path)
+                .map(|&number| (1, u128::from(number)))
+                .ok_or_else(|| std::io::ErrorKind::NotFound.into())
+        })
+        .expect("record fake locations")
+}
+
+/// A system folder that no requested path mentions, known only by identity.
+fn system_identity(number: u64) -> ProtectedLocations {
+    let folder = home_child("fake-system");
+    recorded_locations(
+        ProtectedLocations {
+            system: vec![folder.clone()],
+            ..ProtectedLocations::default()
+        },
+        &[(folder, number)],
+    )
+}
+
+fn run_protected(
+    io: &FakeIo,
+    request: ExecuteRootsRequest,
+    locations: ProtectedLocations,
+    protect_system_files: bool,
+) -> BatchRootResult {
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let journal = JournalStore::at(directory.path().join("journal.json"));
+    execute_roots(
+        request,
+        DeletionPolicy::default(),
+        &Protection {
+            locations,
+            protect_system_files,
+        },
+        io,
+        &FakeShredder::new(),
+        &journal,
+        &NoopProgressReporter,
+        &CancellationToken::new(),
+        &automatic_classifier(),
+    )
+}
+
+fn refusals(result: &BatchRootResult) -> Vec<(PathBuf, FailureReason)> {
+    result
+        .roots
+        .iter()
+        .flat_map(|root| &root.failures)
+        .map(|failure| (PathBuf::from(&failure.path), failure.reason))
+        .collect()
+}
+
+fn assert_nothing_changed(io: &FakeIo) {
+    for call in ["open_regular", "rename", "unlink", "remove_dir"] {
+        assert_eq!(io.count(call), 0, "{call}");
+    }
+}
+
+#[test]
+fn a_protected_path_is_refused_before_anything_is_opened() {
+    let system = home_child("fake-system");
+    let file = system.join("tool");
+    let io = FakeIo::new().root(file.clone(), 1, regular(1));
+    let locations = ProtectedLocations {
+        system: vec![system],
+        ..ProtectedLocations::default()
+    };
+
+    let result = run_protected(&io, request(&[(&file, TargetKind::File)]), locations, true);
+
+    assert_eq!(refusals(&result), [(file, FailureReason::ProtectedSystem)]);
+    assert!(io.events().lock().unwrap().calls.is_empty());
+}
+
+#[test]
+fn a_protected_identity_is_refused_wherever_the_walk_meets_it() {
+    let folder = home_child("another-name");
+    let file = folder.join("tool");
+
+    // A directory passed on the way.
+    let mut io = FakeIo::new().root(file.clone(), 1, regular(1));
+    io.passed.insert(
+        folder.clone(),
+        vec![
+            NodeIdentity::directory(70, 1),
+            NodeIdentity::directory(71, 1),
+        ],
+    );
+    let selected = request(&[(&file, TargetKind::File)]);
+    let result = run_protected(&io, selected.clone(), system_identity(70), true);
+    assert_eq!(
+        refusals(&result),
+        [(file.clone(), FailureReason::ProtectedSystem)]
+    );
+    assert_nothing_changed(&io);
+
+    // The target itself.
+    let io = FakeIo::new().root(file.clone(), 1, regular(72));
+    let result = run_protected(&io, selected, system_identity(72), true);
+    assert_eq!(refusals(&result), [(file, FailureReason::ProtectedSystem)]);
+    assert_nothing_changed(&io);
+}
+
+#[test]
+fn a_protected_directory_below_the_target_is_not_entered() {
+    let root = home_child("selected");
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory(1, vec![(2, "bound"), (3, "mine")]),
+        )
+        .add_node(2, directory(70, vec![(4, "tool")]))
+        .add_node(3, regular(3))
+        .add_node(4, regular(4));
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        system_identity(70),
+        true,
+    );
+
+    assert_eq!(
+        refusals(&result),
+        [(root.join("bound"), FailureReason::ProtectedSystem)]
+    );
+    assert_eq!(io.count("enumerate"), 1, "only the selected folder");
+    assert_eq!(io.count("unlink"), 1, "the file beside it");
+    assert_eq!(io.count("remove_dir"), 0);
+}
+
+#[test]
+fn the_reported_path_of_a_handle_is_checked() {
+    let system = home_child("fake-system");
+    let root = home_child("selected");
+    let locations = || ProtectedLocations {
+        system: vec![system.clone()],
+        ..ProtectedLocations::default()
+    };
+
+    let mut io = FakeIo::new().root(root.clone(), 1, regular(1));
+    io.reported.insert(1, system.join("tool"));
+    let selected = request(&[(&root, TargetKind::File)]);
+    let result = run_protected(&io, selected, locations(), true);
+    assert_eq!(
+        refusals(&result),
+        [(root.clone(), FailureReason::ProtectedSystem)]
+    );
+    assert_nothing_changed(&io);
+
+    let mut io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "below")]))
+        .add_node(2, regular(2));
+    io.reported.insert(2, system.join("tool"));
+    let selected = request(&[(&root, TargetKind::Directory)]);
+    let result = run_protected(&io, selected, locations(), true);
+    assert_eq!(
+        refusals(&result),
+        [(root.join("below"), FailureReason::ProtectedSystem)]
+    );
+    assert_nothing_changed(&io);
+}
+
+#[test]
+fn an_unreadable_reported_path_refuses_the_item() {
+    let root = home_child("selected");
+    let mut io = FakeIo::new().root(root.clone(), 1, regular(1));
+    io.fail_reported_path.insert(1);
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::File)]),
+        ProtectedLocations::default(),
+        true,
+    );
+    assert_eq!(refusals(&result), [(root.clone(), FailureReason::Io)]);
+    assert_nothing_changed(&io);
+
+    let mut io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "below")]))
+        .add_node(2, regular(2));
+    io.fail_reported_path.insert(2);
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        ProtectedLocations::default(),
+        true,
+    );
+    assert_eq!(refusals(&result), [(root.join("below"), FailureReason::Io)]);
+    assert_nothing_changed(&io);
+}
+
+#[test]
+fn the_program_and_its_data_survive_deleting_the_folder_that_holds_them() {
+    let root = home_child("tools");
+    let program = root.join("kk");
+    let data = root.join("KnockKnock-data");
+    for protect_system_files in [true, false] {
+        let io = FakeIo::new()
+            .root(
+                root.clone(),
+                1,
+                directory(1, vec![(2, "kk"), (3, "KnockKnock-data"), (4, "other")]),
+            )
+            .add_node(2, regular(2))
+            .add_node(3, directory(3, vec![(5, "vault.json")]))
+            .add_node(4, regular(4))
+            .add_node(5, regular(5));
+        let locations = ProtectedLocations {
+            app: vec![program.clone(), data.clone()],
+            ..ProtectedLocations::default()
+        };
+
+        let result = run_protected(
+            &io,
+            request(&[(&root, TargetKind::Directory)]),
+            locations,
+            protect_system_files,
+        );
+
+        assert_eq!(
+            refusals(&result),
+            [
+                (program.clone(), FailureReason::AppFolder),
+                (data.clone(), FailureReason::AppFolder),
+            ]
+        );
+        assert_eq!(io.count("unlink"), 1, "the other file");
+        assert_eq!(io.count("enumerate"), 1, "the data folder stays closed");
+        assert_eq!(io.count("remove_dir"), 0);
+    }
+}
+
+#[test]
+fn the_program_known_by_identity_is_refused_with_protection_off() {
+    let folder = home_child("another-name");
+    let file = folder.join("kk");
+    let program = home_child("fake-app");
+    let mut io = FakeIo::new().root(file.clone(), 1, regular(1));
+    io.passed
+        .insert(folder, vec![NodeIdentity::directory(80, 1)]);
+    let locations = recorded_locations(
+        ProtectedLocations {
+            app: vec![program.clone()],
+            ..ProtectedLocations::default()
+        },
+        &[(program, 80)],
+    );
+
+    let result = run_protected(&io, request(&[(&file, TargetKind::File)]), locations, false);
+
+    assert_eq!(refusals(&result), [(file, FailureReason::AppFolder)]);
+    assert_nothing_changed(&io);
+}
+
+#[test]
+fn protection_off_allows_a_system_location_in_the_execution_path() {
+    let system = home_child("fake-system");
+    let file = system.join("tool");
+    let io = FakeIo::new().root(file.clone(), 1, regular(70));
+    let locations = recorded_locations(
+        ProtectedLocations {
+            system: vec![system.clone()],
+            ..ProtectedLocations::default()
+        },
+        &[(system, 70)],
+    );
+
+    let result = run_protected(&io, request(&[(&file, TargetKind::File)]), locations, false);
+
+    assert_eq!(refusals(&result), []);
+    assert_eq!(io.count("unlink"), 1);
 }

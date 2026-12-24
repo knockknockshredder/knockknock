@@ -2,8 +2,10 @@
 
 use crate::progress::TauriProgressReporter;
 use knockknock_engine::drive::{self, DriveInfo};
+use knockknock_engine::shredder::errors::ShredError;
 use knockknock_engine::shredder::journal::JournalStore;
 use knockknock_engine::shredder::logging::LogObfuscation;
+use knockknock_engine::shredder::policy::{check_target, ProtectedLocations, Protection};
 use knockknock_engine::shredder::root_execution::types::{
     BatchRootResult, ExecuteRootsRequest, TargetKind,
 };
@@ -42,12 +44,26 @@ pub async fn execute_roots(
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
 
     tokio::task::spawn_blocking(move || {
-        knockknock_engine::shredder::execute_roots_core(
-            request, policy, progress, &cancel, &journal,
-        )
+        Ok(knockknock_engine::shredder::execute_roots_core(
+            request,
+            policy,
+            &protection()?,
+            progress,
+            &cancel,
+            &journal,
+        ))
     })
     .await
-    .map_err(|e| format!("Task failed: {}", e))
+    .map_err(|e| format!("Task failed: {}", e))?
+}
+
+/// What a run may not delete. Protection stays on until the setting that can
+/// lift it exists; no request can turn it off.
+pub(crate) fn protection() -> Result<Protection, String> {
+    Ok(Protection {
+        locations: ProtectedLocations::detect().map_err(|error| error.to_string())?,
+        protect_system_files: true,
+    })
 }
 
 #[tauri::command]
@@ -173,6 +189,7 @@ fn collect_file_metadata(
 pub fn validate_paths(paths: Vec<String>) -> Result<(Vec<FileMetadata>, Vec<String>), String> {
     let mut valid = Vec::new();
     let errors = Vec::new();
+    let protection = protection()?;
     for path_str in paths {
         let path = std::path::Path::new(&path_str);
 
@@ -185,6 +202,9 @@ pub fn validate_paths(paths: Vec<String>) -> Result<(Vec<FileMetadata>, Vec<Stri
             Ok(c) => c,
             Err(_) => continue,
         };
+        if check_target(path, &protection.locations, protection.protect_system_files).is_err() {
+            continue;
+        }
 
         match classification {
             PathClassification::Shortcut { target } => {
@@ -282,7 +302,20 @@ fn actual_target_kind(metadata: &std::fs::Metadata) -> Option<TargetKind> {
     }
 }
 
-fn validate_target(target: &VaultTarget) -> TargetMetadataDto {
+fn protection_message(path: &std::path::Path, reason: FailureReason) -> String {
+    match reason {
+        FailureReason::ProtectedSystem => ShredError::SystemFile(path.to_path_buf()).to_string(),
+        FailureReason::ProtectedMountRoot => "Drive roots cannot be deleted".to_string(),
+        FailureReason::ProtectedHome => "The home folder cannot be deleted".to_string(),
+        FailureReason::AppFolder => "KnockKnock and its data cannot be deleted".to_string(),
+        _ => "Cannot inspect target".to_string(),
+    }
+}
+
+fn validate_target(
+    target: &VaultTarget,
+    protection: &Result<Protection, String>,
+) -> TargetMetadataDto {
     let path = std::path::Path::new(&target.path);
     if target.path.trim().is_empty() {
         return metadata_for_target(
@@ -352,7 +385,14 @@ fn validate_target(target: &VaultTarget) -> TargetMetadataDto {
         );
     };
 
-    if let Err(error) = validate_path(path, false) {
+    let refused = validate_path(path, false)
+        .map_err(|error| error.to_string())
+        .and_then(|()| {
+            let protection = protection.as_ref().map_err(Clone::clone)?;
+            check_target(path, &protection.locations, protection.protect_system_files)
+                .map_err(|reason| protection_message(path, reason))
+        });
+    if let Err(message) = refused {
         return metadata_for_target(
             target,
             if target.kind == TargetKind::UnknownLegacy {
@@ -361,7 +401,7 @@ fn validate_target(target: &VaultTarget) -> TargetMetadataDto {
                 target.kind
             },
             TargetAvailability::Blocked,
-            Some(error.to_string()),
+            Some(message),
             size,
         );
     }
@@ -402,7 +442,12 @@ fn validate_target(target: &VaultTarget) -> TargetMetadataDto {
 
 #[tauri::command]
 pub fn validate_targets(targets: Vec<VaultTarget>) -> Result<Vec<TargetMetadataDto>, String> {
-    Ok(targets.iter().map(validate_target).collect())
+    // A failed detection blocks every target that is there.
+    let protection = protection();
+    Ok(targets
+        .iter()
+        .map(|target| validate_target(target, &protection))
+        .collect())
 }
 
 /// Open a multi-select file dialog that returns raw `.lnk` paths without
@@ -602,7 +647,8 @@ mod tests {
 
     #[test]
     fn validate_paths_preserves_directory_roots_without_flattening() {
-        let temp = tempfile::tempdir().expect("temporary directory");
+        // Not the system temp folder: on macOS that is a protected location.
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory");
         let dir = temp.path().join("folder");
         std::fs::create_dir(&dir).expect("create directory");
         std::fs::write(dir.join("nested.txt"), b"nested").expect("write nested fixture");

@@ -45,7 +45,13 @@ pub async fn shred_browser_data(
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
 
     tokio::task::spawn_blocking(move || {
-        browser::cleanup::shred_browser_core(request, progress, &cancel, &journal)
+        browser::cleanup::shred_browser_core(
+            request,
+            &crate::commands::shred::protection()?,
+            progress,
+            &cancel,
+            &journal,
+        )
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))?

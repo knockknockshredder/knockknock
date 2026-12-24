@@ -27,6 +27,22 @@ pub(crate) trait SecureTreeIo: Send + Sync {
         &self,
         path: &std::path::Path,
     ) -> Result<DirHandle, crate::shredder::ShredError>;
+    /// Open a directory only to check what is in it, asking for no right that
+    /// deletion needs.
+    fn open_dir_for_check(
+        &self,
+        path: &std::path::Path,
+    ) -> Result<DirHandle, crate::shredder::ShredError> {
+        self.open_dir_nofollow(path)
+    }
+    /// The identities of every directory passed to reach an opened one, from
+    /// the volume root to itself.
+    fn ancestors(&self, dir: &DirHandle) -> Result<Vec<NodeIdentity>, crate::shredder::ShredError>;
+    /// The path the system reports for the handle of an inspected item.
+    fn reported_path(
+        &self,
+        node: &NodeHandle,
+    ) -> Result<std::path::PathBuf, crate::shredder::ShredError>;
     fn enumerate(&self, dir: &DirHandle) -> Result<Vec<ChildName>, crate::shredder::ShredError>;
     /// Open one entry to identify it, without write access and without
     /// blocking on a FIFO.

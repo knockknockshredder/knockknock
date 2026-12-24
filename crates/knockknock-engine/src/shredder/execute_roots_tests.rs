@@ -1,6 +1,7 @@
 // crates/knockknock-engine/src/shredder/execute_roots_tests.rs
 
 use super::execute_roots_core;
+use super::policy::{ProtectedLocations, Protection};
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::journal::JournalStore;
 use crate::shredder::progress::NoopProgressReporter;
@@ -75,6 +76,10 @@ fn run_with_progress(
         DeletionPolicy {
             method: DeletionMethod::Automatic,
             write_check: WriteCheck::Off,
+        },
+        &Protection {
+            locations: ProtectedLocations::detect().expect("protected locations"),
+            protect_system_files: true,
         },
         progress,
         &CancellationToken::new(),

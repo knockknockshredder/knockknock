@@ -10,7 +10,7 @@ use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::os::fd::{FromRawFd, IntoRawFd};
 use std::os::unix::ffi::{OsStrExt, OsStringExt};
-use std::path::{Component, Path};
+use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -35,6 +35,8 @@ struct HandleEntry {
     identity: NodeIdentity,
     name: OsString,
     parent_id: Option<u64>,
+    /// For a directory opened by path, every directory passed on the way.
+    ancestors: Vec<NodeIdentity>,
     /// `fd` is open for reading and writing.
     writable: bool,
 }
@@ -186,6 +188,7 @@ impl SecureTreeIo for UnixSecureTreeIo {
         let mut current = open_root_directory()?;
         let mut stat = rustix::fs::fstat(&current)
             .map_err(|error| io_error("inspect filesystem root", error))?;
+        let mut ancestors = vec![identity_from_stat(&stat)];
         for component in normal_components(path) {
             let fd = open_at(&current, &component, OFlags::RDONLY | OFlags::DIRECTORY).map_err(
                 |error| {
@@ -213,6 +216,7 @@ impl SecureTreeIo for UnixSecureTreeIo {
             }
             current = fd;
             stat = opened;
+            ancestors.push(identity_from_stat(&stat));
         }
 
         let mut table = self.lock_table()?;
@@ -223,10 +227,32 @@ impl SecureTreeIo for UnixSecureTreeIo {
                 identity: identity_from_stat(&stat),
                 name: OsString::new(),
                 parent_id: None,
+                ancestors,
                 writable: false,
             },
         )?;
         Ok(DirHandle::new(id))
+    }
+
+    fn ancestors(&self, dir: &DirHandle) -> Result<Vec<NodeIdentity>, ShredError> {
+        Ok(self.lock_table()?.entry(dir.id())?.ancestors.clone())
+    }
+
+    fn reported_path(&self, node: &NodeHandle) -> Result<PathBuf, ShredError> {
+        let table = self.lock_table()?;
+        let entry = table.entry(node.id())?;
+        match &entry.fd {
+            Some(fd) => path_of(fd),
+            // An entry that is not opened is where its directory is.
+            None => {
+                let parent = entry.parent_id.ok_or_else(|| {
+                    ShredError::ValidationFailed(
+                        "link handle has no containing directory".to_string(),
+                    )
+                })?;
+                Ok(path_of(table.fd(parent)?)?.join(&entry.name))
+            }
+        }
     }
 
     fn enumerate(&self, dir: &DirHandle) -> Result<Vec<ChildName>, ShredError> {
@@ -275,6 +301,7 @@ impl SecureTreeIo for UnixSecureTreeIo {
                 identity: identity_from_stat(&stat),
                 name: name.to_os_string(),
                 parent_id: Some(parent.id()),
+                ancestors: Vec::new(),
                 writable: false,
             },
         )?;
@@ -425,6 +452,37 @@ impl SecureTreeIo for UnixSecureTreeIo {
             table.entries.remove(&node.id());
         }
     }
+}
+
+#[cfg(target_os = "linux")]
+fn path_of(fd: &OwnedFd) -> Result<PathBuf, ShredError> {
+    use std::os::fd::AsRawFd;
+    let path = std::fs::read_link(format!("/proc/self/fd/{}", fd.as_raw_fd()))
+        .map_err(|error| ShredError::refused(FailureReason::Io, format!("handle path: {error}")))?;
+    // The kernel marks the path of a removed entry; it names nothing.
+    if path.as_os_str().as_bytes().ends_with(b" (deleted)")
+        && rustix::fs::fstat(fd)
+            .map_err(|error| io_error("inspect removed entry", error))?
+            .st_nlink
+            == 0
+    {
+        return Err(io_error("handle path", Errno::NOENT));
+    }
+    Ok(path)
+}
+
+#[cfg(target_os = "macos")]
+fn path_of(fd: &OwnedFd) -> Result<PathBuf, ShredError> {
+    let path = rustix::fs::getpath(fd).map_err(|error| io_error("handle path", error))?;
+    Ok(PathBuf::from(OsString::from_vec(path.into_bytes())))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn path_of(_fd: &OwnedFd) -> Result<PathBuf, ShredError> {
+    Err(ShredError::refused(
+        FailureReason::Io,
+        "this platform cannot report the path of a handle",
+    ))
 }
 
 fn open_root_directory() -> Result<OwnedFd, ShredError> {
