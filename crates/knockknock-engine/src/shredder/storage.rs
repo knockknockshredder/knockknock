@@ -1111,7 +1111,9 @@ mod platform {
         ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_OBJECT_NOT_EXTERNALLY_BACKED, HANDLE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        BusTypeSpaces, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, FILE_APPEND_DATA,
+        BusType1394, BusTypeAta, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme, BusTypeRAID,
+        BusTypeSas, BusTypeSata, BusTypeScsi, BusTypeSd, BusTypeUfs, BusTypeUsb, BusTypeVirtual,
+        GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, FILE_APPEND_DATA,
         FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT,
         FILE_ATTRIBUTE_SPARSE_FILE, FILE_WRITE_DATA, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
         VOLUME_NAME_GUID,
@@ -1161,10 +1163,28 @@ mod platform {
     }
 
     /// A volume is judged from its own layers only when it sits on one disk
-    /// extent and is not a Storage Spaces volume. VHD/VHDX volumes keep their
-    /// previous answer.
+    /// extent on a bus that carries locally attached drives. Everything else is
+    /// refused: unknown, Fibre Channel, iSCSI, NVMe over fabrics, Storage
+    /// Spaces, storage class memory (its block translation may write
+    /// elsewhere), SSA and ATAPI. Virtual and VHD/VHDX disks pass although the
+    /// host's storage cannot be seen. SCSI also covers many virtual disks.
     fn backing_allows_in_place(backing: Option<(i32, u32)>) -> bool {
-        matches!(backing, Some((bus, extents)) if bus != BusTypeSpaces && extents == 1)
+        const LOCAL: [i32; 13] = [
+            BusTypeScsi,
+            BusTypeAta,
+            BusType1394,
+            BusTypeUsb,
+            BusTypeRAID,
+            BusTypeSas,
+            BusTypeSata,
+            BusTypeSd,
+            BusTypeMmc,
+            BusTypeVirtual,
+            BusTypeFileBackedVirtual,
+            BusTypeNvme,
+            BusTypeUfs,
+        ];
+        matches!(backing, Some((bus, 1)) if LOCAL.contains(&bus))
     }
 
     /// The device path of the volume holding `handle`, as
@@ -1532,16 +1552,34 @@ mod platform {
         }
 
         #[test]
-        fn only_single_extent_non_spaces_volumes_are_judged() {
-            use windows_sys::Win32::Storage::FileSystem::{
-                BusTypeFileBackedVirtual, BusTypeNvme, BusTypeSpaces, BusTypeVirtual,
-            };
-            assert!(backing_allows_in_place(Some((BusTypeNvme, 1))));
-            assert!(backing_allows_in_place(Some((BusTypeVirtual, 1))));
-            assert!(backing_allows_in_place(Some((BusTypeFileBackedVirtual, 1))));
-            assert!(!backing_allows_in_place(Some((BusTypeSpaces, 1))));
-            assert!(!backing_allows_in_place(Some((BusTypeNvme, 2))));
-            assert!(!backing_allows_in_place(Some((BusTypeNvme, 0))));
+        fn only_single_extent_volumes_on_a_local_bus_are_judged() {
+            // Values of STORAGE_BUS_TYPE. 20 is BusTypeNvmeof, which these
+            // bindings do not define yet.
+            let local = [
+                (1, "SCSI"),
+                (3, "ATA"),
+                (4, "1394"),
+                (7, "USB"),
+                (8, "RAID"),
+                (10, "SAS"),
+                (11, "SATA"),
+                (12, "SD"),
+                (13, "MMC"),
+                (14, "virtual"),
+                (15, "file backed virtual"),
+                (17, "NVMe"),
+                (19, "UFS"),
+            ];
+            for bus in (-1..=127).chain([1000]) {
+                let name = local.iter().find(|(value, _)| *value == bus);
+                assert_eq!(
+                    backing_allows_in_place(Some((bus, 1))),
+                    name.is_some(),
+                    "bus {bus} {name:?}"
+                );
+            }
+            assert!(!backing_allows_in_place(Some((17, 2))));
+            assert!(!backing_allows_in_place(Some((17, 0))));
             assert!(!backing_allows_in_place(None));
         }
 

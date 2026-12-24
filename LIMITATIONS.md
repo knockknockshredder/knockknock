@@ -229,6 +229,10 @@ Unknown or unusual storage drivers may not always classify cleanly as ordinary l
 
 Virtual disks and disk images (such as VHD/VHDX files or VM disk files), storage pools, RAID systems, encrypted containers, filesystem overlays, and other layered storage systems may hide the behavior of the underlying physical media. A file inside a virtual disk is not a direct overwrite of the host drive.
 
+Virtual disks (VHD/VHDX and virtual machine disks) can report that data was overwritten in place while the host that stores them keeps older copies. KnockKnock cannot see through them.
+
+On Windows, only drives on a locally attached bus count as overwritten in place; iSCSI, Fibre Channel, Storage Spaces and unknown buses do not. A RAID bus is accepted although the controller's own layout cannot be seen. A network-backed disk that a driver reports as SCSI, SAS or RAID is not recognized.
+
 Media-type detection describes what KnockKnock can determine from the operating system; it is not a hardware attestation.
 
 ## Write Check
