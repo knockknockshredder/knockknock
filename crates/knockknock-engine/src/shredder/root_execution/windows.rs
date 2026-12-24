@@ -1027,13 +1027,20 @@ pub fn file_picker_options() -> u32 {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "disposable-tests")]
     use crate::shredder::root_execution::SecureTreeIo;
+    #[cfg(feature = "disposable-tests")]
     use std::ffi::OsStr;
+    #[cfg(feature = "disposable-tests")]
     use std::fs;
+    #[cfg(feature = "disposable-tests")]
     use std::io::Write;
+    #[cfg(feature = "disposable-tests")]
     use std::os::windows::fs::{symlink_dir, symlink_file};
+    #[cfg(feature = "disposable-tests")]
     use std::path::Path;
 
+    #[cfg(feature = "disposable-tests")]
     fn assert_error_contains<T: std::fmt::Debug>(
         result: Result<T, crate::shredder::ShredError>,
         expected: &str,
@@ -1045,6 +1052,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     fn skip_if_symlink_privilege_error(error: &std::io::Error) -> bool {
         matches!(error.raw_os_error(), Some(5 | 1314))
     }
@@ -1067,8 +1075,10 @@ mod tests {
         assert_ne!(options & FOS_PATHMUSTEXIST, 0);
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn rejects_remote_roots_before_opening_a_volume_handle() {
+        crate::test_support::require_disposable();
         let io = WindowsSecureTreeIo::new();
         assert_error_contains(
             io.open_root_nofollow(Path::new(r"\\localhost\share\target")),
@@ -1076,8 +1086,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn rejects_reparse_roots_and_keeps_reparse_children_as_link_leaves() {
+        crate::test_support::require_disposable();
         let fixture = tempfile::tempdir().expect("temporary fixture");
         let real_root = fixture.path().join("real-root");
         fs::create_dir(&real_root).expect("real root");
@@ -1114,8 +1126,10 @@ mod tests {
         assert!(real_root.join("outside-data").exists());
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn identity_mismatch_blocks_unlink_of_replaced_name() {
+        crate::test_support::require_disposable();
         let fixture = tempfile::tempdir().expect("temporary fixture");
         let root_path = fixture.path().join("root");
         fs::create_dir(&root_path).expect("root");
@@ -1136,8 +1150,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn no_replace_collision_preserves_both_entries_and_handle_state() {
+        crate::test_support::require_disposable();
         let fixture = tempfile::tempdir().expect("temporary fixture");
         let root_path = fixture.path().join("root");
         fs::create_dir(&root_path).expect("root");
@@ -1163,8 +1179,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn enumerate_returns_child_names_without_dot_entries() {
+        crate::test_support::require_disposable();
         let fixture = tempfile::tempdir().expect("temporary fixture");
         let root_path = fixture.path().join("root");
         fs::create_dir(&root_path).expect("root");
@@ -1192,8 +1210,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn removed_root_syncs_its_retained_containing_directory() {
+        crate::test_support::require_disposable();
         let fixture = tempfile::tempdir().expect("temporary fixture");
         let root_path = fixture.path().join("root");
         fs::create_dir(&root_path).expect("root");
@@ -1207,6 +1227,7 @@ mod tests {
         assert!(!root_path.exists());
     }
 
+    #[cfg(feature = "disposable-tests")]
     fn open_directory_handle(path: &Path, access: u32, share: u32) -> std::io::Result<OwnedHandle> {
         let wide = path
             .as_os_str()
@@ -1240,6 +1261,7 @@ mod tests {
 
     /// Holds `path` open like the shell does: a share mode that excludes
     /// FILE_SHARE_DELETE, so any open requesting DELETE must be rejected.
+    #[cfg(feature = "disposable-tests")]
     fn pin_directory_without_delete_share(path: &Path) -> OwnedHandle {
         let share = windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0
             | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE.0;
@@ -1251,6 +1273,7 @@ mod tests {
     /// Proves the pin is effective: opening the pinned directory with DELETE
     /// must fail with ERROR_SHARING_VIOLATION, so any adapter success below
     /// demonstrates DELETE was never requested on the pinned directory.
+    #[cfg(feature = "disposable-tests")]
     fn assert_delete_open_of_pinned_directory_is_rejected(path: &Path) {
         let share = windows::Win32::Storage::FileSystem::FILE_SHARE_READ.0
             | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE.0;
@@ -1269,6 +1292,7 @@ mod tests {
     /// Mirrors the file-root destruction sequence of the execution pipeline
     /// (overwrite, no-replace rename, disposition delete) through the real
     /// Windows adapter.
+    #[cfg(feature = "disposable-tests")]
     fn execute_file_root_through_real_adapter(io: &WindowsSecureTreeIo, file_path: &Path) {
         let root = io
             .open_root_nofollow(file_path)
@@ -1292,8 +1316,10 @@ mod tests {
             .expect("disposition delete of renamed file root");
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn pinned_containing_directory_is_never_opened_with_delete() {
+        crate::test_support::require_disposable();
         let fixture = tempfile::tempdir().expect("temporary fixture");
         let pinned = fixture.path().join("pinned");
         fs::create_dir(&pinned).expect("pinned directory");
@@ -1316,8 +1342,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn pinned_intermediate_ancestor_allows_deeper_file_root_destruction() {
+        crate::test_support::require_disposable();
         let fixture = tempfile::tempdir().expect("temporary fixture");
         let pinned = fixture.path().join("pinned");
         fs::create_dir(&pinned).expect("pinned directory");

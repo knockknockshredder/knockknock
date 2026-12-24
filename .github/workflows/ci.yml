@@ -99,7 +99,7 @@ jobs:
           fi
 
       - name: Run Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --features knockknock-engine/disposable-tests -- -D warnings
 
       - name: Check frontend build
         run: pnpm build
@@ -108,7 +108,35 @@ jobs:
         run: cargo check --manifest-path src-tauri/Cargo.toml --workspace
 
       - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
+        shell: bash
+        env:
+          KNOCKKNOCK_DISPOSABLE: "1"
+        run: |
+          set -euo pipefail
+          # Minimum number of tests (passed + ignored) with the disposable-tests
+          # feature enabled. Update the matching OS count when tests are added
+          # or removed; do not lower it to hide missing tests.
+          case "${{ matrix.platform }}" in
+            ubuntu-22.04) minimum=204 ;;
+            windows-latest) minimum=197 ;;
+            macos-14) minimum=202 ;;
+            *) echo "::error::no recorded test count for ${{ matrix.platform }}"; exit 1 ;;
+          esac
+          log="$RUNNER_TEMP/rust-tests.log"
+          set +e
+          cargo test --manifest-path src-tauri/Cargo.toml --workspace \
+            --features knockknock-engine/disposable-tests -- --test-threads=1 2>&1 | tee "$log"
+          status=${PIPESTATUS[0]}
+          set -e
+          count="$(awk '/^test result: (ok|FAILED)\./ { total += $4 + $8 } END { print total + 0 }' "$log")"
+          echo "Rust tests with disposable-tests: $count (recorded minimum $minimum)"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          if [ "$count" -lt "$minimum" ]; then
+            echo "::error::Rust test count $count is lower than recorded minimum $minimum"
+            exit 1
+          fi
 
   advisories:
     runs-on: ubuntu-22.04

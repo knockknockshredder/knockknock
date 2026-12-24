@@ -418,10 +418,15 @@ fn collection_error(path: &std::path::Path, error: &std::io::Error) -> crate::sh
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "disposable-tests")]
     use crate::shredder::cancel::CancellationToken;
+    #[cfg(feature = "disposable-tests")]
     use crate::shredder::journal::JournalStore;
+    #[cfg(feature = "disposable-tests")]
     use crate::shredder::progress::NoopProgressReporter;
-    use crate::shredder::root_execution::types::{BatchRootResult, ExecutionStage, RootStatus};
+    #[cfg(feature = "disposable-tests")]
+    use crate::shredder::root_execution::types::BatchRootResult;
+    use crate::shredder::root_execution::types::{ExecutionStage, RootStatus};
     use crate::shredder::types::{DeletionMethod, WriteCheck};
     use std::path::Path;
 
@@ -641,21 +646,26 @@ mod tests {
     // fixtures live under a `.knockknock-browser-*` child of the real home
     // directory and are removed on drop (same pattern as the engine root-execution tests).
 
+    #[cfg(feature = "disposable-tests")]
     struct TempHome(PathBuf);
 
+    #[cfg(feature = "disposable-tests")]
     impl TempHome {
         fn profile(&self) -> PathBuf {
             self.0.join("profile")
         }
     }
 
+    #[cfg(feature = "disposable-tests")]
     impl Drop for TempHome {
         fn drop(&mut self) {
             let _ = std::fs::remove_dir_all(&self.0);
         }
     }
 
+    #[cfg(feature = "disposable-tests")]
     fn temp_home() -> TempHome {
+        crate::test_support::require_disposable();
         let home = std::env::home_dir().expect("home directory");
         let unique = format!(
             ".knockknock-browser-{}-{}",
@@ -681,6 +691,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "disposable-tests")]
     fn run(request: BrowserShredRequest) -> Result<BatchRootResult, String> {
         let journal_directory = tempfile::tempdir().expect("temporary journal directory");
         let journal = JournalStore::at(journal_directory.path().join("journal.json"));
@@ -692,6 +703,7 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn browser_cleanup_processes_nested_directories() {
         let home = temp_home();
@@ -718,6 +730,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn browser_non_target_neighbor_unchanged() {
         let home = temp_home();
@@ -740,6 +753,7 @@ mod tests {
 
     /// M9: cleanup must never escape the profile through a link directory —
     /// the link is skipped, the outside target is byte-for-byte untouched.
+    #[cfg(feature = "disposable-tests")]
     #[cfg(unix)]
     #[test]
     fn browser_cleanup_never_escapes_profile_through_links() {
@@ -773,6 +787,7 @@ mod tests {
 
     /// M9: an unreadable profile subdirectory fails the cleanup with an
     /// explicit error instead of silently shredding the readable subset.
+    #[cfg(feature = "disposable-tests")]
     #[cfg(unix)]
     #[test]
     fn browser_inspection_error_is_surfaced_not_skipped() {
@@ -803,6 +818,7 @@ mod tests {
 
     /// M9: a profile path that is itself a link is rejected before any
     /// collection or mutation.
+    #[cfg(feature = "disposable-tests")]
     #[cfg(unix)]
     #[test]
     fn browser_profile_that_is_a_link_is_rejected() {
@@ -829,6 +845,7 @@ mod tests {
     /// always blocks cleanup. There is no request flag or consent field
     /// that bypasses this — the DELETE confirmation never means "delete
     /// browser data while the browser is running".
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn browser_running_always_blocks_cleanup() {
         let home = temp_home();
@@ -862,6 +879,7 @@ mod tests {
 
     /// The running-state gate must not block a profile that is actually
     /// closed: the lightweight check reports it closed and cleanup proceeds.
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn closed_browser_profile_remains_eligible_for_cleanup() {
         let home = temp_home();
@@ -881,6 +899,7 @@ mod tests {
         assert!(!profile.join("Cookies").exists(), "Cookies must be removed");
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn unknown_browser_identifier_blocks_cleanup() {
         let home = temp_home();

@@ -796,13 +796,20 @@ fn is_unsupported_noreplace(error: Errno) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(feature = "disposable-tests")]
     use super::UnixSecureTreeIo;
+    #[cfg(feature = "disposable-tests")]
     use crate::shredder::root_execution::{NodeKind, SecureTreeIo};
+    #[cfg(feature = "disposable-tests")]
     use std::ffi::OsStr;
+    #[cfg(feature = "disposable-tests")]
     use std::fs;
+    #[cfg(feature = "disposable-tests")]
     use std::os::unix::fs::symlink;
+    #[cfg(feature = "disposable-tests")]
     use std::path::Path;
 
+    #[cfg(feature = "disposable-tests")]
     fn assert_error_contains<T: std::fmt::Debug>(
         result: Result<T, crate::shredder::ShredError>,
         expected: &str,
@@ -819,7 +826,9 @@ mod tests {
     /// `/private/var`; the adapter's no-follow root walk refuses symlinked
     /// path components by design, so fixtures must live on a symlink-free
     /// prefix such as the home directory (mirrors `TempHome` in commands).
+    #[cfg(feature = "disposable-tests")]
     fn fixture_dir() -> tempfile::TempDir {
+        crate::test_support::require_disposable();
         let home = std::env::home_dir().expect("home directory");
         tempfile::Builder::new()
             .prefix(".knockknock-unix-test-")
@@ -827,6 +836,7 @@ mod tests {
             .expect("temporary fixture")
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn rejects_symlink_roots_and_never_follows_symlink_children() {
         let fixture = fixture_dir();
@@ -852,6 +862,7 @@ mod tests {
         assert!(real_root.join("outside-data").exists());
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn link_replaced_after_enumeration_is_opened_as_link() {
         let fixture = fixture_dir();
@@ -884,6 +895,7 @@ mod tests {
         assert!(!super::same_volume(same_volume, different_volume));
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn no_replace_collision_preserves_both_entries_and_handle_state() {
         let fixture = fixture_dir();
@@ -921,6 +933,7 @@ mod tests {
         assert!(!root_path.join("destination").exists());
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn identity_mismatch_blocks_unlink_of_replaced_name() {
         let fixture = fixture_dir();
@@ -943,6 +956,7 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn identity_maps_inode_to_id_and_device_to_mount_id() {
         use std::os::unix::fs::MetadataExt;
@@ -964,6 +978,7 @@ mod tests {
         assert_eq!(identity.mount_id(), metadata.dev());
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn root_directory_retains_its_containing_handle_until_sync() {
         let fixture = fixture_dir();

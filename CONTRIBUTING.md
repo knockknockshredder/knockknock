@@ -101,6 +101,18 @@ pnpm tauri build
 
 on the relevant platform where practical.
 
+### Destructive Rust tests
+
+Engine tests that overwrite or delete files on a real disk are compiled only
+with the `disposable-tests` feature and refuse to run unless
+`KNOCKKNOCK_DISPOSABLE=1` is set. Run them only on a disposable machine:
+
+```bash
+KNOCKKNOCK_DISPOSABLE=1 cargo test --manifest-path src-tauri/Cargo.toml --workspace --features knockknock-engine/disposable-tests -- --test-threads=1
+```
+
+`pnpm test` and plain `cargo test` run only non-destructive tests (fake I/O).
+
 ## Destructive-Code Testing
 
 Never test deletion logic against important or irreplaceable data.

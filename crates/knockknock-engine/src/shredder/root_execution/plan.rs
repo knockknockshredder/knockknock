@@ -112,7 +112,7 @@ impl NodeIdentity {
         Self::new(id, mount_id, NodeKind::Directory)
     }
 
-    #[cfg(test)]
+    #[cfg(all(test, feature = "disposable-tests"))]
     pub(crate) fn link(id: u128, mount_id: u64) -> Self {
         Self::new(id, mount_id, NodeKind::Link)
     }

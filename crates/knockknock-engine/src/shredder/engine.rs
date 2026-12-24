@@ -360,18 +360,30 @@ pub(crate) fn overwrite_file_with_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "disposable-tests")]
     use crate::shredder::progress::NoopProgressReporter;
-    use crate::shredder::types::{DeletionMethod, DeletionPolicy, WriteCheck};
+    use crate::shredder::types::DeletionMethod;
+    #[cfg(feature = "disposable-tests")]
+    use crate::shredder::types::{DeletionPolicy, WriteCheck};
+    #[cfg(feature = "disposable-tests")]
     use crate::shredder::verification::PrngSeed;
+    #[cfg(feature = "disposable-tests")]
     use std::io::{Read, Seek, SeekFrom, Write};
+    #[cfg(feature = "disposable-tests")]
     use std::path::Path;
+    #[cfg(feature = "disposable-tests")]
     use std::sync::atomic::{AtomicBool, Ordering};
+    #[cfg(feature = "disposable-tests")]
     use std::sync::Mutex;
+    #[cfg(feature = "disposable-tests")]
     use tempfile::NamedTempFile;
 
+    #[cfg(feature = "disposable-tests")]
     const KIB: u64 = 1024;
+    #[cfg(feature = "disposable-tests")]
     const MIB: u64 = 1024 * 1024;
 
+    #[cfg(feature = "disposable-tests")]
     fn automatic_policy(write_check: WriteCheck) -> DeletionPolicy {
         DeletionPolicy {
             method: DeletionMethod::Automatic,
@@ -379,6 +391,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "disposable-tests")]
     fn legacy_policy(write_check: WriteCheck) -> DeletionPolicy {
         DeletionPolicy {
             method: DeletionMethod::LegacyThreePass,
@@ -387,6 +400,7 @@ mod tests {
     }
 
     /// Keystream a seed produces for `len` bytes at offset 0.
+    #[cfg(feature = "disposable-tests")]
     fn expected_stream(seed: &PrngSeed, len: usize) -> Vec<u8> {
         let mut expected = vec![0u8; len];
         let mut cipher = seed.cipher();
@@ -394,6 +408,7 @@ mod tests {
         expected
     }
 
+    #[cfg(feature = "disposable-tests")]
     fn read_all(mut file: &File) -> Vec<u8> {
         let mut contents = Vec::new();
         file.seek(SeekFrom::Start(0)).unwrap();
@@ -404,6 +419,7 @@ mod tests {
     /// Recording progress reporter: captures pass events and progress calls.
     /// With `cancel_on_first_progress` set, the first `on_progress` call
     /// additionally requests cancellation through the current global session.
+    #[cfg(feature = "disposable-tests")]
     #[derive(Default)]
     struct RecordingProgress {
         pass_starts: Mutex<Vec<(u32, u32)>>,
@@ -412,6 +428,7 @@ mod tests {
         cancel_on_first_progress: AtomicBool,
     }
 
+    #[cfg(feature = "disposable-tests")]
     impl ProgressReporter for RecordingProgress {
         fn on_file_start(&self, _path: &Path, _file_size: u64) {}
         fn on_pass_start(&self, pass: u32, total_passes: u32) {
@@ -459,8 +476,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn automatic_seeded_overwrite_matches_expected_stream() {
+        crate::test_support::require_disposable();
         let mut temp = NamedTempFile::new().unwrap();
         temp.write_all(&[0xAA; 256 * KIB as usize]).unwrap();
         temp.flush().unwrap();
@@ -490,8 +509,10 @@ mod tests {
         assert_eq!(read_all(&file), expected_stream(&seed, 256 * KIB as usize));
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn automatic_spot_write_check_handles_small_file_larger_than_spot_block() {
+        crate::test_support::require_disposable();
         let mut temp = NamedTempFile::new().unwrap();
         temp.write_all(&[0xAA; 6188]).unwrap();
         temp.flush().unwrap();
@@ -518,8 +539,10 @@ mod tests {
         assert_eq!(read_all(&file), expected_stream(&seed, 6188));
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn legacy_seeded_overwrite_matches_pass3_stream() {
+        crate::test_support::require_disposable();
         let mut temp = NamedTempFile::new().unwrap();
         temp.write_all(&[0xAA; 256 * KIB as usize]).unwrap();
         temp.flush().unwrap();
@@ -556,8 +579,10 @@ mod tests {
         // final-stream assertion proving the full sequence ran in order.
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn write_pass_writes_fixed_patterns_and_seeded_random() {
+        crate::test_support::require_disposable();
         let seed = PrngSeed {
             key: [5u8; 32],
             nonce: [6u8; 12],
@@ -592,8 +617,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn zero_length_file_returns_vacuous_completed() {
+        crate::test_support::require_disposable();
         let temp = NamedTempFile::new().unwrap();
         let mut file = temp.reopen().unwrap();
         let progress = NoopProgressReporter;
@@ -614,8 +641,10 @@ mod tests {
         assert_eq!(file.metadata().unwrap().len(), 0, "file must be untouched");
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn write_check_read_error_yields_completed_with_failed() {
+        crate::test_support::require_disposable();
         // A write-only handle accepts the overwrite but cannot be read back:
         // the final check fails with a read error, which must surface as an
         // Ok(Completed) outcome with write_check Failed + the original I/O
@@ -647,8 +676,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn write_check_off_returns_not_run_without_readback_for_both_methods() {
+        crate::test_support::require_disposable();
         for (method, policy, expected_passes) in [
             (
                 DeletionMethod::Automatic,
@@ -687,8 +718,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn overwrite_on_read_only_handle_errors_and_leaves_file_intact() {
+        crate::test_support::require_disposable();
         let mut temp = NamedTempFile::new().unwrap();
         let original = vec![0xAAu8; 256 * KIB as usize];
         temp.write_all(&original).unwrap();
@@ -711,8 +744,10 @@ mod tests {
         assert_eq!(read_all(&reopened), original, "file must be intact");
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn legacy_stop_during_first_progress_completes_all_passes_and_write_check() {
+        crate::test_support::require_disposable();
         let _state = crate::shredder::cancel::global_state_test_guard();
         crate::shredder::cancel::begin_global_operation();
 
@@ -746,8 +781,10 @@ mod tests {
         );
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn automatic_progress_is_pass_local_and_bounded() {
+        crate::test_support::require_disposable();
         let mut temp = NamedTempFile::new().unwrap();
         temp.write_all(&vec![0x00u8; 2 * MIB as usize]).unwrap();
         temp.flush().unwrap();
@@ -777,8 +814,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn legacy_progress_totals_three_and_stays_bounded() {
+        crate::test_support::require_disposable();
         let mut temp = NamedTempFile::new().unwrap();
         temp.write_all(&vec![0x00u8; 2 * MIB as usize]).unwrap();
         temp.flush().unwrap();
@@ -809,8 +848,10 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn zero_length_emits_no_pass_events() {
+        crate::test_support::require_disposable();
         let temp = NamedTempFile::new().unwrap();
         let mut file = temp.reopen().unwrap();
         let progress = RecordingProgress::default();

@@ -5,11 +5,12 @@ use super::plan::{
 use super::{execute_roots, OpenFileShredder, SecureTreeIo};
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::engine::OverwriteState;
+#[cfg(feature = "disposable-tests")]
 use crate::shredder::errors::JournalError;
 use crate::shredder::errors::ShredError;
-use crate::shredder::journal::{
-    JournalEntry, JournalIo, JournalNodeIdentity, JournalNodeKind, JournalStore,
-};
+#[cfg(feature = "disposable-tests")]
+use crate::shredder::journal::{JournalEntry, JournalNodeIdentity, JournalNodeKind};
+use crate::shredder::journal::{JournalIo, JournalStore};
 use crate::shredder::progress::NoopProgressReporter;
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::{
@@ -107,6 +108,7 @@ impl FakeIo {
 
     /// Byte length of the real temp file handed to the shredder (default 0 —
     /// the vacuous zero-length path).
+    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn regular_file_size(mut self, size: u64) -> Self {
         self.regular_file_size = Some(size);
         self
@@ -154,26 +156,31 @@ impl FakeIo {
     /// `open_regular_for_shred` returns Err for the given node handle only,
     /// so a single run can prove that one file's open failure does not stop
     /// later files.
+    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn fail_open(mut self, handle: u64) -> Self {
         self.fail_open.insert(handle);
         self
     }
 
+    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn fail_rename(mut self) -> Self {
         self.fail_rename = true;
         self
     }
 
+    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn fail_unlink(mut self) -> Self {
         self.fail_unlink = true;
         self
     }
 
+    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn fail_rollback(mut self) -> Self {
         self.fail_rollback = true;
         self
     }
 
+    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn fail_sync(mut self) -> Self {
         self.fail_sync = true;
         self
@@ -327,6 +334,7 @@ impl SecureTreeIo for FakeIo {
 }
 
 /// Outcome a fake shredder reports for one file.
+#[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FakeShredOutcome {
     /// Completed overwrite with a passed write check (clean removal).
@@ -364,6 +372,7 @@ impl FakeShredder {
         self
     }
 
+    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn outcomes(self, outcomes: Vec<FakeShredOutcome>) -> Self {
         self.outcomes.lock().unwrap().extend(outcomes);
         self
@@ -622,8 +631,10 @@ fn journal_sync_failure_prevents_root_rename() {
         .any(|call| call == "rename"));
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn executes_file_root_using_its_containing_directory() {
+    crate::test_support::require_disposable();
     let parent = home_child("task8-file-root-parent");
     let root = parent.join("file");
     let io = FakeIo::new()
@@ -665,8 +676,10 @@ fn executes_file_root_using_its_containing_directory() {
         .all(|call| !call.starts_with("open_root:")));
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn rename_failure_retains_identity_bound_journal_record() {
+    crate::test_support::require_disposable();
     let root = home_child("task8-rename-failure");
     let io = FakeIo::new()
         .root(root.clone(), 1, directory(1, vec![(2, "file")]))
@@ -689,8 +702,10 @@ fn rename_failure_retains_identity_bound_journal_record() {
     assert!(!journal.read().expect("journal read").is_empty());
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn parent_sync_failure_rolls_back_without_deleting() {
+    crate::test_support::require_disposable();
     let root = home_child("task8-sync-failure");
     let io = FakeIo::new()
         .root(root.clone(), 1, directory(1, vec![(2, "file")]))
@@ -720,8 +735,10 @@ fn parent_sync_failure_rolls_back_without_deleting() {
     assert!(!journal.read().expect("journal read").is_empty());
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn deletion_failure_rolls_back_and_retains_journal_record() {
+    crate::test_support::require_disposable();
     let root = home_child("task8-delete-failure");
     let io = FakeIo::new()
         .root(root.clone(), 1, directory(1, vec![(2, "file")]))
@@ -746,8 +763,10 @@ fn deletion_failure_rolls_back_and_retains_journal_record() {
     assert!(!journal.read().expect("journal read").is_empty());
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn rollback_failure_is_reported_and_never_widens_scope() {
+    crate::test_support::require_disposable();
     let root = home_child("task8-rollback-failure");
     let io = FakeIo::new()
         .root(root.clone(), 1, directory(1, vec![(2, "file")]))
@@ -780,8 +799,10 @@ fn rollback_failure_is_reported_and_never_widens_scope() {
     assert!(!journal.read().expect("journal read").is_empty());
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn recovery_identity_mismatch_retains_record_and_target() {
+    crate::test_support::require_disposable();
     let directory = tempfile::tempdir().expect("temporary directory");
     let target = directory.path().join(".knockknock-generated");
     std::fs::write(&target, b"preserve").expect("target write");
@@ -1180,8 +1201,10 @@ fn completes_batch_preflight_before_any_mutation() {
         .all(|call| call != "rename" && call != "unlink" && call != "remove_dir"));
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn discovered_links_are_unlink_only() {
+    crate::test_support::require_disposable();
     let root = home_child("task7-links");
     let io = FakeIo::new()
         .root(
@@ -1226,8 +1249,10 @@ fn discovered_links_are_unlink_only() {
     );
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn child_failure_reports_issue_and_later_roots_still_process() {
+    crate::test_support::require_disposable();
     let first = home_child("task7-failing");
     let second = home_child("task7-later");
     let io = FakeIo::new()
@@ -1480,8 +1505,10 @@ fn open_handle_link_count_query_error_leaves_fixture_unchanged() {
     );
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn write_check_failure_does_not_prevent_removal() {
+    crate::test_support::require_disposable();
     let parent = home_child("task22-check-failure");
     let root = parent.join("file");
     let io = FakeIo::new()
@@ -1558,8 +1585,10 @@ fn not_started_failure_leaves_target_intact() {
     assert!(journal.read().expect("journal read").is_empty());
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn open_failure_is_per_file_issue_and_batch_continues() {
+    crate::test_support::require_disposable();
     let first_parent = home_child("task30-open-failure-parent");
     let first = first_parent.join("file");
     let second_parent = home_child("task30-open-later-parent");
@@ -1675,8 +1704,10 @@ fn post_write_error_yields_partial_and_cleans_up_current_file() {
     );
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn root_with_file_issues_is_failed_not_destroyed_but_removed_and_batch_continues() {
+    crate::test_support::require_disposable();
     let first_parent = home_child("task22-issue-root-parent");
     let first = first_parent.join("file");
     let second_parent = home_child("task22-later-root-parent");
@@ -1720,8 +1751,10 @@ fn root_with_file_issues_is_failed_not_destroyed_but_removed_and_batch_continues
     );
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn root_result_aggregates_write_check() {
+    crate::test_support::require_disposable();
     let alpha = home_child("task22-aggregate-alpha");
     let beta = home_child("task22-aggregate-beta");
     let gamma = home_child("task22-aggregate-gamma");
@@ -1854,11 +1887,13 @@ fn hard_linked_file_inside_directory_root_blocks_before_mutation() {
 /// Real-filesystem proof (unix): a file root with a sibling hard link is
 /// blocked in preflight, and BOTH names keep their bytes — the selected file
 /// is never overwritten. Skips cleanly where hard links are unsupported.
+#[cfg(feature = "disposable-tests")]
 #[cfg(unix)]
 #[test]
 fn sibling_hard_link_unchanged_after_block() {
     use crate::shredder::root_execution::unix::UnixSecureTreeIo;
 
+    crate::test_support::require_disposable();
     let fixture = TempHomeDir::new("hardlink-unix");
     let selected = fixture.path().join("selected.txt");
     std::fs::write(&selected, b"sensitive payload").expect("write fixture");
@@ -1903,11 +1938,13 @@ fn sibling_hard_link_unchanged_after_block() {
 
 /// Real-filesystem proof (windows): same invariant as the unix-gated test,
 /// with a runtime skip when hard-link creation fails (e.g. non-NTFS volume).
+#[cfg(feature = "disposable-tests")]
 #[cfg(windows)]
 #[test]
 fn sibling_hard_link_unchanged_after_block() {
     use crate::shredder::root_execution::windows::WindowsSecureTreeIo;
 
+    crate::test_support::require_disposable();
     let fixture = TempHomeDir::new("hardlink-win");
     let selected = fixture.path().join("selected.txt");
     std::fs::write(&selected, b"sensitive payload").expect("write fixture");
@@ -2034,8 +2071,10 @@ fn stop_during_file_a_completes_a_skips_b_c() {
     );
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn stop_after_sole_child_completes_prevents_parent_directory_removal() {
+    crate::test_support::require_disposable();
     let root = home_child("task24-stop-after-sole-child");
     let io = FakeIo::new()
         .root(root.clone(), 1, directory(1, vec![(2, "only")]))
@@ -2149,8 +2188,10 @@ fn stop_before_root_start_skips_all_destructive_processing() {
     assert!(journal_io.ops().is_empty(), "no journal append may occur");
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn stop_between_roots_marks_remaining_cancelled() {
+    crate::test_support::require_disposable();
     let first_parent = home_child("task24-between-parent-a");
     let first = first_parent.join("file");
     let second_parent = home_child("task24-between-parent-b");
@@ -2266,8 +2307,10 @@ fn zero_length_file_root_removed_and_journaled() {
     assert!(progress.progress_events.lock().unwrap().is_empty());
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn zero_length_emits_no_pass_events_and_valid_completion() {
+    crate::test_support::require_disposable();
     let parent = home_child("task25-zero-progress");
     let root = parent.join("empty");
     let io = FakeIo::new()
@@ -2310,8 +2353,10 @@ fn zero_length_emits_no_pass_events_and_valid_completion() {
     assert_eq!(completes[0].3, 1);
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn legacy_progress_never_exceeds_100_percent() {
+    crate::test_support::require_disposable();
     let parent = home_child("task25-legacy-progress");
     let root = parent.join("file");
     let io = FakeIo::new()
@@ -2376,8 +2421,10 @@ fn legacy_progress_never_exceeds_100_percent() {
     assert_eq!(completes[0].3, 3);
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn automatic_progress_within_bounds() {
+    crate::test_support::require_disposable();
     let parent = home_child("task25-automatic-progress");
     let root = parent.join("file");
     let io = FakeIo::new()
@@ -2461,8 +2508,10 @@ fn legacy_rejected_on_ssd_root_before_mutation() {
     assert_eq!(io.classify_calls(), 1);
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn legacy_allowed_on_hdd_root() {
+    crate::test_support::require_disposable();
     let parent = home_child("task31-hdd-root-parent");
     let root = parent.join("file");
     let io = FakeIo::new()
@@ -2579,8 +2628,10 @@ fn mixed_roots_ssd_aborts_whole_batch() {
     assert_eq!(io.classify_calls(), 2);
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn automatic_runs_without_classification() {
+    crate::test_support::require_disposable();
     let first_parent = home_child("task31-auto-parent-a");
     let first = first_parent.join("file");
     let second_parent = home_child("task31-auto-parent-b");
@@ -2618,8 +2669,10 @@ fn automatic_runs_without_classification() {
     assert_eq!(io.classify_calls(), 0);
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn classification_cached_per_distinct_mount_id() {
+    crate::test_support::require_disposable();
     // Two roots on the SAME volume: one classification for the batch.
     let first_parent = home_child("task31-cache-same-parent-a");
     let first = first_parent.join("file");

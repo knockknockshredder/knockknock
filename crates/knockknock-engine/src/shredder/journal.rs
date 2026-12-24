@@ -697,8 +697,10 @@ mod tests {
         )
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn temporary_store_round_trips_identity_bound_entries() {
+        crate::test_support::require_disposable();
         let directory = tempfile::tempdir().expect("temporary directory");
         let store = JournalStore::at(directory.path().join("journal.json"));
         let expected = entry();
@@ -709,9 +711,11 @@ mod tests {
         assert_eq!(entries, vec![expected]);
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[cfg(unix)]
     #[test]
     fn journal_files_are_created_owner_only() {
+        crate::test_support::require_disposable();
         use std::os::unix::fs::PermissionsExt;
 
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -776,8 +780,10 @@ mod tests {
         assert_eq!(store.read().expect("journal read"), vec![expected]);
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn legacy_path_only_records_are_retained_and_reported() {
+        crate::test_support::require_disposable();
         let directory = tempfile::tempdir().expect("temporary directory");
         let path = directory.path().join("journal.json");
         std::fs::write(
@@ -792,8 +798,10 @@ mod tests {
         assert!(!store.read().expect("legacy record remains").is_empty());
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn matching_identity_recovery_deletes_target_and_clears_record() {
+        crate::test_support::require_disposable();
         let directory = tempfile::tempdir().expect("temporary directory");
         let target = directory.path().join(".knockknock-generated");
         std::fs::write(&target, b"destroy").expect("target write");
@@ -819,8 +827,10 @@ mod tests {
         assert!(store.read().expect("journal read").is_empty());
     }
 
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn unsafe_recovery_parent_is_rejected_without_mutating_target() {
+        crate::test_support::require_disposable();
         #[cfg(windows)]
         let filesystem_root = PathBuf::from(r"C:\");
         #[cfg(not(windows))]

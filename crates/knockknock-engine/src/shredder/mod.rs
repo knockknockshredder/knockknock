@@ -251,5 +251,5 @@ pub fn execute_roots_core(
     )
 }
 
-#[cfg(test)]
+#[cfg(all(test, feature = "disposable-tests"))]
 mod execute_roots_tests;

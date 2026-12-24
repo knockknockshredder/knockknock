@@ -37,6 +37,7 @@ impl Drop for TempHome {
 }
 
 fn temp_home() -> TempHome {
+    crate::test_support::require_disposable();
     let home = std::env::home_dir().expect("home directory");
     let unique = format!(
         ".knockknock-task11-{}-{}",
