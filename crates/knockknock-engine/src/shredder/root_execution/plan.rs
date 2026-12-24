@@ -441,6 +441,12 @@ struct Removed {
     confirmed: bool,
 }
 
+/// Why an item was not removed, and the path its name has now.
+struct FailedRemoval {
+    path: PathBuf,
+    error: ShredError,
+}
+
 struct Run<'a> {
     policy: DeletionPolicy,
     protection: &'a Protection,
@@ -922,8 +928,8 @@ impl Run<'_> {
         let overwritten = result.bytes_shredded > 0;
         let removed = match self.remove_file(item) {
             Ok(removed) => removed,
-            Err(error) => {
-                self.fail_file(tally, item.path, &error, overwritten);
+            Err(failure) => {
+                self.fail_file(tally, &failure.path, &failure.error, overwritten);
                 return false;
             }
         };
@@ -975,18 +981,23 @@ impl Run<'_> {
 
     /// journal -> rename -> sync -> unlink -> sync -> clear. Without stable
     /// file identifiers the verified handle is unlinked directly.
-    fn remove_file(&self, item: &Item<'_>) -> Result<Removed, ShredError> {
+    fn remove_file(&self, item: &Item<'_>) -> Result<Removed, FailedRemoval> {
         let (parent, node) = (&item.parent, &item.node);
+        let at_original = |error: ShredError| FailedRemoval {
+            path: item.path.to_path_buf(),
+            error,
+        };
         if !item.stable_ids {
-            let removal = self.io.unlink_leaf(parent, node)?;
+            let removal = self.io.unlink_leaf(parent, node).map_err(at_original)?;
             return Ok(self.confirm(parent, removal));
         }
 
         let parent_path = item.path.parent().unwrap_or(item.path);
         let new_name = OsString::from(format!(".knockknock-{:032x}", item.identity.id()));
-        let parent_identity = self.io.identity(&parent.as_node())?;
+        let renamed_path = parent_path.join(&new_name);
+        let parent_identity = self.io.identity(&parent.as_node()).map_err(at_original)?;
         let journal_error = |error: crate::shredder::errors::JournalError| {
-            ShredError::refused(FailureReason::Io, error.to_string())
+            at_original(ShredError::refused(FailureReason::Io, error.to_string()))
         };
         let entry = JournalEntry::for_root_rename(
             parent_path,
@@ -998,7 +1009,9 @@ impl Run<'_> {
         .map_err(journal_error)?;
         self.journal.append(entry.clone()).map_err(journal_error)?;
 
-        self.io.rename_noreplace(parent, node, &new_name)?;
+        self.io
+            .rename_noreplace(parent, node, &new_name)
+            .map_err(at_original)?;
         let removal = self
             .io
             .sync_parent(parent)
@@ -1010,7 +1023,7 @@ impl Run<'_> {
             });
         let removal = match removal {
             Ok(removal) => removal,
-            Err((error, what)) => return Err(self.roll_back(item, error, what)),
+            Err((error, what)) => return Err(self.roll_back(item, error, what, renamed_path)),
         };
 
         let removed = self.confirm(parent, removal);
@@ -1024,20 +1037,36 @@ impl Run<'_> {
     }
 
     /// Put the original name back after the removal of a renamed file failed.
-    fn roll_back(&self, item: &Item<'_>, error: ShredError, what: &str) -> ShredError {
+    /// A failed rollback leaves the file at the generated name.
+    fn roll_back(
+        &self,
+        item: &Item<'_>,
+        error: ShredError,
+        what: &str,
+        renamed_path: PathBuf,
+    ) -> FailedRemoval {
         let Some(name) = item.path.file_name() else {
-            return error;
+            return FailedRemoval {
+                path: renamed_path,
+                error,
+            };
         };
         let rollback = self
             .io
             .rename_noreplace(&item.parent, &item.node, name)
             .and_then(|_| self.io.sync_parent(&item.parent));
         match rollback {
-            Ok(()) => error,
-            Err(rollback_error) => ShredError::refused(
-                error.failure_reason(),
-                format!("{what}: {error}; rollback to original name failed: {rollback_error}"),
-            ),
+            Ok(()) => FailedRemoval {
+                path: item.path.to_path_buf(),
+                error,
+            },
+            Err(rollback_error) => FailedRemoval {
+                path: renamed_path,
+                error: ShredError::refused(
+                    error.failure_reason(),
+                    format!("{what}: {error}; rollback to original name failed: {rollback_error}"),
+                ),
+            },
         }
     }
 }

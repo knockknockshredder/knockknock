@@ -1577,6 +1577,18 @@ fn a_failed_rollback_is_reported() {
 
     let result = run(request, &io, &FakeShredder::new());
 
+    let renamed = home_child("walk-rollback").join(format!(".knockknock-{:032x}", 2u128));
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![
+            (renamed, FailureReason::Io, true),
+            (
+                home_child("walk-rollback").join("b"),
+                FailureReason::Io,
+                true
+            ),
+        ]
+    );
     assert!(result.roots[0].failures[0]
         .detail
         .contains("rollback to original name failed"));
