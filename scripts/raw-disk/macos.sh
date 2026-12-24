@@ -126,20 +126,52 @@ attach_ours() {
   hdiutil attach -nobrowse -owners on -mountpoint "$mount" "$image" >/dev/null
   verify_our_mount
   chown "$owner" "$mount" || die "could not hand $mount to owner $owner"
+  # Spotlight indexing opens files as soon as a volume mounts and can hold it
+  # busy when hdiutil detach runs.
+  mdutil -i off "$mount" >/dev/null 2>&1 || true
 }
 
 detach_ours() {
   if ! image_attached; then
     return 0
   fi
+  sync
+  # GitHub macOS runners hit transient EBUSY on detach; retry three times
+  # (create-dmg#118) before falling back to hdiutil's documented -force.
+  local attempt=0
+  while [ "$attempt" -lt 3 ]; do
+    if is_mounted_at_target; then
+      if hdiutil detach "$mount" >/dev/null 2>&1; then
+        return 0
+      fi
+    else
+      local device
+      device=$(attached_device || true)
+      if [ -n "$device" ] && hdiutil detach "$device" >/dev/null 2>&1; then
+        return 0
+      fi
+      if hdiutil detach "$image" >/dev/null 2>&1; then
+        return 0
+      fi
+    fi
+    attempt=$((attempt + 1))
+    if [ "$attempt" -lt 3 ]; then
+      sleep 2
+    fi
+  done
   if is_mounted_at_target; then
-    hdiutil detach "$mount" >/dev/null
+    hdiutil detach -force "$mount" >/dev/null 2>&1 || hdiutil detach -force "$image" >/dev/null
   else
     local device
-    device=$(attached_device)
-    [ -n "$device" ] || die "image is attached but its device is unknown: $image"
-    hdiutil detach "$device" >/dev/null
+    device=$(attached_device || true)
+    if [ -n "$device" ]; then
+      hdiutil detach -force "$device" >/dev/null 2>&1 || true
+    fi
   fi
+  if image_attached; then
+    die "image is still attached after forced detach: $image"
+  fi
+  return 0
 }
 
 detach_for_cleanup() {
