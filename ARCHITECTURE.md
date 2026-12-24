@@ -15,11 +15,13 @@ For security assumptions and limitations, see:
 KnockKnock is a Tauri desktop application with:
 
 * a React/TypeScript frontend;
-* a Rust backend;
+* a Tauri Rust command layer;
+* a separate Rust deletion engine crate (`crates/knockknock-engine`) with no Tauri dependency;
 * platform-specific filesystem adapters;
 * local PIN and encrypted target persistence;
-* browser-profile detection and cleanup;
+* browser-profile detection, closing, and cleanup;
 * drive/media detection;
+* optional free-space cleanup after deletion;
 * system-tray and notification integration.
 
 The frontend handles presentation and user interaction.
@@ -112,9 +114,9 @@ Its responsibilities include:
 * displaying selected targets;
 * presenting browser profiles;
 * configuring deletion method and write check;
-* requesting destructive confirmation;
+* showing the pre-deletion review and requesting destructive confirmation;
 * requesting PIN authorization;
-* displaying progress and errors;
+* displaying per-item results, progress, and errors;
 * managing frontend state.
 
 The frontend should not be considered the final security boundary for filesystem operations.
@@ -151,7 +153,8 @@ Tracks:
 Tracks user-configurable application settings such as:
 
 * operation-log behavior;
-* path display/masking.
+* path display/masking;
+* system-file protection (`protect_system_files`, on by default).
 
 ### Navigation state
 
@@ -165,45 +168,47 @@ The backend currently exposes command groups covering areas including:
 
 ### Shredding
 
-* execute selected roots with a deletion method and write check;
-* request cancellation;
-* recover interrupted cleanup;
-* validate paths and persisted targets;
-* obtain drive information;
-* open Windows file/folder pickers;
-* request elevation.
+* `execute_roots`, `cancel_shred`, `begin_shred_operation`, `is_shred_operation_cancelled`;
+* `cleanup_orphans` — recover interrupted cleanup;
+* `validate_paths`, `validate_targets` — validation and availability;
+* `get_drive_info`, `get_all_drive_info`;
+* `open_files_windows`, `open_folders_windows`;
+* `request_elevation`;
+* `review_deletion` — read-only pre-deletion review;
+* `run_cleanup` — optional free-space cleanup for stored run records.
 
 ### Browsers
 
-* detect installed browser profiles;
-* process selected browser profile data.
+* `detect_browsers` — detect supported browsers and profiles with their running state;
+* `check_browser_running_states` — refresh running state without browser discovery;
+* `shred_browser_data` — close the selected browser, then process selected local profile data.
 
 ### PIN
 
-* configure a PIN;
-* verify a PIN;
-* enable/disable PIN protection;
-* inspect lockout state;
-* change a PIN;
-* reset application protection.
+* configure a PIN (`setup_pin`);
+* verify a PIN (`verify_pin`);
+* enable/disable PIN protection (`set_pin_enabled`, `disable_pin`);
+* inspect lockout state (`is_pin_enabled`, `has_pin`, `is_pin_locked`, `get_lockout_remaining`);
+* change a PIN (`change_pin`);
+* reset application protection (`reset_app`, `reset_app_without_pin`).
 
 ### Persisted targets
 
-* save target state;
-* load target state;
-* clear persisted target state;
-* check whether persisted state exists.
+* save target state (`save_vault`);
+* load target state (`load_vault`);
+* clear persisted target state (`clear_vault`);
+* check whether persisted state exists (`vault_exists`).
 
 ### Settings
 
-* load application settings;
-* save application settings.
+* load application settings (`get_settings`);
+* save application settings (`save_settings`), including `protect_system_files`.
 
 ### Tray and notifications
 
-* synchronize tray state;
-* minimize to tray;
-* send local notifications.
+* synchronize tray state (`sync_tray_state`);
+* minimize to tray (`minimize_to_tray`);
+* send local notifications (`send_notification`).
 
 Security-sensitive operations must validate backend inputs rather than relying on frontend presentation state.
 
@@ -213,6 +218,7 @@ The engine crate registers these modules:
 
 ```text
 browser
+cleanup
 drive
 paths
 shredder
@@ -222,6 +228,7 @@ The Tauri backend root registers these modules:
 
 ```text
 commands
+native_ui_copy
 notifications
 pin
 progress
@@ -247,22 +254,41 @@ Current submodules include:
 
 ```text
 cancel
+direct_read
 engine
 errors
 journal
 logging
 platform
+policy
 progress
+review
 root_execution
+storage
+streams
 traits
 types
 validation
 verification
 ```
 
+### `cleanup`
+
+Contains optional free-space cleanup after deletion.
+
+It:
+
+* keeps an in-memory record of removed targets and their volumes, never serialized;
+* offers free-space cleanup only where the platform and filesystem support it;
+* runs at most once per volume;
+* uses the system's own tools by absolute path, with validated arguments, no shell, and one operating-system elevation prompt per volume;
+* keeps cleanup status separate from deletion results, so cleanup never changes what a deletion reported.
+
+On macOS no supported on-demand trim is available; the app offers only a hint to restart.
+
 ### `browser`
 
-Contains browser detection, profile discovery, and browser-data cleanup support.
+Contains browser detection, profile discovery, browser closing, and browser-data cleanup support.
 
 ### `drive`
 
@@ -375,7 +401,10 @@ The execution layer is responsible for:
 * preserving the selected root identity;
 * traversing within the selected root;
 * rejecting unsafe redirection;
-* collecting per-root results;
+* checking path protection on the handles used for deletion, not only when a target is added;
+* processing each item on its own, so a failure on one item does not stop the remaining items;
+* keeping a folder in place when something inside it could not be removed;
+* reporting per-item results, with failures and their reasons;
 * preserving actionable failures.
 
 Platform-specific filesystem adapters provide the native operations required to enforce the execution model.
@@ -418,7 +447,7 @@ clear cleanup journal entry
 
 Zero-length files skip the overwrite, sync, and write-check stages and proceed from the journal step directly through rename and deletion.
 
-The v2 lifecycle contains no truncate step and issues no TRIM/deallocation requests.
+The v2 lifecycle contains no truncate step and issues no TRIM/deallocation requests. Optional free-space cleanup is a separate step after deletion (see `cleanup`).
 
 Exact platform behavior can differ.
 
@@ -438,6 +467,8 @@ Current validation concepts include:
 * target existence/type validation.
 
 Validation must be repeated at security-sensitive boundaries when a race between validation and execution could otherwise change target identity.
+
+The stored `protect_system_files` setting (on by default) decides whether protected system locations, mount roots, and the home folder are refused. A missing, unreadable, or corrupt settings file keeps protection on. KnockKnock's own program and data folder are refused regardless of the setting. The deletion path repeats the protection check before mutating an item.
 
 ## Link and Path Safety
 
@@ -473,9 +504,9 @@ Platform differences are intentionally isolated from the higher-level deletion p
 Overwrite behavior is policy-driven. Each method fixes its pass sequence; no arbitrary pass counts, patterns, or pass repeats exist.
 
 * **Automatic** — one pseudorandom logical overwrite pass before removal. No media classification is performed.
-* **Legacy 3-pass** — the fixed zeros → ones → random sequence, reflecting the historical DoD 5220.22-M three-pass practice. It is available only on confirmed magnetic HDD storage: preflight classifies one representative path per distinct volume and fails the whole batch before mutation if any volume is not confirmed HDD (classifier errors fail closed). It is a compatibility option, not a certification.
+* **Legacy 3-pass** — the fixed zeros → ones → random sequence, reflecting the historical DoD 5220.22-M three-pass practice. It is available only on confirmed magnetic HDD storage: each target's volume is classified before that target is changed, an unconfirmed volume fails only its own targets, and classifier errors fail closed. It is a compatibility option, not a certification.
 
-The application performs no mount-wide TRIM/fstrim; OS-level storage deallocation is independent.
+The deletion pipeline itself performs no mount-wide TRIM/fstrim. Optional free-space cleanup can ask the operating system to trim free space on affected volumes after deletion; it is off by default and never changes a deletion result.
 
 User-facing descriptions should follow [LIMITATIONS.md](LIMITATIONS.md).
 
@@ -509,7 +540,7 @@ It is not proof of physical-media sanitization, and no mode is ranked as providi
 
 Cancellation is coordinated through a shared cancellation token observed at safe file and root boundaries.
 
-Stop is stop-after-current-file: an active file completes its overwrite passes, optional final check, journal, rename, and deletion before Stop takes effect. No further file or target is started. On large files, cancellation latency is bounded by the time to finish the current file.
+Stop is stop-after-current-file: an active file completes its overwrite passes, optional final check, journal, rename, and deletion before Stop takes effect. No further file or target is started. Items not started are reported as not started. On large files, cancellation latency is bounded by the time to finish the current file.
 
 The design intentionally does not present cancellation as data restoration.
 
@@ -555,7 +586,18 @@ explicit destructive confirmation
 backend browser-data processing
 ```
 
-Running browsers are detected and surfaced because concurrent browser writes can interfere with cleanup or recreate local data. Browser cleanup is blocked while the selected browser is running: the backend rechecks running state immediately before collection and refuses cleanup with no override — the destructive confirmation is consent to deletion, never consent to deleting browser data while the browser runs. Running state is also exposed through a lightweight `check_browser_running_states` command that reuses the same lock-file check without re-running installed-browser discovery or profile enumeration.
+Before deleting browser data, the backend closes the selected browser and confirms it has exited. Closing the browser also closes its other profiles.
+
+The backend:
+
+* asks the browser to quit, waits for it to exit, and ends it if it does not;
+* ends only processes whose executable lies in a recognised installation of that browser and whose owner is the current user, matching by executable path rather than name;
+* rescans and checks profile locks before touching data;
+* refuses browser cleanup while the browser is still running or its state cannot be confirmed; data is never touched in an uncertain state.
+
+If the browser cannot be closed, that browser's profile cleanup fails; other selected items continue. The running-state check is also exposed through `check_browser_running_states`, which reuses the same lock check without running installed-browser discovery or profile enumeration.
+
+Portable, Flatpak, Snap, Store, and AppImage installations are not recognised: their processes are not identified or ended, and a held profile lock blocks cleanup as running or unknown.
 
 Browser cleanup is confined to the selected profile: collection skips filesystem-link/reparse entries that it directly inspects, and a profile path that is itself a filesystem link is rejected. Inspection failures are surfaced rather than silently skipped. Collected candidates pass through the secure handle-relative root executor, which enforces component-level no-follow confinement before mutation; destructive cleanup requires explicit user consent (re-checked by the backend).
 
@@ -571,7 +613,7 @@ Storage classification is advisory and platform-dependent.
 
 It does not provide proof about the physical storage device behind every virtual or layered filesystem.
 
-For the Legacy 3-pass method, backend preflight is authoritative: a volume not confirmed as a magnetic HDD fails the whole batch before any mutation.
+For the Legacy 3-pass method, backend checks are authoritative: a target on a volume not confirmed as a magnetic HDD fails before that target is changed, while other targets continue. A classifier error fails closed.
 
 ## Progress and Errors
 
@@ -581,7 +623,7 @@ Errors are intended to remain typed internally and actionable to the user.
 
 A destructive operation must not be reported as successful merely because part of the pipeline completed.
 
-Per-root results allow failed or unresolved roots to remain visible rather than disappearing from the target list as though deletion had succeeded.
+Per-item results record counts and reasons for each item, and failed or unresolved items remain visible with their reason rather than disappearing from the target list as though deletion had succeeded. A folder's result is not better than its worst item. Optional cleanup results are reported separately and never change a deletion result.
 
 ## Privilege Elevation
 
@@ -589,13 +631,16 @@ KnockKnock normally executes with the current user's permissions.
 
 On Windows, the application can request administrator elevation when an operation fails because of insufficient permissions.
 
+Optional free-space cleanup runs the platform's system trim tool through the operating system's own elevation prompt, one volume at a time. It does not install a resident privileged helper.
+
 Elevation is explicit.
 
 It does not:
 
 * release files locked by another process;
 * bypass every operating-system protection;
-* change unsupported storage into supported storage.
+* change unsupported storage into supported storage;
+* change a deletion result.
 
 ## Tray and Notifications
 
@@ -631,7 +676,9 @@ The architecture should preserve these invariants:
 9. Elevation remains explicit and least-privilege by default.
 10. Destructive execution must not gain a hidden, remote, or unattended alternate path.
 11. Hard-linked targets are blocked: a target with a link count greater than one is refused at preflight and rechecked against the already-open handle before destructive writes; no override exists.
-12. The application performs no mount-wide TRIM/fstrim; OS-level storage deallocation is independent of KnockKnock.
+12. The deletion pipeline performs no mount-wide TRIM/fstrim. Optional free-space cleanup is a separate, off-by-default step that never changes a deletion result.
+13. One failed item does not stop the remaining items; every failure stays visible with its path and reason.
+14. Path protection is rechecked in the deletion path, and KnockKnock's own program and data folder are always refused.
 
 ## Build and Test Architecture
 
@@ -648,12 +695,11 @@ pnpm tauri build
 
 The test suite currently includes:
 
-* Rust tests;
+* Rust tests in the engine and Tauri crates;
+* raw-disk residue tests that use disposable disk images and are ignored by default;
 * Vitest frontend/component tests.
 
-Destructive tests should use disposable temporary data.
-
-See [CONTRIBUTING.md](CONTRIBUTING.md).
+Destructive tests should use disposable temporary data. See [CONTRIBUTING.md](CONTRIBUTING.md) for the disposable-test feature, raw-disk test setup, and safe test instructions.
 
 ## Release Architecture
 
@@ -672,11 +718,12 @@ Code-signing and notarization status should be documented separately from source
 Update `ARCHITECTURE.md` whenever a change materially alters:
 
 * module boundaries;
-* target execution;
-* path validation;
+* path validation and protection;
+* target execution and per-item results;
 * persistence;
 * PIN behavior;
-* browser cleanup;
+* browser closing and cleanup;
+* optional cleanup;
 * cancellation;
 * journaling;
 * platform storage handling;
