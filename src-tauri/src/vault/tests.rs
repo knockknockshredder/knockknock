@@ -166,9 +166,12 @@ fn unknown_schema_returns_error_without_writing() {
 #[test]
 fn validates_existing_and_missing_legacy_roots_without_following_links() {
     let (_tempdir, store) = store();
-    let existing_file = store.path().with_file_name("existing.txt");
-    let existing_dir = store.path().with_file_name("existing-dir");
-    let missing = store.path().with_file_name("missing.txt");
+    // Not the system temp folder: on macOS that is a protected location.
+    let targets =
+        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary target directory");
+    let existing_file = targets.path().join("existing.txt");
+    let existing_dir = targets.path().join("existing-dir");
+    let missing = targets.path().join("missing.txt");
     fs::write(&existing_file, b"data").expect("existing file");
     fs::create_dir(&existing_dir).expect("existing directory");
 
