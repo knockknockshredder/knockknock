@@ -14,6 +14,7 @@ function emptyReview(overrides: Partial<DeletionReview> = {}): DeletionReview {
     protected: [],
     blocked: [],
     browsers_to_close: [],
+    cleanup: { free_space: false, restart_to_finish: false },
     ...overrides,
   };
 }
@@ -25,6 +26,8 @@ interface RenderOptions {
   review?: DeletionReview | null;
   protectSystemFiles?: boolean;
   unknownSelectedBrowsers?: string[];
+  cleanupSelected?: boolean;
+  onCleanupSelectedChange?: (checked: boolean) => void;
 }
 
 function renderDialog({
@@ -34,6 +37,8 @@ function renderDialog({
   review = emptyReview(),
   protectSystemFiles = true,
   unknownSelectedBrowsers = [],
+  cleanupSelected = false,
+  onCleanupSelectedChange = vi.fn(),
 }: RenderOptions = {}) {
   const reviewState =
     review === null
@@ -49,6 +54,8 @@ function renderDialog({
       reviewState={reviewState}
       protectSystemFiles={protectSystemFiles}
       unknownSelectedBrowsers={unknownSelectedBrowsers}
+      cleanupSelected={cleanupSelected}
+      onCleanupSelectedChange={onCleanupSelectedChange}
       onConfirm={vi.fn()}
     />
   );
@@ -254,5 +261,94 @@ describe("ConfirmationDialog browser cleanup", () => {
       )
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "DELETE" })).toBeDisabled();
+  });
+});
+
+describe("ConfirmationDialog free-space cleanup", () => {
+  it("offers one unchecked box and explains what it does when clicked", async () => {
+    const onCleanupSelectedChange = vi.fn();
+    const user = userEvent.setup();
+    const { rerender } = render(
+      <ConfirmationDialog
+        open
+        onOpenChange={vi.fn()}
+        fileCount={1}
+        folderCount={0}
+        profileCount={0}
+        reviewState={{
+          status: "ready",
+          review: emptyReview({
+            cleanup: { free_space: true, restart_to_finish: false },
+          }),
+        }}
+        protectSystemFiles
+        unknownSelectedBrowsers={[]}
+        cleanupSelected={false}
+        onCleanupSelectedChange={onCleanupSelectedChange}
+        onConfirm={vi.fn()}
+      />
+    );
+
+    const checkboxes = screen.getAllByRole("checkbox");
+    expect(checkboxes).toHaveLength(1);
+    const checkbox = screen.getByRole("checkbox", {
+      name: "Free-space cleanup",
+    });
+    expect(checkbox).not.toBeChecked();
+    expect(
+      screen.queryByText(
+        "Covers the whole drive; other files deleted earlier may become unrecoverable."
+      )
+    ).not.toBeInTheDocument();
+
+    await user.click(checkbox);
+    expect(onCleanupSelectedChange).toHaveBeenCalledWith(true);
+
+    rerender(
+      <ConfirmationDialog
+        open
+        onOpenChange={vi.fn()}
+        fileCount={1}
+        folderCount={0}
+        profileCount={0}
+        reviewState={{
+          status: "ready",
+          review: emptyReview({
+            cleanup: { free_space: true, restart_to_finish: false },
+          }),
+        }}
+        protectSystemFiles
+        unknownSelectedBrowsers={[]}
+        cleanupSelected
+        onCleanupSelectedChange={onCleanupSelectedChange}
+        onConfirm={vi.fn()}
+      />
+    );
+    expect(checkbox).toBeChecked();
+    expect(
+      screen.getByText(
+        "Covers the whole drive; other files deleted earlier may become unrecoverable."
+      )
+    ).toBeInTheDocument();
+  });
+
+  it("does not offer a cleanup box when cleanup is not offered", () => {
+    renderDialog({ fileCount: 1 });
+    expect(screen.queryByRole("checkbox")).not.toBeInTheDocument();
+  });
+
+  it("shows only a hint when a restart is needed", () => {
+    renderDialog({
+      fileCount: 1,
+      review: emptyReview({
+        cleanup: { free_space: false, restart_to_finish: true },
+      }),
+    });
+    expect(
+      screen.getByText("Restart to finish freeing space.")
+    ).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", { name: /restart/i })
+    ).not.toBeInTheDocument();
   });
 });

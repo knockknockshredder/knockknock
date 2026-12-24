@@ -10,10 +10,14 @@ import { useShred } from "@/contexts/ShredContext";
 import { useBrowser } from "@/contexts/BrowserContext";
 import { useSettings } from "@/contexts/SettingsContext";
 import { isNextRunTarget } from "@/lib/shred-targets";
+import { cleanupStatusCopy } from "@/lib/outcome-copy";
+import { isWindows } from "@/lib/utils";
 import { PinVerify } from "@/components/settings/PinVerify";
 import type {
   BatchRootResult,
   BrowserRunningState,
+  CleanupStatus,
+  CleanupStepDto,
   DeletionReview,
   DetectedBrowser,
   ProgressEvent,
@@ -75,6 +79,19 @@ function selectedBrowserProfiles(browsers: DetectedBrowser[]) {
   );
 }
 
+function cleanupStepLine(step: CleanupStepDto, onWindows: boolean): string {
+  const status = cleanupStatusCopy(step.status, onWindows);
+  return step.volume ? `${step.volume} ${status}` : status;
+}
+
+function cleanupLogLevel(
+  status: CleanupStatus
+): "success" | "warning" | "error" {
+  if (status === "done") return "success";
+  if (status === "failed") return "error";
+  return "warning";
+}
+
 export function ShredSection() {
   const {
     files,
@@ -103,6 +120,10 @@ export function ShredSection() {
     status: "failed",
   });
   const [unknownSelectedBrowsers, setUnknownSelectedBrowsers] = useState<string[]>([]);
+  const [freeSpaceCleanup, setFreeSpaceCleanup] = useState(false);
+  const [cleanupOutcome, setCleanupOutcome] = useState<CleanupStepDto[] | null>(
+    null
+  );
   const reviewTokenRef = useRef(0);
   const unlistenRef = useRef<(() => void) | null>(null);
   const isExecutingRef = useRef(false); // guards against StrictMode double-fire
@@ -140,6 +161,7 @@ export function ShredSection() {
     const token = reviewTokenRef.current + 1;
     reviewTokenRef.current = token;
     setDialogOpen(false);
+    setFreeSpaceCleanup(false);
 
     const targets = files
       .filter(isNextRunTarget)
@@ -263,6 +285,12 @@ export function ShredSection() {
   const executeShred = async () => {
     if (isExecutingRef.current) return;
     if (pendingFiles.length === 0 && selectedProfileCount === 0) return;
+
+    const cleanupRequested =
+      freeSpaceCleanup &&
+      reviewState.status === "ready" &&
+      reviewState.review.cleanup.free_space;
+    setCleanupOutcome(null);
 
     isExecutingRef.current = true;
     stopRequestedRef.current = false;
@@ -393,6 +421,7 @@ export function ShredSection() {
     };
 
     let unlisten: (() => void) | null = null;
+    let lastRunId: string | null = null;
 
     try {
       // Reset completed count before listening.
@@ -461,6 +490,7 @@ export function ShredSection() {
           writeCheck,
           logObfuscation,
         });
+        if (report.run_id) lastRunId = report.run_id;
 
         recordRootOutcome(report);
         // Apply typed per-root results: destroyed roots with root_removed are
@@ -494,6 +524,7 @@ export function ShredSection() {
               },
             }
           );
+          if (browserReport.run_id) lastRunId = browserReport.run_id;
           recordBrowserProfileOutcome(browserReport);
         } catch (err) {
           outcome.browserProfilesFailed += 1;
@@ -576,6 +607,32 @@ export function ShredSection() {
     } finally {
       unlisten?.();
       unlistenRef.current = null;
+      if (cleanupRequested && lastRunId) {
+        const windows = isWindows();
+        try {
+          const steps =
+            (await invoke<CleanupStepDto[]>("run_cleanup", {
+              request: { run_id: lastRunId, free_space: true },
+            })) ?? [];
+          if (steps.length > 0) {
+            setCleanupOutcome(steps);
+            for (const step of steps) {
+              addLogEntry(
+                cleanupLogLevel(step.status),
+                cleanupStepLine(step, windows)
+              );
+            }
+          }
+        } catch (err) {
+          setCleanupOutcome([
+            { volume: "", status: "failed", detail: String(err) },
+          ]);
+          addLogEntry(
+            "error",
+            `${cleanupStatusCopy("failed", windows)}: ${String(err)}`
+          );
+        }
+      }
       resetRunningFiles();
       setProgress(null);
       setIsShredding(false);
@@ -618,6 +675,19 @@ export function ShredSection() {
           onCancel={handleCancel}
           progress={progress}
         />
+        {cleanupOutcome && cleanupOutcome.length > 0 && (
+          <div
+            role="status"
+            aria-label="Free-space cleanup"
+            className="border border-border bg-surface px-3 py-2 font-mono text-xs text-muted-foreground"
+          >
+            {cleanupOutcome.map((step, index) => (
+              <p key={`${step.volume}-${index}`}>
+                {cleanupStepLine(step, isWindows())}
+              </p>
+            ))}
+          </div>
+        )}
       </div>
       <ConfirmationDialog
         open={dialogOpen}
@@ -628,6 +698,8 @@ export function ShredSection() {
         reviewState={reviewState}
         protectSystemFiles={protectSystemFiles}
         unknownSelectedBrowsers={unknownSelectedBrowsers}
+        cleanupSelected={freeSpaceCleanup}
+        onCleanupSelectedChange={setFreeSpaceCleanup}
         onConfirm={handleConfirm}
       />
       <PinVerify

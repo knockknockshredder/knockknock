@@ -1,4 +1,5 @@
 import type {
+  CleanupStatus,
   FailureReason,
   RecoverableReason,
   RootStatus,
@@ -63,3 +64,27 @@ export const WRITE_CHECK_OUTCOME_COPY: Record<WriteCheckOutcome, string> = {
   passed_cached: "Write check passed without bypassing the system cache",
   failed: "Write check failed",
 };
+
+export const CLEANUP_STATUS_COPY: Record<CleanupStatus, string> = {
+  done: "Free space was trimmed",
+  not_checked: "Could not confirm whether free space was trimmed",
+  declined: "Free-space cleanup was declined",
+  unsupported: "Free-space cleanup is not supported",
+  failed: "Free-space cleanup failed",
+};
+
+export const WINDOWS_CLEANUP_STATUS_COPY: Partial<
+  Record<CleanupStatus, string>
+> = {
+  not_checked: "Windows does not confirm whether it worked",
+};
+
+export function cleanupStatusCopy(
+  status: CleanupStatus,
+  onWindows: boolean
+): string {
+  return (
+    (onWindows ? WINDOWS_CLEANUP_STATUS_COPY[status] : undefined) ??
+    CLEANUP_STATUS_COPY[status]
+  );
+}

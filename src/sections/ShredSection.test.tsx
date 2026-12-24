@@ -1,7 +1,7 @@
 // src/sections/ShredSection.test.tsx
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
-import { beforeEach, describe, expect, it, vi } from "vitest";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import type { RootStatus } from "@/types";
 import { ShredProvider, useShred } from "@/contexts/ShredContext";
 import { ShredSection, computeProgressPercent } from "./ShredSection";
@@ -1891,6 +1891,222 @@ describe("ShredSection policy wiring", () => {
         entry.message.includes("Deletion terminated unexpectedly")
       )
     ).toBe(true);
+  });
+});
+
+describe("ShredSection free-space cleanup", () => {
+  const ORIGINAL_UA = window.navigator.userAgent;
+  const LINUX_UA =
+    "Mozilla/5.0 (X11; Linux x86_64) AppleWebKit/537.36 (KHTML, like Gecko)";
+  const WINDOWS_UA =
+    "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko)";
+
+  function setPlatform(ua: string) {
+    Object.defineProperty(window.navigator, "userAgent", {
+      value: ua,
+      configurable: true,
+    });
+  }
+
+  function commandMock(runCleanup: () => Promise<unknown>) {
+    return (command: string, args?: unknown) => {
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [target("C:\\a.txt")],
+        });
+      }
+      if (command === "validate_targets") {
+        return Promise.resolve([metadata("C:\\a.txt")]);
+      }
+      if (command === "is_pin_enabled") return Promise.resolve(false);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "review_deletion") {
+        return Promise.resolve({
+          read_only: [],
+          protected: [],
+          blocked: [],
+          browsers_to_close: [],
+          cleanup: { free_space: true, restart_to_finish: false },
+        });
+      }
+      if (command === "check_browser_running_states") return Promise.resolve([]);
+      if (command === "execute_roots") {
+        const root = (
+          args as {
+            request: {
+              roots: Array<{
+                target_id: string;
+                path: string;
+                kind: "file";
+              }>;
+            };
+          }
+        ).request.roots[0];
+        return Promise.resolve({
+          run_id: "run-1",
+          roots: [
+            {
+              ...rootResult("may_be_recoverable"),
+              target_id: root.target_id,
+              requested_path: root.path,
+              kind: root.kind,
+            },
+          ],
+        });
+      }
+      if (command === "is_shred_operation_cancelled") {
+        return Promise.resolve(false);
+      }
+      if (command === "run_cleanup") return runCleanup();
+      return Promise.resolve(undefined);
+    };
+  }
+
+  beforeEach(() => {
+    setPlatform(LINUX_UA);
+    invokeMock.mockReset();
+    listenMock.mockReset();
+    listenMock.mockResolvedValue(() => {});
+    browserState.browsers = [];
+    browserState.rescanBrowsers.mockReset();
+    browserState.rescanBrowsers.mockResolvedValue(undefined);
+    invokeMock.mockImplementation(
+      commandMock(() =>
+        Promise.resolve([{ volume: "C:", status: "done", detail: "" }])
+      )
+    );
+  });
+
+  afterEach(() => {
+    setPlatform(ORIGINAL_UA);
+  });
+
+  async function renderReadyWithCleanupBox() {
+    render(
+      <ShredProvider>
+        <ShredSection />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Delete Selected (1 file)" })
+    );
+    await screen.findByRole("checkbox", { name: "Free-space cleanup" });
+    return user;
+  }
+
+  it("never calls run_cleanup when the box is left unticked", async () => {
+    const user = await renderReadyWithCleanupBox();
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    await waitFor(() =>
+      expect(latest.files[0].root_result?.status).toBe("may_be_recoverable")
+    );
+    expect(invokeMock).toHaveBeenCalledWith("execute_roots", expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      "run_cleanup",
+      expect.anything()
+    );
+  });
+
+  it("runs cleanup with the run id after a ticked box and shows its outcome separately", async () => {
+    const user = await renderReadyWithCleanupBox();
+    await user.click(
+      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+    );
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("run_cleanup", {
+        request: { run_id: "run-1", free_space: true },
+      })
+    );
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+
+    const commands = invokeMock.mock.calls.map(([command]) => command);
+    expect(commands.indexOf("execute_roots")).toBeLessThan(
+      commands.indexOf("run_cleanup")
+    );
+    expect(latest.files[0].status).toBe("done");
+    expect(latest.files[0].root_result?.status).toBe("may_be_recoverable");
+    const messages = latest.logEntries.map((entry) => entry.message);
+    expect(messages).toContain("Complete: 1 removed, 0 failed, 0 not started");
+    expect(messages).toContain("C: Free space was trimmed");
+    expect(invokeMock).toHaveBeenCalledWith("send_notification", {
+      title: "Deletion Complete",
+      body: "1 removed, 0 failed, 0 not started",
+    });
+    const status = screen.getByRole("status", { name: "Free-space cleanup" });
+    expect(status).toHaveTextContent("C: Free space was trimmed");
+  });
+
+  it("leaves deletion results unchanged when cleanup fails", async () => {
+    invokeMock.mockImplementation(
+      commandMock(() => Promise.reject(new Error("trim unavailable")))
+    );
+    const user = await renderReadyWithCleanupBox();
+    await user.click(
+      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+    );
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("run_cleanup", expect.anything())
+    );
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+
+    expect(latest.files[0].status).toBe("done");
+    expect(latest.files[0].root_result?.status).toBe("may_be_recoverable");
+    const messages = latest.logEntries.map((entry) => entry.message);
+    expect(messages).toContain("Complete: 1 removed, 0 failed, 0 not started");
+    expect(messages).toContain(
+      "Free-space cleanup failed: Error: trim unavailable"
+    );
+    expect(messages).not.toContain(
+      "Deletion terminated unexpectedly. Technical detail: Error: trim unavailable"
+    );
+    expect(invokeMock).toHaveBeenCalledWith("send_notification", {
+      title: "Deletion Complete",
+      body: "1 removed, 0 failed, 0 not started",
+    });
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === "send_notification")
+    ).toHaveLength(1);
+    expect(
+      screen.getByRole("status", { name: "Free-space cleanup" })
+    ).toHaveTextContent("Free-space cleanup failed");
+  });
+
+  it("says on Windows that Windows does not confirm whether it worked", async () => {
+    setPlatform(WINDOWS_UA);
+    invokeMock.mockImplementation(
+      commandMock(() =>
+        Promise.resolve([{ volume: "C:", status: "not_checked", detail: "" }])
+      )
+    );
+    const user = await renderReadyWithCleanupBox();
+    await user.click(
+      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+    );
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    await waitFor(() =>
+      expect(
+        screen.getByRole("status", { name: "Free-space cleanup" })
+      ).toHaveTextContent("C: Windows does not confirm whether it worked")
+    );
+    expect(
+      latest.logEntries.map((entry) => entry.message)
+    ).toContain("C: Windows does not confirm whether it worked");
   });
 });
 

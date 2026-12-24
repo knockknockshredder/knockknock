@@ -1,15 +1,19 @@
 import { describe, expect, it } from "vitest";
 import type {
+  CleanupStatus,
   FailureReason,
   RecoverableReason,
   RootStatus,
   WriteCheckOutcome,
 } from "@/types";
 import {
+  CLEANUP_STATUS_COPY,
   FAILURE_REASON_COPY,
   RECOVERABLE_REASON_COPY,
   ROOT_STATUS_COPY,
+  WINDOWS_CLEANUP_STATUS_COPY,
   WRITE_CHECK_OUTCOME_COPY,
+  cleanupStatusCopy,
 } from "./outcome-copy";
 
 const ROOT_STATUSES: RootStatus[] = [
@@ -64,6 +68,14 @@ const WRITE_CHECK_OUTCOMES: WriteCheckOutcome[] = [
   "not_run",
   "passed",
   "passed_cached",
+  "failed",
+];
+
+const CLEANUP_STATUSES: CleanupStatus[] = [
+  "done",
+  "not_checked",
+  "declined",
+  "unsupported",
   "failed",
 ];
 
@@ -147,12 +159,34 @@ describe("outcome copy", () => {
     });
   });
 
+  it("maps every cleanup status to one short line", () => {
+    expectOneShortLinePerCode(CLEANUP_STATUS_COPY, CLEANUP_STATUSES);
+    expect(CLEANUP_STATUS_COPY).toEqual({
+      done: "Free space was trimmed",
+      not_checked: "Could not confirm whether free space was trimmed",
+      declined: "Free-space cleanup was declined",
+      unsupported: "Free-space cleanup is not supported",
+      failed: "Free-space cleanup failed",
+    });
+    expect(WINDOWS_CLEANUP_STATUS_COPY).toEqual({
+      not_checked: "Windows does not confirm whether it worked",
+    });
+    expect(cleanupStatusCopy("not_checked", true)).toBe(
+      "Windows does not confirm whether it worked"
+    );
+    expect(cleanupStatusCopy("not_checked", false)).toBe(
+      "Could not confirm whether free space was trimmed"
+    );
+    expect(cleanupStatusCopy("failed", true)).toBe("Free-space cleanup failed");
+  });
+
   it("never claims more than the engine reports", () => {
     const allCopy = [
       ...Object.values(ROOT_STATUS_COPY),
       ...Object.values(RECOVERABLE_REASON_COPY),
       ...Object.values(FAILURE_REASON_COPY),
       ...Object.values(WRITE_CHECK_OUTCOME_COPY),
+      ...Object.values(CLEANUP_STATUS_COPY),
     ].join(" ");
     expect(allCopy).not.toMatch(/securely|permanently|unrecoverable/i);
   });

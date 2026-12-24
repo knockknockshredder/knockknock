@@ -232,11 +232,35 @@ export interface ReviewBrowserToClose {
   name: string;
 }
 
+export interface CleanupOffer {
+  free_space: boolean;
+  restart_to_finish: boolean;
+}
+
 export interface DeletionReview {
   read_only: string[];
   protected: ProtectedReviewItem[];
   blocked: BlockedReviewItem[];
   browsers_to_close: ReviewBrowserToClose[];
+  cleanup: CleanupOffer;
+}
+
+export type CleanupStatus =
+  | "done"
+  | "not_checked"
+  | "declined"
+  | "unsupported"
+  | "failed";
+
+export interface CleanupStepDto {
+  volume: string;
+  status: CleanupStatus;
+  detail: string;
+}
+
+export interface CleanupRequest {
+  run_id: string;
+  free_space: boolean;
 }
 
 export type VaultSchemaSource = "v1" | "v2";

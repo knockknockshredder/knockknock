@@ -1,6 +1,7 @@
 // src/components/shred/ConfirmationDialog.tsx
 import { useId, useState, type ReactNode } from "react";
 import { FAILURE_REASON_COPY } from "@/lib/outcome-copy";
+import { Checkbox } from "@/components/ui/checkbox";
 import type { DeletionReview } from "@/types";
 import {
   AlertDialog,
@@ -65,6 +66,8 @@ interface ConfirmationDialogProps {
   protectSystemFiles: boolean;
   /** Selected browsers whose running state the backend reports as unknown. */
   unknownSelectedBrowsers: string[];
+  cleanupSelected: boolean;
+  onCleanupSelectedChange: (checked: boolean) => void;
   onConfirm: () => void;
 }
 
@@ -77,6 +80,8 @@ export function ConfirmationDialog({
   reviewState,
   protectSystemFiles,
   unknownSelectedBrowsers,
+  cleanupSelected,
+  onCleanupSelectedChange,
   onConfirm,
 }: ConfirmationDialogProps) {
   const hasFiles = fileCount > 0;
@@ -238,6 +243,43 @@ export function ConfirmationDialog({
                 />
               )}
             </div>
+          )}
+          {review?.cleanup.free_space && (
+            <div className="mt-2 flex flex-col gap-1">
+              <div className="flex items-center gap-2">
+                <Checkbox
+                  id="free-space-cleanup"
+                  aria-label="Free-space cleanup"
+                  aria-describedby={
+                    cleanupSelected ? "free-space-cleanup-note" : undefined
+                  }
+                  checked={cleanupSelected}
+                  onCheckedChange={(checked) =>
+                    onCleanupSelectedChange(checked === true)
+                  }
+                />
+                <label
+                  htmlFor="free-space-cleanup"
+                  className="font-mono text-xs text-foreground"
+                >
+                  Free-space cleanup
+                </label>
+              </div>
+              {cleanupSelected && (
+                <p
+                  id="free-space-cleanup-note"
+                  className="font-mono text-xs text-muted-foreground"
+                >
+                  Covers the whole drive; other files deleted earlier may become
+                  unrecoverable.
+                </p>
+              )}
+            </div>
+          )}
+          {review?.cleanup.restart_to_finish && (
+            <p className="font-mono text-xs text-muted-foreground">
+              Restart to finish freeing space.
+            </p>
           )}
         </AlertDialogHeader>
         <AlertDialogFooter>
