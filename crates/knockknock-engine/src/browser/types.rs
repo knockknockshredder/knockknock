@@ -47,8 +47,8 @@ pub enum BrowserDataType {
 ///
 /// The destructive DELETE confirmation is consent to destructive deletion.
 /// It is never consent to deleting browser data while the browser is
-/// running — the running-state gate has no override and is rechecked by the
-/// backend immediately before collection.
+/// running — the backend closes the selected browser and confirms it
+/// immediately before collection, with no override.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct BrowserShredRequest {
     /// Stable configured browser identity. The backend validates this against

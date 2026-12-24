@@ -1,6 +1,7 @@
 // crates/knockknock-engine/src/browser/cleanup.rs
 
 use crate::browser;
+use crate::browser::process::{close_browser, CloseResult};
 use crate::browser::types::*;
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::journal::JournalStore;
@@ -10,12 +11,22 @@ use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::DeletionPolicy;
 use std::path::PathBuf;
 use std::sync::Arc;
+use std::time::Duration;
+
+/// How long a browser may take to quit before it is ended. Freshly started
+/// Chrome, Edge and Firefox were gone within 1.6 s on hosted CI runners; the
+/// margin is for profiles with far more open than a fresh one.
+const QUIT_WAIT: Duration = Duration::from_secs(10);
+
+fn still_running(browser_name: &str) -> String {
+    format!("Browser {browser_name} is currently running. Close it before deleting browser data.")
+}
 
 /// Cleanup core without the Tauri `AppHandle` (testable without a Tauri runtime).
 ///
 /// Pipeline (Task 3.3):
 /// 1. profile exists AND is a real directory, not a filesystem link;
-/// 2. fresh running-browser lock check — fail-closed, no override;
+/// 2. close the selected browser and confirm it — fail-closed, no override;
 /// 3. collect candidates (Result-propagating, no-follow — M9);
 /// 4. feed candidates into `execute_roots_core` as File roots with the
 ///    request's `DeletionPolicy`;
@@ -48,24 +59,26 @@ pub fn shred_browser_core(
         ));
     }
 
-    // 2. Safety gate: refuse to shred browser data while the browser is
-    // running. There is no override — the destructive DELETE confirmation
-    // is consent to destructive deletion, not consent to deleting browser
-    // data while the browser is running. The check is fail-closed: if the
-    // running state cannot be inspected reliably, cleanup is blocked too.
-    match browser::paths::browser_running_state(&request.browser_id, &profile_path) {
-        BrowserRunningStatus::Closed => {}
-        BrowserRunningStatus::Running => {
-            return Err(format!(
-                "Browser {} is currently running. Close it before deleting browser data.",
-                request.browser_name
-            ));
-        }
-        BrowserRunningStatus::Unknown => {
-            return Err(format!(
-                "Could not confirm that {} is closed. Browser data deletion is unavailable.",
-                request.browser_name
-            ));
+    // 2. Safety gate: close the selected browser. There is no override — if it
+    // cannot be confirmed closed, its data is not touched.
+    match close_browser(
+        &request.browser_id,
+        std::slice::from_ref(&profile_path),
+        QUIT_WAIT,
+    ) {
+        CloseResult::NotRunning | CloseResult::Closed | CloseResult::Forced => {}
+        CloseResult::StillRunning => return Err(still_running(&request.browser_name)),
+        CloseResult::Unknown => {
+            // A held lock names the reason better than "unknown".
+            return Err(
+                match browser::paths::browser_running_state(&request.browser_id, &profile_path) {
+                    BrowserRunningStatus::Running => still_running(&request.browser_name),
+                    _ => format!(
+                        "Could not confirm that {} is closed. Browser data deletion is unavailable.",
+                        request.browser_name
+                    ),
+                },
+            );
         }
     }
 
