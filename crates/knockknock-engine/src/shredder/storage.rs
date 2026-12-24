@@ -1004,6 +1004,21 @@ mod platform {
         }
 
         #[test]
+        fn an_iscsi_disk_is_refused() {
+            let sysfs = Sysfs(tempfile::tempdir().unwrap());
+            let iscsi = "platform/host3/session1/target3:0:0/3:0:0:0/block/sdb";
+            let hardware = "pci0000:00/0000:00:02.0/host4/session12/target4:0:0/4:0:0:0/block/sdc";
+            // Names that only look like a session.
+            let local = "pci0000:00/0000:00:1f.2/host0/sessions/session/target0:0:0/block/sda";
+            for disk in [iscsi, hardware, local] {
+                sysfs.add(disk, &[], &[]);
+            }
+            assert_eq!(sysfs.check(iscsi), Some(false));
+            assert_eq!(sysfs.check(hardware), Some(false));
+            assert_eq!(sysfs.check(local), Some(true));
+        }
+
+        #[test]
         fn holes_in_a_file_show_as_sparse() {
             let run = |logical, physical, length| Range {
                 logical,
