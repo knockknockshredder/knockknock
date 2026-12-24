@@ -158,7 +158,14 @@ mod prompts {
         )
     }
 
-    use CleanupStatus::{Declined, Done, Failed};
+    use CleanupStatus::{Declined, Failed};
+
+    /// Exit code 0 confirms a trim on Linux only.
+    const RAN: CleanupStatus = if cfg!(windows) {
+        CleanupStatus::NotChecked
+    } else {
+        CleanupStatus::Done
+    };
 
     #[test]
     fn a_failed_volume_does_not_stop_the_others() {
@@ -170,7 +177,7 @@ mod prompts {
                 Elevated::Exited(0),
             ],
         );
-        assert_eq!(statuses, [Done, Failed, Failed, Done]);
+        assert_eq!(statuses, [RAN, Failed, Failed, RAN]);
         assert_eq!(asked, ["a", "b", "c"]);
     }
 
@@ -180,7 +187,7 @@ mod prompts {
             &["a", "b", "c"],
             vec![Elevated::Exited(0), Elevated::Declined],
         );
-        assert_eq!(statuses, [Done, Declined, Declined]);
+        assert_eq!(statuses, [RAN, Declined, Declined]);
         assert_eq!(asked, ["a", "b"]);
     }
 

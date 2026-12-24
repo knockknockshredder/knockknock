@@ -22,6 +22,8 @@ pub enum CleanupStatus {
     /// Free space was trimmed. Snapshots, shadow copies and other copies keep
     /// their data.
     Done,
+    /// The trim command ran, but whether it trimmed cannot be told.
+    NotChecked,
     Declined,
     Unsupported,
     Failed,

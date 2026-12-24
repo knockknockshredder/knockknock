@@ -336,8 +336,23 @@ fn step(volume: &RunVolume, status: CleanupStatus, detail: impl Into<String>) ->
     }
 }
 
-/// One admin prompt and one exit code per volume, so that no volume is reported
-/// done on another's result. After a declined prompt, or one that could not be
+/// What exit code 0 of the trim command shows.
+#[cfg(target_os = "linux")]
+const EXIT_ZERO: (CleanupStatus, &str) = (
+    CleanupStatus::Done,
+    "free space only; snapshots and other copies keep their data",
+);
+
+/// `Defrag.exe /L` also exits 0 for a drive that is missing, unformatted or
+/// read-only, and an elevated process returns no output to read instead.
+#[cfg(windows)]
+const EXIT_ZERO: (CleanupStatus, &str) = (
+    CleanupStatus::NotChecked,
+    "Defrag.exe exit code does not show whether the drive was trimmed",
+);
+
+/// One admin prompt per volume: `Defrag.exe` trims none of its volumes if one
+/// path is invalid. After a declined prompt, or one that could not be
 /// shown, no further prompt is opened.
 #[cfg(any(target_os = "linux", windows))]
 pub(super) fn run(volumes: &[RunVolume], runner: &Runner) -> Vec<CleanupStepDto> {
@@ -359,11 +374,7 @@ pub(super) fn run(volumes: &[RunVolume], runner: &Runner) -> Vec<CleanupStepDto>
                 Err(detail) => return step(volume, CleanupStatus::Failed, detail),
             };
             match runner.elevate(&program, &args) {
-                Elevated::Exited(0) => step(
-                    volume,
-                    CleanupStatus::Done,
-                    "free space only; snapshots and other copies keep their data",
-                ),
+                Elevated::Exited(0) => step(volume, EXIT_ZERO.0, EXIT_ZERO.1),
                 Elevated::Exited(code) => step(
                     volume,
                     CleanupStatus::Failed,

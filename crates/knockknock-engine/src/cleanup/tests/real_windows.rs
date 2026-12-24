@@ -3,7 +3,6 @@
 
 use crate::cleanup::{cleanup_offer, cleanup_stored, elevation, CleanupRequest, CleanupStatus};
 use crate::cleanup::{RunId, RunRecord};
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Output};
 use std::sync::Mutex;
@@ -103,14 +102,18 @@ fn retrims_a_virtual_disk_through_the_elevated_system_tool() {
     };
     let steps = cleanup_stored(&Mutex::new(Some(run)), &request, &elevation::SystemRunner);
     assert_eq!(steps.len(), 1);
-    assert_eq!(steps[0].status, CleanupStatus::Done, "{}", steps[0].detail);
+    assert_eq!(
+        steps[0].status,
+        CleanupStatus::NotChecked,
+        "{}",
+        steps[0].detail
+    );
     assert_eq!(steps[0].volume, disk.drive());
 }
 
-/// Prints how one `Defrag.exe /L` over several volumes ends when one of them
-/// cannot be trimmed. The product passes one volume per call.
+/// Why Windows never reports a trim as done, and passes one drive per call.
 #[test]
-fn reports_how_defrag_ends_for_several_volumes() {
+fn defrag_exits_zero_when_it_cannot_trim() {
     let good = Disk::formatted();
     let unformatted = Disk::new("expandable", free_letter(), &["assign letter={letter}"]);
     let read_only = Disk::new(
@@ -122,42 +125,27 @@ fn reports_how_defrag_ends_for_several_volumes() {
             "attributes volume set readonly",
         ],
     );
-    let fixed = Disk::new(
-        "fixed",
-        free_letter(),
-        &["format fs=ntfs quick", "assign letter={letter}"],
-    );
     let missing = format!("{}:", free_letter());
     let defrag = elevation::system_tool("Defrag.exe").expect("Defrag.exe");
 
-    let exit_code = |case: &str, drives: &[&str]| {
+    let retrim = |drives: &[&str]| {
         let output = Command::new(&defrag)
             .args(drives)
             .arg("/L")
             .output()
             .unwrap();
-        let code = output.status.code();
-        // Written directly, so that a passing test still shows it.
-        writeln!(
-            std::io::stdout(),
-            "DEFRAG {case} {drives:?} exit {code:?}\n{}",
-            String::from_utf8_lossy(&output.stdout)
-        )
-        .unwrap();
-        code
+        let text = String::from_utf8_lossy(&output.stdout).into_owned();
+        assert_eq!(output.status.code(), Some(0), "{drives:?}: {text}");
+        text
     };
 
     let good = good.drive();
-    assert_eq!(exit_code("good", &[&good]), Some(0));
-    for (case, bad) in [
-        ("unformatted", unformatted.drive()),
-        ("read-only", read_only.drive()),
-        ("fixed", fixed.drive()),
-        ("missing", missing.clone()),
-    ] {
-        exit_code(case, &[&bad]);
-        exit_code(case, &[&good, &bad]);
-        exit_code(case, &[&bad, &good]);
+    // The error codes show that these calls failed although they exited 0.
+    assert!(retrim(&[&read_only.drive()]).contains("0x89000016"));
+    for bad in [unformatted.drive(), missing] {
+        assert!(retrim(&[&bad]).contains("0x89000001"));
+        let both = retrim(&[&good, &bad]);
+        assert!(both.contains("0x89000001"), "{both}");
+        assert!(!both.contains("Invoking retrim"), "{both}");
     }
-    assert_ne!(exit_code("missing", &[&missing]), Some(0));
 }
