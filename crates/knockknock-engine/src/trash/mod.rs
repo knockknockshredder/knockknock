@@ -10,10 +10,10 @@ mod windows;
 #[cfg(unix)]
 mod unix;
 
-#[cfg(any(target_os = "macos", test))]
+#[cfg(all(unix, any(target_os = "macos", test)))]
 mod macos;
 
-#[cfg(any(target_os = "linux", test))]
+#[cfg(all(unix, any(target_os = "linux", test)))]
 mod linux;
 
 use serde::{Deserialize, Serialize};

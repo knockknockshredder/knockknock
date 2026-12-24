@@ -1,5 +1,5 @@
 use super::unix::{
-    self, is_directory, name_bytes, open_dir_at, open_dir_nofollow, read_dir_fd, stat_at, stat_size,
+    is_directory, name_bytes, open_dir_at, open_dir_nofollow, read_dir_fd, stat_at, stat_size,
 };
 use super::{hex_encode, TrashBin, TrashItem, TrashReason};
 use rustix::fd::OwnedFd;
@@ -9,8 +9,8 @@ use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "macos")]
 pub(super) fn scan_local_trash() -> Result<Vec<TrashBin>, TrashReason> {
-    let home = unix::account_home().map_err(|_| TrashReason::Io)?;
-    let uid = unix::current_uid();
+    let home = super::unix::account_home().map_err(|_| TrashReason::Io)?;
+    let uid = super::unix::current_uid();
     let mut bins = vec![scan_home_trash(&home)];
     let mut mounts = local_mounts()?;
     mounts.sort();
