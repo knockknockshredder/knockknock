@@ -260,7 +260,7 @@ export interface CleanupStepDto {
 }
 
 export interface CleanupRequest {
-  run_id: string;
+  run_ids: string[];
   free_space: boolean;
 }
 

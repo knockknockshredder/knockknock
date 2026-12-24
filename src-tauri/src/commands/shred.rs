@@ -31,10 +31,6 @@ pub async fn execute_roots(
         "No active shred operation; call begin_shred_operation before executing roots.".to_string()
     })?;
 
-    // A new run starts here, so any cleanup record from an older run is gone
-    // before this run can fail or finish.
-    knockknock_engine::cleanup::discard_run();
-
     let obfuscation = match log_obfuscation.as_str() {
         "numbered" => LogObfuscation::Numbered,
         "partial_mask" => LogObfuscation::PartialMask,
@@ -86,6 +82,9 @@ fn protection_from(
 #[tauri::command]
 pub async fn review_deletion(request: ReviewRequest) -> Result<DeletionReview, String> {
     tokio::task::spawn_blocking(move || {
+        // Every confirmation starts with a review, so records from older
+        // confirmations can no longer be cleaned up.
+        knockknock_engine::cleanup::discard_runs();
         let protection = protection()?;
         Ok(knockknock_engine::shredder::review::review_deletion(
             &request,

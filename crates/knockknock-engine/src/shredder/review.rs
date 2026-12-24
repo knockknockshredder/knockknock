@@ -81,6 +81,13 @@ pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> Dele
             continue;
         };
         let profiles: Vec<PathBuf> = browser.profile_paths.iter().map(PathBuf::from).collect();
+        for profile in &profiles {
+            if std::fs::symlink_metadata(profile)
+                .is_ok_and(|metadata| metadata.is_dir() && !is_link_metadata(&metadata))
+            {
+                record.add_removed(profile, true, false);
+            }
+        }
         if crate::browser::process::has_running_processes(known.id, &profiles) {
             review.browsers_to_close.push(BrowserToClose {
                 browser_id: known.id.to_string(),
@@ -474,6 +481,24 @@ mod tests {
                 restart_to_finish: false,
             }
         );
+    }
+
+    #[test]
+    fn browser_only_review_offers_cleanup_for_its_profile() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let profile = temp.path().join("Default");
+        std::fs::create_dir_all(&profile).expect("create profile folder");
+        let mut request = request(Vec::new());
+        request.browsers = vec![ReviewBrowser {
+            browser_id: "chrome".to_string(),
+            profile_paths: vec![path_string(&profile)],
+        }];
+
+        let review = review_deletion(&request, &protection(Vec::new(), true));
+
+        let mut expected = RunRecord::new(RunId(String::new()));
+        expected.add_removed(&profile, true, false);
+        assert_eq!(review.cleanup, cleanup_offer(&expected));
     }
 
     #[test]

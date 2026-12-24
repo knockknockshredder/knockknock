@@ -97,10 +97,10 @@ fn retrims_a_virtual_disk_through_the_elevated_system_tool() {
     assert!(cleanup_offer(&run).free_space, "the disk reports trim");
 
     let request = CleanupRequest {
-        run_id: RunId("real".into()),
+        run_ids: vec!["real".into()],
         free_space: true,
     };
-    let steps = cleanup_stored(&Mutex::new(Some(run)), &request, &elevation::SystemRunner);
+    let steps = cleanup_stored(&Mutex::new(vec![run]), &request, &elevation::SystemRunner);
     assert_eq!(steps.len(), 1);
     assert_eq!(
         steps[0].status,

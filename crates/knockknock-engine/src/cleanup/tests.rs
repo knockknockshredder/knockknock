@@ -11,19 +11,27 @@ fn volume(mount_point: &str) -> RunVolume {
     }
 }
 
+fn plain_volume(mount_point: &str) -> RunVolume {
+    RunVolume {
+        mount_point: PathBuf::from(mount_point),
+        device: mount_point.to_string(),
+        trim_supported: false,
+    }
+}
+
 fn run_record(run: &str, volumes: Vec<RunVolume>) -> RunRecord {
     let mut record = RunRecord::new(RunId(run.to_string()));
     record.volumes = volumes;
     record
 }
 
-fn record(run: &str, volumes: Vec<RunVolume>) -> Mutex<Option<RunRecord>> {
-    Mutex::new(Some(run_record(run, volumes)))
+fn record(run: &str, volumes: Vec<RunVolume>) -> Mutex<Vec<RunRecord>> {
+    Mutex::new(vec![run_record(run, volumes)])
 }
 
-fn request(run: &str, free_space: bool) -> CleanupRequest {
+fn request(runs: &[&str], free_space: bool) -> CleanupRequest {
     CleanupRequest {
-        run_id: RunId(run.to_string()),
+        run_ids: runs.iter().map(|run| run.to_string()).collect(),
         free_space,
     }
 }
@@ -76,19 +84,19 @@ fn an_old_or_invented_run_is_refused_and_keeps_the_record() {
     let store = record("current", vec![volume("data")]);
 
     for bad in ["older", "invented", ""] {
-        let steps = cleanup_stored(&store, &request(bad, true), NO_RUNNER);
+        let steps = cleanup_stored(&store, &request(&[bad], true), NO_RUNNER);
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].status, CleanupStatus::Failed);
         assert_eq!(steps[0].volume, "");
-        assert!(lock(&store).is_some(), "{bad:?} dropped the record");
+        assert_eq!(lock(&store).len(), 1, "{bad:?} dropped the record");
     }
 }
 
 #[test]
 fn the_record_is_dropped_when_cleanup_is_skipped() {
     let store = record("current", vec![volume("data")]);
-    assert!(cleanup_stored(&store, &request("current", false), NO_RUNNER).is_empty());
-    assert!(lock(&store).is_none());
+    assert!(cleanup_stored(&store, &request(&["current"], false), NO_RUNNER).is_empty());
+    assert!(lock(&store).is_empty());
 }
 
 #[test]
@@ -96,29 +104,83 @@ fn the_record_is_dropped_when_cleanup_ends() {
     let mut plain = volume("data");
     plain.trim_supported = false;
     let store = record("current", vec![plain]);
-    let steps = cleanup_stored(&store, &request("current", true), NO_RUNNER);
+    let steps = cleanup_stored(&store, &request(&["current"], true), NO_RUNNER);
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].status, CleanupStatus::Unsupported);
-    assert!(lock(&store).is_none());
+    assert!(lock(&store).is_empty());
     assert_eq!(
-        cleanup_stored(&store, &request("current", true), NO_RUNNER)[0].status,
+        cleanup_stored(&store, &request(&["current"], true), NO_RUNNER)[0].status,
         CleanupStatus::Failed
     );
 }
 
 #[test]
-fn a_new_run_replaces_the_old_record_and_refuses_its_run_id() {
-    let store = Mutex::new(None);
-    store_run_in(&store, run_record("old", vec![volume("data")]));
-    store_run_in(&store, run_record("new", vec![volume("data")]));
+fn two_runs_on_the_same_drive_are_trimmed_once() {
+    let store = Mutex::new(Vec::new());
+    store_run_in(&store, run_record("one", vec![plain_volume("same")]));
+    store_run_in(&store, run_record("two", vec![plain_volume("same")]));
 
-    let steps = cleanup_stored(&store, &request("old", true), NO_RUNNER);
+    let steps = cleanup_stored(&store, &request(&["one", "two"], true), NO_RUNNER);
+
+    assert_eq!(steps.len(), 1, "{steps:?}");
+    assert_eq!(steps[0].volume, "same");
+    assert_eq!(steps[0].status, CleanupStatus::Unsupported);
+    assert!(lock(&store).is_empty(), "both records are used up");
+}
+
+#[test]
+fn two_runs_on_two_drives_trim_both() {
+    let store = Mutex::new(Vec::new());
+    store_run_in(&store, run_record("one", vec![plain_volume("first")]));
+    store_run_in(&store, run_record("two", vec![plain_volume("second")]));
+
+    let steps = cleanup_stored(&store, &request(&["one", "two"], true), NO_RUNNER);
+
+    let volumes: Vec<&str> = steps.iter().map(|step| step.volume.as_str()).collect();
+    assert_eq!(volumes, ["first", "second"]);
+    assert!(steps
+        .iter()
+        .all(|step| step.status == CleanupStatus::Unsupported));
+    assert!(lock(&store).is_empty());
+}
+
+#[test]
+fn a_failed_second_run_leaves_the_first_record_usable() {
+    let store = Mutex::new(Vec::new());
+    store_run_in(&store, run_record("first", vec![plain_volume("data")]));
+    // The second command failed before it could store its own record.
+    let steps = cleanup_stored(&store, &request(&["first"], true), NO_RUNNER);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].volume, "data");
+    assert!(lock(&store).is_empty());
+}
+
+#[test]
+fn an_unknown_id_refuses_the_request_and_runs_nothing() {
+    let store = Mutex::new(vec![
+        run_record("one", vec![volume("first")]),
+        run_record("two", vec![volume("second")]),
+    ]);
+
+    let steps = cleanup_stored(&store, &request(&["one", "missing"], true), NO_RUNNER);
+
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].status, CleanupStatus::Failed);
-    assert!(lock(&store).is_some(), "a refused run keeps the record");
+    assert_eq!(steps[0].volume, "");
+    assert_eq!(steps[0].detail, "refused: unknown run");
+    assert_eq!(lock(&store).len(), 2, "a refused request keeps the records");
+}
 
-    assert!(cleanup_stored(&store, &request("new", false), NO_RUNNER).is_empty());
-    assert!(lock(&store).is_none());
+#[test]
+fn a_new_review_discards_records_from_earlier_confirmations() {
+    let store = record("old", vec![plain_volume("data")]);
+
+    discard_runs_in(&store);
+
+    let steps = cleanup_stored(&store, &request(&["old"], true), NO_RUNNER);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].status, CleanupStatus::Failed);
+    assert!(lock(&store).is_empty());
 }
 
 fn root_result(
@@ -183,7 +245,7 @@ fn a_volume_without_trim_is_unsupported_and_never_elevated() {
     let mut plain = volume("data");
     plain.trim_supported = false;
     let store = record("current", vec![plain]);
-    let steps = cleanup_stored(&store, &request("current", true), NO_RUNNER);
+    let steps = cleanup_stored(&store, &request(&["current"], true), NO_RUNNER);
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].status, CleanupStatus::Unsupported);
 }
@@ -235,7 +297,7 @@ mod prompts {
             answers: RefCell::new(answers),
             asked: RefCell::new(Vec::new()),
         };
-        let steps = cleanup_stored(&store, &request("current", true), &fake);
+        let steps = cleanup_stored(&store, &request(&["current"], true), &fake);
         let named: Vec<&str> = steps.iter().map(|step| step.volume.as_str()).collect();
         assert_eq!(named, mount_points);
         (
@@ -252,6 +314,51 @@ mod prompts {
     } else {
         CleanupStatus::Done
     };
+
+    #[test]
+    fn two_runs_on_the_same_drive_prompt_once() {
+        let store = Mutex::new(vec![
+            run_record("one", vec![volume("a")]),
+            run_record("two", vec![volume("a")]),
+        ]);
+        let fake = Fake {
+            answers: RefCell::new(vec![Elevated::Exited(0)]),
+            asked: RefCell::new(Vec::new()),
+        };
+
+        let steps = cleanup_stored(&store, &request(&["one", "two"], true), &fake);
+
+        assert_eq!(steps.len(), 1, "{steps:?}");
+        assert_eq!(steps[0].volume, "a");
+        assert_eq!(steps[0].status, RAN);
+        assert_eq!(fake.asked.into_inner(), [OsString::from("a")]);
+    }
+
+    #[test]
+    fn two_runs_on_two_drives_prompt_for_each_drive() {
+        let store = Mutex::new(vec![
+            run_record("one", vec![volume("a")]),
+            run_record("two", vec![volume("b")]),
+        ]);
+        let fake = Fake {
+            answers: RefCell::new(vec![Elevated::Exited(0), Elevated::Exited(0)]),
+            asked: RefCell::new(Vec::new()),
+        };
+
+        let steps = cleanup_stored(&store, &request(&["one", "two"], true), &fake);
+
+        assert_eq!(
+            steps
+                .iter()
+                .map(|step| step.volume.as_str())
+                .collect::<Vec<_>>(),
+            ["a", "b"]
+        );
+        assert_eq!(
+            fake.asked.into_inner(),
+            [OsString::from("a"), OsString::from("b")]
+        );
+    }
 
     #[test]
     fn a_failed_volume_does_not_stop_the_others() {
@@ -312,7 +419,7 @@ mod checks {
         let mut volume = real_volume();
         volume.device.push('0');
         let store = record("current", vec![volume]);
-        let steps = cleanup_stored(&store, &request("current", true), NO_RUNNER);
+        let steps = cleanup_stored(&store, &request(&["current"], true), NO_RUNNER);
         assert_eq!(steps[0].status, CleanupStatus::Failed, "{steps:?}");
     }
 

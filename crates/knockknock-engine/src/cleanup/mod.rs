@@ -40,7 +40,7 @@ pub struct CleanupStepDto {
 
 #[derive(Debug, Clone, Deserialize)]
 pub struct CleanupRequest {
-    pub run_id: RunId,
+    pub run_ids: Vec<String>,
     pub free_space: bool,
 }
 
@@ -99,24 +99,32 @@ impl RunRecord {
     }
 }
 
-static RUN: Mutex<Option<RunRecord>> = Mutex::new(None);
+type Store = Vec<RunRecord>;
 
-fn lock(store: &Mutex<Option<RunRecord>>) -> MutexGuard<'_, Option<RunRecord>> {
+static RUNS: Mutex<Store> = Mutex::new(Vec::new());
+
+fn lock(store: &Mutex<Store>) -> MutexGuard<'_, Store> {
     store.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn store_run_in(store: &Mutex<Option<RunRecord>>, record: RunRecord) {
-    *lock(store) = Some(record);
+fn store_run_in(store: &Mutex<Store>, record: RunRecord) {
+    let mut records = lock(store);
+    records.retain(|existing| existing.run_id != record.run_id);
+    records.push(record);
 }
 
-/// Keeps the record of the newest run, replacing any older one.
+/// Keeps the record for this run id alongside records of the same confirmation.
 pub fn store_run(record: RunRecord) {
-    store_run_in(&RUN, record);
+    store_run_in(&RUNS, record);
 }
 
-/// Drops the record when cleanup is skipped or a new run starts.
-pub fn discard_run() {
-    *lock(&RUN) = None;
+/// Drops every old record when a new confirmation starts with its review.
+pub fn discard_runs() {
+    discard_runs_in(&RUNS);
+}
+
+fn discard_runs_in(store: &Mutex<Store>) {
+    lock(store).clear();
 }
 
 pub fn cleanup_offer(run: &RunRecord) -> CleanupOffer {
@@ -133,7 +141,7 @@ pub fn run_cleanup(request: CleanupRequest) -> Vec<CleanupStepDto> {
     let runner = elevation::SystemRunner;
     #[cfg(not(any(target_os = "linux", windows)))]
     let runner = ();
-    cleanup_stored(&RUN, &request, &runner)
+    cleanup_stored(&RUNS, &request, &runner)
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -142,34 +150,54 @@ type Runner = dyn elevation::Runner;
 type Runner = ();
 
 fn cleanup_stored(
-    store: &Mutex<Option<RunRecord>>,
+    store: &Mutex<Store>,
     request: &CleanupRequest,
     runner: &Runner,
 ) -> Vec<CleanupStepDto> {
-    let record = {
-        let mut slot = lock(store);
-        // A refused request leaves the record for a correct one. An accepted
-        // one takes it, so it is dropped when cleanup ends.
-        if slot
-            .as_ref()
-            .is_some_and(|record| record.run_id == request.run_id)
-        {
-            slot.take()
-        } else {
-            None
+    let mut run_ids: Vec<&str> = Vec::new();
+    for run_id in &request.run_ids {
+        if !run_ids.contains(&run_id.as_str()) {
+            run_ids.push(run_id.as_str());
         }
+    }
+
+    let volumes = {
+        let mut records = lock(store);
+        let all_known = run_ids
+            .iter()
+            .all(|run_id| records.iter().any(|record| record.run_id.0 == *run_id));
+        if !all_known {
+            // A refused request leaves every record for a correct one.
+            return vec![CleanupStepDto {
+                volume: String::new(),
+                status: CleanupStatus::Failed,
+                detail: "refused: unknown run".to_string(),
+            }];
+        }
+
+        let mut removed = Vec::with_capacity(run_ids.len());
+        for run_id in &run_ids {
+            if let Some(index) = records.iter().position(|record| record.run_id.0 == *run_id) {
+                removed.push(records.remove(index));
+            }
+        }
+
+        let mut seen_devices = HashSet::new();
+        let mut volumes = Vec::new();
+        for record in removed {
+            for volume in record.volumes {
+                if seen_devices.insert(volume.device.clone()) {
+                    volumes.push(volume);
+                }
+            }
+        }
+        volumes
     };
+
     if !request.free_space {
         return Vec::new();
     }
-    match record {
-        Some(record) => trim::run(&record.volumes, runner),
-        None => vec![CleanupStepDto {
-            volume: String::new(),
-            status: CleanupStatus::Failed,
-            detail: "refused: unknown run".to_string(),
-        }],
-    }
+    trim::run(&volumes, runner)
 }
 
 #[cfg(test)]

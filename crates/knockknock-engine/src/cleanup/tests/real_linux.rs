@@ -130,10 +130,10 @@ fn trim_leaves_no_content(image: Image, marker: &[u8]) {
         "the loop device discards"
     );
     let request = CleanupRequest {
-        run_id: RunId("real".into()),
+        run_ids: vec!["real".into()],
         free_space: true,
     };
-    let steps = cleanup_stored(&Mutex::new(Some(record)), &request, &Sudo);
+    let steps = cleanup_stored(&Mutex::new(vec![record]), &request, &Sudo);
 
     assert_eq!(steps.len(), 1, "{steps:?}");
     assert_eq!(steps[0].status, CleanupStatus::Done, "{steps:?}");

@@ -1997,6 +1997,9 @@ describe("ShredSection free-space cleanup", () => {
       if (command === "is_shred_operation_cancelled") {
         return Promise.resolve(false);
       }
+      if (command === "shred_browser_data") {
+        return Promise.resolve({ run_id: "run-browser", roots: [] });
+      }
       if (command === "run_cleanup") return runCleanup();
       return Promise.resolve(undefined);
     };
@@ -2065,7 +2068,7 @@ describe("ShredSection free-space cleanup", () => {
 
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("run_cleanup", {
-        request: { run_id: "run-1", free_space: true },
+        request: { run_ids: ["run-1"], free_space: true },
       })
     );
     await waitFor(() => expect(latest.isShredding).toBe(false));
@@ -2085,6 +2088,139 @@ describe("ShredSection free-space cleanup", () => {
     });
     const status = screen.getByRole("status", { name: "Free-space cleanup" });
     expect(status).toHaveTextContent("C: Free space was trimmed");
+  });
+
+  it("passes every run id of the confirmation to one cleanup call", async () => {
+    browserState.browsers = [
+      {
+        id: "chrome",
+        name: "Chrome",
+        icon: "",
+        isRunning: false,
+        profiles: [
+          {
+            id: "p1",
+            name: "Default",
+            path: "C:\\chrome\\default",
+            size: 1,
+            selected: true,
+          },
+        ],
+      },
+    ];
+    render(
+      <ShredProvider>
+        <ShredSection />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", {
+        name: "Delete Selected (1 file + 1 profile)",
+      })
+    );
+    await screen.findByRole("checkbox", { name: "Free-space cleanup" });
+    await user.click(
+      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+    );
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("run_cleanup", {
+        request: { run_ids: ["run-1", "run-browser"], free_space: true },
+      })
+    );
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    expect(
+      invokeMock.mock.calls.filter(([command]) => command === "run_cleanup")
+    ).toHaveLength(1);
+  });
+
+  it("offers and runs cleanup for a browser-only deletion", async () => {
+    browserState.browsers = [
+      {
+        id: "chrome",
+        name: "Chrome",
+        icon: "",
+        isRunning: false,
+        profiles: [
+          {
+            id: "p1",
+            name: "Default",
+            path: "C:\\chrome\\default",
+            size: 1,
+            selected: true,
+          },
+        ],
+      },
+    ];
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [],
+        });
+      }
+      if (command === "validate_targets") return Promise.resolve([]);
+      if (command === "is_pin_enabled") return Promise.resolve(false);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "review_deletion") {
+        return Promise.resolve({
+          read_only: [],
+          protected: [],
+          blocked: [],
+          browsers_to_close: [],
+          cleanup: { free_space: true, restart_to_finish: false },
+          protect_system_files: true,
+        });
+      }
+      if (command === "check_browser_running_states") {
+        return Promise.resolve([{ browserId: "chrome", state: "closed" }]);
+      }
+      if (command === "shred_browser_data") {
+        return Promise.resolve({ run_id: "run-browser", roots: [] });
+      }
+      if (command === "is_shred_operation_cancelled") {
+        return Promise.resolve(false);
+      }
+      if (command === "run_cleanup") {
+        return Promise.resolve([{ volume: "C:", status: "done", detail: "" }]);
+      }
+      return Promise.resolve(undefined);
+    });
+    render(
+      <ShredProvider>
+        <ShredSection />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", {
+        name: "Clean Selected Browser Data (1 profile)",
+      })
+    );
+    await screen.findByRole("checkbox", { name: "Free-space cleanup" });
+    await user.click(
+      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+    );
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("run_cleanup", {
+        request: { run_ids: ["run-browser"], free_space: true },
+      })
+    );
+    await waitFor(() => expect(latest.isShredding).toBe(false));
   });
 
   it("leaves deletion results unchanged when cleanup fails", async () => {

@@ -431,7 +431,7 @@ export function ShredSection() {
     };
 
     let unlisten: (() => void) | null = null;
-    let lastRunId: string | null = null;
+    const runIds: string[] = [];
 
     try {
       // Reset completed count before listening.
@@ -500,7 +500,7 @@ export function ShredSection() {
           writeCheck,
           logObfuscation,
         });
-        if (report.run_id) lastRunId = report.run_id;
+        if (report.run_id) runIds.push(report.run_id);
 
         recordRootOutcome(report);
         // Apply typed per-root results: destroyed roots with root_removed are
@@ -534,7 +534,7 @@ export function ShredSection() {
               },
             }
           );
-          if (browserReport.run_id) lastRunId = browserReport.run_id;
+          if (browserReport.run_id) runIds.push(browserReport.run_id);
           recordBrowserProfileOutcome(browserReport);
         } catch (err) {
           outcome.browserProfilesFailed += 1;
@@ -617,12 +617,12 @@ export function ShredSection() {
     } finally {
       unlisten?.();
       unlistenRef.current = null;
-      if (cleanupRequested && lastRunId) {
+      if (cleanupRequested && runIds.length > 0) {
         const windows = isWindows();
         try {
           const steps =
             (await invoke<CleanupStepDto[]>("run_cleanup", {
-              request: { run_id: lastRunId, free_space: true },
+              request: { run_ids: runIds, free_space: true },
             })) ?? [];
           if (steps.length > 0) {
             setCleanupOutcome(steps);
