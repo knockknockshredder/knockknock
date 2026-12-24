@@ -22,8 +22,8 @@ lvm() { sudo lvm "$@" --config "$lvm_config"; }
 if [ "${1:-}" = --teardown ]; then
   work=$(realpath "${2:?directory}")
   # Loop-on-XFS goes before the XFS mount that holds its image.
-  for name in on-xfs xfs ext4 deleted-image data-journal lv-linear lv-cache \
-    lv-thin lv-origin md-raid1 md-raid5 xfs-host; do
+  for name in on-xfs xfs xfs-rt ext4 deleted-image data-journal lv-linear \
+    lv-cache lv-thin lv-origin lv-raid1 md-raid1 md-raid5 xfs-host; do
     if mountpoint -q "$work/mnt/$name"; then sudo umount "$work/mnt/$name"; fi
   done
   if sudo vgs "$vg" >/dev/null 2>&1; then lvm vgremove -q -y -f "$vg"; fi
@@ -82,6 +82,14 @@ for name in xfs xfs-host; do
   mounted "$name" "$work/$name.img" loop
 done
 
+# Realtime data lives on another device; the mount names it as rtdev=.
+image xfs-rt 512M
+image xfs-rtdev 128M
+xfs_rt_data=$(attach xfs-rt)
+xfs_rt_dev=$(attach xfs-rtdev)
+sudo mkfs.xfs -q -f -r "rtdev=$xfs_rt_dev,extsize=64k" "$xfs_rt_data"
+mounted xfs-rt "$xfs_rt_data" "rtdev=$xfs_rt_dev"
+
 truncate -s 64M "$mnt/xfs-host/on-xfs.img"
 mkfs.ext4 -q -F "$mnt/xfs-host/on-xfs.img"
 mounted on-xfs "$mnt/xfs-host/on-xfs.img" loop
@@ -98,13 +106,19 @@ tune2fs -o journal_data "$work/journal.img" >/dev/null
 mounted data-journal "$work/journal.img" loop
 
 image pv 2G
+image pv2 512M
 pv=$(attach pv)
-lvm pvcreate -q "$pv"
-sudo lvm vgcreate -q "$vg" "$pv" --config "$lvm_config"
+pv2=$(attach pv2)
+lvm pvcreate -q "$pv" "$pv2"
+sudo lvm vgcreate -q "$vg" "$pv" "$pv2" --config "$lvm_config"
 new_lv() { lvm lvcreate -q -y "$@"; sudo dmsetup mknodes; }
 
 new_lv -L 64M -n linear "$vg"
 ext4_on lv-linear "/dev/mapper/$vg-linear"
+
+# LVM raid keeps image and metadata sub-volumes of the same group underneath.
+new_lv -L 64M --type raid1 -m 1 -n raid "$vg"
+ext4_on lv-raid1 "/dev/mapper/$vg-raid"
 
 new_lv -L 128M --thinpool pool "$vg"
 new_lv -V 64M --thinpool pool -n thin "$vg"
