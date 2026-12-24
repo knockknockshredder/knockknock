@@ -44,6 +44,46 @@ fn v2_target(path: impl Into<String>, kind: TargetKind) -> VaultTarget {
     }
 }
 
+/// Encrypted with the v0.6.0 tag (`aa1726c`): payload
+/// `["legacy-file.txt","legacy-dir"]` under PIN `123456`.
+const V0_6_0_VAULT_V1: &str = r#"{"ciphertext":[12,188,34,176,210,102,187,134,40,19,207,20,14,188,89,204,65,57,170,212,28,216,63,197,216,47,103,110,77,204,156,177,97,98,77,62,50,55,17,94,96,198,34,254,130,236,105,101],"nonce":[128,221,82,231,40,140,149,155,51,77,94,14],"salt":[180,115,144,86,43,39,108,10,172,218,168,49,11,21,153,182],"version":1}"#;
+
+/// Encrypted with the v0.6.0 tag (`aa1726c`): payload
+/// `{"schema_version":2,"targets":[{"path":"known-file.txt","kind":"file"}]}`
+/// under PIN `123456`.
+const V0_6_0_VAULT_V2: &str = r#"{"ciphertext":[181,224,118,31,157,25,33,16,20,202,71,36,101,207,152,51,98,58,9,145,76,115,112,175,138,137,31,106,171,232,251,100,121,90,104,143,72,48,101,226,103,141,74,63,103,199,220,75,23,105,246,39,113,217,112,156,123,14,53,32,104,35,49,82,0,235,241,238,24,69,104,76,91,248,198,126,147,188,169,26,5,207,38,11,65,167,115,238],"nonce":[169,145,30,113,150,161,92,174,169,35,11,142],"salt":[193,117,47,198,153,213,200,100,160,65,100,164,167,9,170,99],"version":1}"#;
+
+#[test]
+fn loads_v0_6_0_vault_fixtures_unchanged() {
+    let (_tempdir, store) = store();
+    fs::write(store.path(), V0_6_0_VAULT_V1).expect("write v0.6.0 V1 fixture");
+    let before = fs::read(store.path()).expect("read fixture before load");
+    let loaded = store.load("123456").expect("load v0.6.0 V1 vault");
+    let after = fs::read(store.path()).expect("read fixture after load");
+    assert_eq!(loaded.source_schema, VaultSchemaSource::V1);
+    assert!(loaded.migration_required);
+    assert_eq!(
+        loaded.targets,
+        vec![
+            v2_target("legacy-file.txt", TargetKind::UnknownLegacy),
+            v2_target("legacy-dir", TargetKind::UnknownLegacy),
+        ]
+    );
+    assert_eq!(before, after, "loading must not rewrite the vault");
+
+    fs::write(store.path(), V0_6_0_VAULT_V2).expect("write v0.6.0 V2 fixture");
+    let before = fs::read(store.path()).expect("read fixture before load");
+    let loaded = store.load("123456").expect("load v0.6.0 V2 vault");
+    let after = fs::read(store.path()).expect("read fixture after load");
+    assert_eq!(loaded.source_schema, VaultSchemaSource::V2);
+    assert!(!loaded.migration_required);
+    assert_eq!(
+        loaded.targets,
+        vec![v2_target("known-file.txt", TargetKind::File)]
+    );
+    assert_eq!(before, after, "loading must not rewrite the vault");
+}
+
 #[test]
 fn decodes_v1_strings_as_unknown_legacy_and_requires_migration() {
     let (_tempdir, store) = store();

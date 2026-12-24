@@ -87,13 +87,16 @@ pub fn save_pin_hash(hash: &str) -> Result<(), String> {
 }
 
 pub fn load_pin_hash() -> Result<Option<String>, String> {
-    let path = get_config_path();
+    load_pin_hash_at(&get_config_path())
+}
+
+fn load_pin_hash_at(path: &Path) -> Result<Option<String>, String> {
     if !path.exists() {
         return Ok(None);
     }
 
     let content =
-        fs::read_to_string(&path).map_err(|e| format!("Failed to read PIN config: {}", e))?;
+        fs::read_to_string(path).map_err(|e| format!("Failed to read PIN config: {}", e))?;
 
     let config: serde_json::Value =
         serde_json::from_str(&content).map_err(|e| format!("Failed to parse PIN config: {}", e))?;
@@ -127,13 +130,16 @@ pub fn save_lockout_state(state: &LockoutState) -> Result<(), String> {
 }
 
 pub fn load_lockout_state() -> Result<LockoutState, String> {
-    let path = get_lockout_path();
+    load_lockout_state_at(&get_lockout_path())
+}
+
+fn load_lockout_state_at(path: &Path) -> Result<LockoutState, String> {
     if !path.exists() {
         return Ok(LockoutState::default());
     }
 
     let content =
-        fs::read_to_string(&path).map_err(|e| format!("Failed to read lockout state: {}", e))?;
+        fs::read_to_string(path).map_err(|e| format!("Failed to read lockout state: {}", e))?;
 
     let state: LockoutState = serde_json::from_str(&content)
         .map_err(|e| format!("Failed to parse lockout state: {}", e))?;
@@ -181,11 +187,47 @@ pub fn save_pin_enabled(enabled: bool) -> Result<(), String> {
 }
 
 pub fn load_pin_enabled() -> Result<bool, String> {
-    let path = get_enabled_path();
+    load_pin_enabled_at(&get_enabled_path())
+}
+
+fn load_pin_enabled_at(path: &Path) -> Result<bool, String> {
     if !path.exists() {
         return Ok(false); // never been set → not enabled
     }
-    fs::read_to_string(&path)
+    fs::read_to_string(path)
         .map(|s| s.trim() == "1")
         .map_err(|e| format!("Failed to read PIN enabled state: {}", e))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn loads_v0_6_0_pin_files_unchanged() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let pin = temp.path().join("pin.json");
+        let lockout = temp.path().join("lockout.json");
+        let enabled = temp.path().join("pin_enabled");
+
+        let pin_fixture =
+            r#"{"pin_hash":"$2b$12$abcdefghijklmnopqrstuuJ0m7K3xLQ5g5z7o1Z3b1G1j1j1j1j1j1j1j1"}"#;
+        let lockout_fixture =
+            "{\n  \"failed_attempts\": 3,\n  \"lockout_until_unix\": 1767225600\n}";
+        fs::write(&pin, pin_fixture).expect("write pin fixture");
+        fs::write(&lockout, lockout_fixture).expect("write lockout fixture");
+        fs::write(&enabled, "1").expect("write pin_enabled fixture");
+
+        assert_eq!(
+            load_pin_hash_at(&pin).expect("load v0.6.0 pin.json"),
+            Some("$2b$12$abcdefghijklmnopqrstuuJ0m7K3xLQ5g5z7o1Z3b1G1j1j1j1j1j1j1j1".to_string())
+        );
+        let state = load_lockout_state_at(&lockout).expect("load v0.6.0 lockout.json");
+        assert_eq!(state.failed_attempts, 3);
+        assert_eq!(state.lockout_until_unix, Some(1_767_225_600));
+        assert!(load_pin_enabled_at(&enabled).expect("load v0.6.0 pin_enabled"));
+        assert_eq!(fs::read_to_string(&pin).unwrap(), pin_fixture);
+        assert_eq!(fs::read_to_string(&lockout).unwrap(), lockout_fixture);
+        assert_eq!(fs::read_to_string(&enabled).unwrap(), "1");
+    }
 }
