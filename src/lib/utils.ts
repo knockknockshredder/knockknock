@@ -38,3 +38,11 @@ export function getDriveKey(path: string): string {
 export function isWindows(): boolean {
   return /Windows NT/i.test(navigator.userAgent)
 }
+
+/**
+ * Detect whether the app is running on macOS. Used for platform-specific
+ * wording in the Trash control.
+ */
+export function isMacOS(): boolean {
+  return /Macintosh|Mac OS X/i.test(navigator.userAgent)
+}

@@ -366,3 +366,46 @@ export interface BatchRootResult {
   run_id: string;
   roots: RootResultDto[];
 }
+
+/** Mirrors backend `TrashReason` snake_case serialization. */
+export type TrashReason =
+  | "permission_denied"
+  | "link"
+  | "not_a_directory"
+  | "unsafe_trash"
+  | "io";
+
+/** Mirrors backend `TrashBinState` snake_case serialization. */
+export type TrashBinState = "readable" | "unreadable";
+
+/** Mirrors backend `TrashItem` in `crates/knockknock-engine/src/trash/mod.rs`. */
+export interface TrashItem {
+  id: string;
+  content_path: string;
+  info_path: string | null;
+  original_path: string | null;
+  size: number;
+}
+
+/** Mirrors backend `TrashBin` in `crates/knockknock-engine/src/trash/mod.rs`. */
+export interface TrashBin {
+  id: string;
+  drive: string;
+  location: string;
+  state: TrashBinState;
+  reason: TrashReason | null;
+  items: TrashItem[];
+  bytes: number;
+}
+
+/** Mirrors backend `TrashTotals` in `crates/knockknock-engine/src/trash/mod.rs`. */
+export interface TrashTotals {
+  items: number;
+  bytes: number;
+}
+
+/** Mirrors backend `TrashReport` in `crates/knockknock-engine/src/trash/mod.rs`. */
+export interface TrashReport {
+  bins: TrashBin[];
+  totals: TrashTotals;
+}
