@@ -18,9 +18,6 @@ pub struct ReviewRequest {
     pub targets: Vec<String>,
     #[serde(default)]
     pub browsers: Vec<ReviewBrowser>,
-    /// A request cannot turn protection off; the stored setting decides.
-    #[serde(default)]
-    pub protect_system_files: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -260,7 +257,6 @@ mod tests {
         ReviewRequest {
             targets,
             browsers: Vec::new(),
-            protect_system_files: false,
         }
     }
 
@@ -285,7 +281,7 @@ mod tests {
 
         let request = request(vec![path_string(&protected_file), path_string(&mine)]);
 
-        // Protection on: the request's claim that protection is off is ignored.
+        // Protection on: refused, and named as protected.
         let review = review_deletion(&request, &protection(vec![guarded.clone()], true));
         assert_eq!(
             review.protected,
