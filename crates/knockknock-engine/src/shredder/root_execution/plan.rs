@@ -1009,9 +1009,12 @@ impl Run<'_> {
         .map_err(journal_error)?;
         self.journal.append(entry.clone()).map_err(journal_error)?;
 
-        self.io
-            .rename_noreplace(parent, node, &new_name)
-            .map_err(at_original)?;
+        // A leftover from an earlier run already has its generated name.
+        if item.path.file_name() != Some(new_name.as_os_str()) {
+            self.io
+                .rename_noreplace(parent, node, &new_name)
+                .map_err(at_original)?;
+        }
         let removal = self
             .io
             .sync_parent(parent)

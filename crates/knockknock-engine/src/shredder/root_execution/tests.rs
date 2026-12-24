@@ -1818,6 +1818,29 @@ fn the_overwrite_result_decides_the_reason_and_the_write_check() {
 }
 
 #[test]
+fn a_leftover_generated_name_is_deleted_without_renaming() {
+    let parent = home_child("walk-generated-name");
+    let name = format!(".knockknock-{:032x}", 2u128);
+    let root = parent.join(&name);
+    let io = FakeIo::new().root(root.clone(), 2, regular(2));
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let journal = JournalStore::at(directory.path().join("journal.json"));
+
+    let result = run_with_journal(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+        &journal,
+    );
+
+    assert_eq!(io.count("rename"), 0);
+    assert_eq!(io.count("unlink"), 1);
+    assert!(result.roots[0].root_removed);
+    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
+    assert!(journal.read().expect("journal read").is_empty());
+}
+
+#[test]
 fn a_file_that_was_not_overwritten_is_left_alone() {
     let parent = home_child("walk-not-started");
     let root = parent.join("file");
