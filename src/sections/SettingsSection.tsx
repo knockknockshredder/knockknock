@@ -18,6 +18,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
 import type { LogObfuscation } from "@/types";
+import { SAVED_LIST_ERASE_FAILED_COPY } from "@/lib/vault-errors";
+import type { EraseWarning } from "@/types";
 
 const LOG_OBFUSCATION_MODES: ReadonlyArray<{
   value: LogObfuscation;
@@ -194,8 +196,13 @@ export function SettingsSection() {
           }}
           onVerified={(pin) => {
             if (pendingPinAction === "disable") {
-              invoke<void>("disable_pin", { currentPin: pin })
-                .then(() => {
+              invoke<EraseWarning | null>("disable_pin", { currentPin: pin })
+                .then((eraseWarning) => {
+                  if (eraseWarning) {
+                    addLogEntry("warning", SAVED_LIST_ERASE_FAILED_COPY, {
+                      retain: true,
+                    });
+                  }
                   setPinEnabled(false);
                   setPinSet(false);
                   // Backend just wiped the hash AND the on-disk vault.

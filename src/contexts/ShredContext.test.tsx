@@ -118,6 +118,36 @@ function configureLoadedVault(
   });
 }
 
+function resultFor(
+  files: Array<{ id: string; path: string }>,
+  path: string,
+  status: RootStatus,
+  rootRemoved: boolean,
+  failures: FileFailureDto[] = [],
+  writeCheck: RootResultDto["write_check"] = "not_run"
+): RootResultDto {
+  const file = files.find((candidate) => candidate.path === path);
+  expect(file).toBeDefined();
+  return {
+    target_id: file!.id,
+    requested_path: path,
+    kind: "file",
+    status,
+    root_removed: rootRemoved,
+    files_overwritten: 0,
+    files_may_be_recoverable: 0,
+    files_failed: failures.length,
+    files_not_started: 0,
+    directories_removed: 0,
+    links_removed: 0,
+    bytes_overwritten: 0,
+    write_check: writeCheck,
+    recoverable_reasons: [],
+    failures,
+    on_ssd: false,
+  };
+}
+
 describe("authoritative vault writer", () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -474,6 +504,113 @@ describe("authoritative vault writer", () => {
   });
 });
 
+describe("saved list erasing", () => {
+  const COPY =
+    "The old saved list could not be erased. Parts of it may remain on this drive.";
+  const warnings = () =>
+    latest.logEntries.filter((entry) => entry.message === COPY);
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  function configure(results: Record<string, unknown>) {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(false);
+      return Promise.resolve(results[command]);
+    });
+  }
+
+  it("saves an empty list after every target was removed", async () => {
+    configure({});
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    act(() => latest.addFiles([readyFile("C:\\a.txt")]));
+    await act(async () => {
+      await latest.flushVault();
+    });
+
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(latest.files, "C:\\a.txt", "overwritten", true),
+      ]);
+    });
+
+    expect(saveCalls()[saveCalls().length - 1]!.targets).toEqual([]);
+  });
+
+  it("finishes interrupted saves before looking for the saved list", async () => {
+    configure({ recover_vault: null });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+
+    const commands = invokeMock.mock.calls.map(([command]) => command);
+    expect(commands).toContain("recover_vault");
+    expect(commands.indexOf("recover_vault")).toBeLessThan(
+      commands.indexOf("vault_exists")
+    );
+  });
+
+  it("reports a failed erase at start and keeps it through the automatic clear", async () => {
+    configure({ recover_vault: "saved_list_erase_failed" });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    act(() => latest.addLogEntry("info", "other"));
+    expect(warnings()).toHaveLength(1);
+
+    act(() => latest.clearLog({ keepRetained: true }));
+    expect(latest.logEntries.map((entry) => entry.message)).toEqual([COPY]);
+
+    act(() => latest.clearLog());
+    expect(latest.logEntries).toEqual([]);
+  });
+
+  it("reports a failed erase without changing the deletion result", async () => {
+    configure({ save_vault: "saved_list_erase_failed" });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    act(() => latest.addFiles([readyFile("C:\\a.txt")]));
+
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(latest.files, "C:\\a.txt", "overwritten", true),
+      ]);
+    });
+
+    expect(latest.files[0]!.status).toBe("done");
+    expect(latest.files[0]!.error).toBeUndefined();
+    expect(latest.vaultState).toBe("clean");
+    expect(warnings().length).toBeGreaterThan(0);
+  });
+
+  it("reports a failed erase after a PIN change", async () => {
+    configure({
+      change_pin: {
+        durability_warning: null,
+        erase_warning: "saved_list_erase_failed",
+      },
+    });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("111111");
+    });
+
+    await act(async () => {
+      await latest.changeVaultPin("111111", "222222");
+    });
+
+    expect(warnings()).toHaveLength(1);
+  });
+});
+
 describe("deletion policy state", () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -527,36 +664,6 @@ describe("typed execution results", () => {
         : ("link" as const),
       is_shortcut: true,
       shortcut_target: target,
-    };
-  }
-
-  function resultFor(
-    files: Array<{ id: string; path: string }>,
-    path: string,
-    status: RootStatus,
-    rootRemoved: boolean,
-    failures: FileFailureDto[] = [],
-    writeCheck: RootResultDto["write_check"] = "not_run"
-  ): RootResultDto {
-    const file = files.find((candidate) => candidate.path === path);
-    expect(file).toBeDefined();
-    return {
-      target_id: file!.id,
-      requested_path: path,
-      kind: "file",
-      status,
-      root_removed: rootRemoved,
-      files_overwritten: 0,
-      files_may_be_recoverable: 0,
-      files_failed: failures.length,
-      files_not_started: 0,
-      directories_removed: 0,
-      links_removed: 0,
-      bytes_overwritten: 0,
-      write_check: writeCheck,
-      recoverable_reasons: [],
-      failures,
-      on_ssd: false,
     };
   }
 

@@ -47,7 +47,15 @@ export interface LogEntry {
   timestamp: Date;
   level: LogLevel;
   message: string;
+  /** Stays in the log when a finished run clears it automatically. */
+  retain?: boolean;
 }
+
+/**
+ * Stable code from the backend: the saved list was stored or removed, but its
+ * old content could not be erased.
+ */
+export type EraseWarning = "saved_list_erase_failed";
 
 /**
  * Deletion method (v2 policy). Mirrors backend `DeletionMethod` snake_case

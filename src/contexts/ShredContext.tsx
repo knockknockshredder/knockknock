@@ -10,9 +10,14 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { isNextRunTarget } from "@/lib/shred-targets";
-import { isVaultSaveError, VAULT_SAVE_ERROR_PREFIX } from "@/lib/vault-errors";
+import {
+  isVaultSaveError,
+  SAVED_LIST_ERASE_FAILED_COPY,
+  VAULT_SAVE_ERROR_PREFIX,
+} from "@/lib/vault-errors";
 import type {
   DeletionMethod,
+  EraseWarning,
   ExecuteRootsRequest,
   FileMetadata,
   LogEntry,
@@ -30,6 +35,7 @@ export type VaultState = "locked" | "loading" | "clean" | "dirty" | "saving" | "
 
 export interface PinChangeOutcome {
   durability_warning: string | null;
+  erase_warning: EraseWarning | null;
 }
 
 interface VaultLoadDto {
@@ -67,8 +73,12 @@ interface ShredState {
   setDeletionMethod: (method: DeletionMethod) => void;
   setWriteCheck: (writeCheck: WriteCheck) => void;
   setIsShredding: (v: boolean) => void;
-  addLogEntry: (level: LogEntry["level"], message: string) => void;
-  clearLog: () => void;
+  addLogEntry: (
+    level: LogEntry["level"],
+    message: string,
+    options?: { retain: boolean }
+  ) => void;
+  clearLog: (options?: { keepRetained: boolean }) => void;
   setProgress: (progress: ProgressState | null) => void;
   updateFileStatus: (id: string, status: ShredFile["status"], error?: string) => void;
   setVaultPin: (pin: string | null) => void;
@@ -193,14 +203,35 @@ export function ShredProvider({ children }: { children: ReactNode }) {
     setFiles([]);
   }, []);
 
-  const addLogEntry = useCallback((level: LogEntry["level"], message: string) => {
-    setLogEntries((previous) => [
-      ...previous,
-      { id: crypto.randomUUID(), timestamp: new Date(), level, message },
-    ]);
+  const addLogEntry = useCallback(
+    (level: LogEntry["level"], message: string, options?: { retain: boolean }) => {
+      setLogEntries((previous) => [
+        ...previous,
+        {
+          id: crypto.randomUUID(),
+          timestamp: new Date(),
+          level,
+          message,
+          retain: options?.retain,
+        },
+      ]);
+    },
+    []
+  );
+
+  const clearLog = useCallback((options?: { keepRetained: boolean }) => {
+    setLogEntries((previous) =>
+      options?.keepRetained ? previous.filter((entry) => entry.retain) : []
+    );
   }, []);
 
-  const clearLog = useCallback(() => setLogEntries([]), []);
+  const reportEraseWarning = useCallback(
+    (warning: EraseWarning | null | undefined) => {
+      if (!warning) return;
+      addLogEntry("warning", SAVED_LIST_ERASE_FAILED_COPY, { retain: true });
+    },
+    [addLogEntry]
+  );
 
   const updateFileStatus = useCallback(
     (id: string, status: ShredFile["status"], error?: string) => {
@@ -294,10 +325,12 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
       setVaultState("saving");
       try {
-        await invoke<void>("save_vault", {
-          targets: snapshot.targets.map(({ path, kind }) => ({ path, kind })),
-          pin: snapshot.pin,
-        });
+        reportEraseWarning(
+          await invoke<EraseWarning | null>("save_vault", {
+            targets: snapshot.targets.map(({ path, kind }) => ({ path, kind })),
+            pin: snapshot.pin,
+          })
+        );
       } catch (reason) {
         const error = toError(reason);
         if (snapshot.pinEpoch !== pinEpochRef.current) {
@@ -339,7 +372,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         persistedRevisionRef.current >= revisionRef.current ? "clean" : "dirty"
       );
     }
-  }, [clearVaultSaveErrors]);
+  }, [clearVaultSaveErrors, reportEraseWarning]);
 
   const startWriter = useCallback(
     (forceRetry = false): Promise<void> => {
@@ -531,6 +564,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
             oldPin,
             newPin,
           });
+          reportEraseWarning(outcome.erase_warning);
           if (
             barrierEpoch !== pinEpochRef.current ||
             vaultPinRef.current !== oldPin
@@ -573,7 +607,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       pinChangePromiseRef.current = tracked;
       return tracked;
     },
-    [createSnapshot, flushRevision, queueSnapshot]
+    [createSnapshot, flushRevision, queueSnapshot, reportEraseWarning]
   );
 
   const replaceLoadedFiles = useCallback((metadata: TargetMetadataDto[]) => {
@@ -613,6 +647,9 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       setVaultState("loading");
 
       try {
+        reportEraseWarning(await invoke<EraseWarning | null>("recover_vault"));
+        if (pinEpoch !== pinEpochRef.current) return;
+
         const exists = await invoke<boolean>("vault_exists");
         if (pinEpoch !== pinEpochRef.current) return;
 
@@ -676,7 +713,14 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         throw error;
       }
     },
-    [addLogEntry, createSnapshot, flushRevision, queueSnapshot, replaceLoadedFiles]
+    [
+      addLogEntry,
+      createSnapshot,
+      flushRevision,
+      queueSnapshot,
+      replaceLoadedFiles,
+      reportEraseWarning,
+    ]
   );
 
   const flushVault = useCallback(

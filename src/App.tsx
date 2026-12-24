@@ -11,6 +11,8 @@ import { OperationLog } from "@/components/layout/OperationLog";
 import { PinSetup } from "@/components/settings/PinSetup";
 import { PinVerify } from "@/components/settings/PinVerify";
 import { useNavigation } from "@/contexts/NavigationContext";
+import { SAVED_LIST_ERASE_FAILED_COPY } from "@/lib/vault-errors";
+import type { EraseWarning } from "@/types";
 import { ShredSection } from "@/sections/ShredSection";
 import { SettingsSection } from "@/sections/SettingsSection";
 import { useBrowserDetection } from "@/hooks/useBrowserDetection";
@@ -45,7 +47,10 @@ function AppGate() {
   };
 
   const handleGateReset = async () => {
-    await invoke<void>("reset_app_without_pin");
+    const eraseWarning = await invoke<EraseWarning | null>("reset_app_without_pin");
+    if (eraseWarning) {
+      addLogEntry("warning", SAVED_LIST_ERASE_FAILED_COPY, { retain: true });
+    }
     clearFiles();
     setVaultPin(null);
     setGatePassed(false);

@@ -603,7 +603,7 @@ export function ShredSection() {
       }
 
       if (autoClearLog && cleanSuccess) {
-        clearLog();
+        clearLog({ keepRetained: true });
       }
     } catch (err) {
       addLogEntry(

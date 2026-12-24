@@ -70,7 +70,7 @@ export function OperationLog() {
         <div className="flex items-center gap-1">
           <button
             type="button"
-            onClick={clearLog}
+            onClick={() => clearLog()}
             className="p-1 text-muted-foreground hover:bg-elevated hover:text-foreground"
             title="Clear log"
             aria-label="Clear log"
