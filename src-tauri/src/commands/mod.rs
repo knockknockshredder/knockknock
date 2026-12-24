@@ -5,5 +5,6 @@ pub mod pin;
 pub mod recovery;
 pub mod settings;
 pub mod shred;
+pub mod trash;
 pub mod tray;
 pub mod vault;

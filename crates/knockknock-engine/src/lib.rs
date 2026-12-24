@@ -4,6 +4,7 @@ pub mod drive;
 pub mod erase;
 pub mod paths;
 pub mod shredder;
+pub mod trash;
 
 #[cfg(test)]
 mod test_support;
