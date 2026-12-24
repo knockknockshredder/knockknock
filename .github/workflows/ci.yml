@@ -7,6 +7,7 @@ on:
       - 'src/**'
       - 'src-tauri/**'
       - 'crates/**'
+      - 'scripts/raw-disk/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '**/Cargo.toml'
@@ -25,6 +26,7 @@ on:
       - 'src/**'
       - 'src-tauri/**'
       - 'crates/**'
+      - 'scripts/raw-disk/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '**/Cargo.toml'
@@ -136,6 +138,113 @@ jobs:
           if [ "$count" -lt "$minimum" ]; then
             echo "::error::Rust test count $count is lower than recorded minimum $minimum"
             exit 1
+          fi
+
+  raw-disk:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            fs: ext4
+            image_name: raw-disk.img
+          - platform: ubuntu-22.04
+            fs: xfs
+            image_name: raw-disk.img
+          - platform: ubuntu-22.04
+            fs: btrfs
+            image_name: raw-disk.img
+          - platform: ubuntu-22.04
+            fs: fat32
+            image_name: raw-disk.img
+          - platform: ubuntu-22.04
+            fs: exfat
+            image_name: raw-disk.img
+          - platform: windows-latest
+            fs: ntfs
+            image_name: raw-disk.vhdx
+          - platform: windows-latest
+            fs: fat32
+            image_name: raw-disk.vhdx
+          - platform: windows-latest
+            fs: exfat
+            image_name: raw-disk.vhdx
+          - platform: macos-15-intel
+            fs: apfs
+            image_name: raw-disk.dmg
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install raw-disk tools (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xfsprogs btrfs-progs dosfstools exfatprogs util-linux
+
+      - name: Report Windows runner rights
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Output "Windows runner account $env:USERNAME has administrator rights: $isAdmin (GitHub-hosted runner, UAC off)"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Set raw-disk paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "KNOCKKNOCK_RAW_FS=${{ matrix.fs }}" >> "$GITHUB_ENV"
+          echo "KNOCKKNOCK_RAW_IMAGE=${{ runner.temp }}/${{ matrix.image_name }}" >> "$GITHUB_ENV"
+
+      - name: Set raw-disk mount point (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount="$RUNNER_TEMP/raw-disk-mount"
+          mkdir -p "$mount"
+          echo "KNOCKKNOCK_RAW_MOUNT=$mount" >> "$GITHUB_ENV"
+
+      - name: Set raw-disk mount point (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $used = [System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() }
+          $letter = 'M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z' | Where-Object { $used -notcontains $_ } | Select-Object -First 1
+          if (-not $letter) { throw 'no free drive letter M-Z for the raw-disk VHDX' }
+          "KNOCKKNOCK_RAW_MOUNT=${letter}:\" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "Raw-disk VHDX will use drive ${letter}:"
+
+      - name: Run raw-disk self-check (${{ matrix.fs }})
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine --test raw_disk -- --ignored --nocapture --test-threads=1
+
+      - name: Cleanup raw-disk resources
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          if [ -z "${KNOCKKNOCK_RAW_FS:-}" ] || [ -z "${KNOCKKNOCK_RAW_IMAGE:-}" ] || [ -z "${KNOCKKNOCK_RAW_MOUNT:-}" ]; then
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            mount="${KNOCKKNOCK_RAW_MOUNT%\\}"
+            powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$GITHUB_WORKSPACE/scripts/raw-disk/windows.ps1" cleanup -Fs "$KNOCKKNOCK_RAW_FS" -Image "$KNOCKKNOCK_RAW_IMAGE" -Mount "$mount"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            sudo -n "$GITHUB_WORKSPACE/scripts/raw-disk/macos.sh" cleanup --fs "$KNOCKKNOCK_RAW_FS" --image "$KNOCKKNOCK_RAW_IMAGE" --mount "$KNOCKKNOCK_RAW_MOUNT"
+          else
+            sudo -n "$GITHUB_WORKSPACE/scripts/raw-disk/linux.sh" cleanup --fs "$KNOCKKNOCK_RAW_FS" --image "$KNOCKKNOCK_RAW_IMAGE" --mount "$KNOCKKNOCK_RAW_MOUNT"
           fi
 
   advisories:
