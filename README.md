@@ -271,7 +271,7 @@ SSDs do not behave like magnetic hard drives.
 
 Their controllers use wear leveling and logical-to-physical block remapping. As a result, rewriting a logical file does not guarantee that every physical flash cell previously associated with that file has been overwritten. Extra overwrite passes cannot fix this: the controller may place later writes in different physical locations.
 
-KnockKnock can optionally ask the operating system to trim free space on an affected volume after deletion. Free-space cleanup is off by default, covers the whole drive, and does not remove snapshots, shadow copies, backups, or data in use. A successful trim request does not prove that physical flash cells were erased.
+KnockKnock can optionally ask the operating system to trim free space on an affected volume after deletion. Free-space cleanup is off by default, covers the whole drive, and does not remove snapshots, shadow copies, backups, or data in use. A successful trim request does not prove that physical flash cells were erased. See [LIMITATIONS.md](LIMITATIONS.md#free-space-cleanup-trim) for per-system behavior.
 
 Neither file-level overwrite nor operating-system deallocation provides a universal physical-erasure guarantee on SSD hardware.
 

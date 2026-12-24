@@ -278,7 +278,7 @@ Contains optional free-space cleanup after deletion.
 
 It:
 
-* keeps an in-memory record of removed targets and their volumes, never serialized;
+* keeps an in-memory record of volumes where targets were removed, never serialized;
 * offers free-space cleanup only where the platform and filesystem support it;
 * runs at most once per volume;
 * uses the system's own tools by absolute path, with validated arguments, no shell, and one operating-system elevation prompt per volume;
