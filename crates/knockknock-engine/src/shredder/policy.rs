@@ -51,7 +51,8 @@ const SYSTEM_PATHS: &[&str] = &[
 pub struct ProtectedLocations {
     pub system: Vec<PathBuf>,
     pub mount_roots: Vec<PathBuf>,
-    pub home: Option<PathBuf>,
+    /// The home under its account name and, if different, what it resolves to.
+    pub home: Vec<PathBuf>,
     /// The running program and its data folder.
     pub app: Vec<PathBuf>,
     pub(crate) identities: HashMap<Identity, Marks>,
@@ -198,14 +199,15 @@ impl ProtectedLocations {
         {
             return Some(Rule::MountRoot);
         }
-        if let Some(home) = &self.home {
-            if within(home, path, fold) {
+        if !self.home.is_empty() {
+            if self.home.iter().any(|home| within(home, path, fold)) {
                 return Some(Rule::Home);
             }
             // As in `Place::inside`, for text.
-            if within(path, home, fold)
-                && !self.system.iter().any(|system| within(system, home, fold))
-            {
+            if self.home.iter().any(|home| {
+                within(path, home, fold)
+                    && !self.system.iter().any(|system| within(system, home, fold))
+            }) {
                 return None;
             }
         }
@@ -274,7 +276,7 @@ impl ProtectedLocations {
                 mark(above, |marks| marks.above_system = true)?;
             }
         }
-        if let Some(home) = &self.home {
+        for home in &self.home {
             mark(home, |marks| marks.home = true)?;
             for above in home.ancestors().skip(1) {
                 mark(above, |marks| marks.above_home = true)?;
@@ -301,7 +303,11 @@ impl ProtectedLocations {
     }
 
     fn positions(&self) -> ProtectedLocations {
-        let home = self.home.as_deref().and_then(|home| self.position(home));
+        let home: Vec<PathBuf> = self
+            .home
+            .iter()
+            .filter_map(|home| self.position(home))
+            .collect();
         // A filesystem mounted inside a protected folder is part of it, unless
         // the home is on it or above it.
         let mounted_inside = |folders: &[PathBuf]| -> Vec<PathBuf> {
@@ -317,11 +323,10 @@ impl ProtectedLocations {
                     let related = |home: &Path, other: &Path| {
                         other.starts_with(home) || home.starts_with(other)
                     };
-                    let by_path = self.home.as_deref().is_some_and(|h| related(h, point));
-                    let by_position = home
-                        .as_deref()
-                        .zip(self.position(point))
-                        .is_some_and(|(h, position)| related(h, &position));
+                    let by_path = self.home.iter().any(|h| related(h, point));
+                    let by_position = self
+                        .position(point)
+                        .is_some_and(|position| home.iter().any(|h| related(h, &position)));
                     !by_path && !by_position
                 })
                 .cloned()
@@ -413,30 +418,50 @@ impl ProtectedLocations {
 
     /// The protected locations of this computer.
     pub fn detect() -> Result<Self, ShredError> {
-        let mut system = Vec::new();
-        for path in system_paths().map_err(detection_error)? {
-            // Both the name and what it resolves to, such as `/bin` and
-            // `/usr/bin`.
-            let resolved = resolve(&path).map_err(detection_error)?;
-            if resolved != path {
-                system.push(resolved);
-            }
-            system.push(path);
-        }
-        let home = account_home().and_then(|home| resolve(&home));
-        ProtectedLocations {
-            system,
-            mount_roots: mount_points()
+        Self::from_paths(
+            system_paths().map_err(detection_error)?,
+            Some(account_home().map_err(detection_error)?),
+            app_locations().map_err(detection_error)?,
+            mount_points()
                 .map_err(detection_error)?
                 .into_iter()
                 .map(|(path, _)| path)
                 .collect(),
-            home: Some(home.map_err(detection_error)?),
-            app: app_locations().map_err(detection_error)?,
-            ..ProtectedLocations::default()
-        }
+        )
+        .map_err(detection_error)?
         .recorded()
     }
+
+    /// The protected locations from the names the system reports. Each
+    /// location is protected under its reported name and under what that name
+    /// resolves to, so a link to it and the link's parents stay protected.
+    pub(crate) fn from_paths(
+        system: Vec<PathBuf>,
+        home: Option<PathBuf>,
+        app: Vec<PathBuf>,
+        mount_roots: Vec<PathBuf>,
+    ) -> io::Result<Self> {
+        Ok(Self {
+            system: with_resolved(system)?,
+            home: with_resolved(home)?,
+            app: with_resolved(app)?,
+            mount_roots,
+            ..Self::default()
+        })
+    }
+}
+
+/// Each path and, if different, the path it resolves to.
+fn with_resolved(paths: impl IntoIterator<Item = PathBuf>) -> io::Result<Vec<PathBuf>> {
+    let mut all = Vec::new();
+    for path in paths {
+        let resolved = resolve(&path)?;
+        if resolved != path {
+            all.push(resolved);
+        }
+        all.push(path);
+    }
+    Ok(all)
 }
 
 fn detection_error(error: io::Error) -> ShredError {
@@ -515,7 +540,7 @@ pub(crate) fn without_verbatim_prefix(path: PathBuf) -> PathBuf {
 
 /// The running program, its bundle or AppImage, and the data folder.
 fn app_locations() -> io::Result<Vec<PathBuf>> {
-    let program = resolve(&std::env::current_exe()?)?;
+    let program = std::env::current_exe()?;
     #[cfg(target_os = "macos")]
     let container = program
         .ancestors()
@@ -524,11 +549,10 @@ fn app_locations() -> io::Result<Vec<PathBuf>> {
     #[cfg(target_os = "linux")]
     let container = std::env::var_os("APPIMAGE")
         .filter(|image| !image.is_empty())
-        .map(|image| resolve(Path::new(&image)))
-        .transpose()?;
+        .map(PathBuf::from);
     #[cfg(not(any(target_os = "macos", target_os = "linux")))]
     let container: Option<PathBuf> = None;
-    let data = resolve(&crate::paths::data_dir_path().map_err(io::Error::other)?)?;
+    let data = crate::paths::data_dir_path().map_err(io::Error::other)?;
     Ok([Some(program), container, Some(data)]
         .into_iter()
         .flatten()
@@ -818,7 +842,7 @@ mod tests {
         ProtectedLocations {
             system: paths(&["/usr", "/library", "/var", "/private/var"]),
             mount_roots: paths(&["/", "/mnt/disk"]),
-            home: Some(PathBuf::from(home)),
+            home: vec![PathBuf::from(home)],
             app: paths(&["/home/u/tools/knockknock", "/home/u/tools/KnockKnock-data"]),
             ..ProtectedLocations::default()
         }
@@ -913,7 +937,7 @@ mod tests {
     fn protects_windows_drive_paths() {
         let at = ProtectedLocations {
             system: paths(&[r"C:\Windows", r"C:\Program Files"]),
-            home: Some(PathBuf::from(r"C:\Users\u")),
+            home: vec![PathBuf::from(r"C:\Users\u")],
             ..ProtectedLocations::default()
         };
         assert_eq!(classify(r"c:\windows\x", &at), SYSTEM);
@@ -953,7 +977,7 @@ mod tests {
         ProtectedLocations {
             system: paths(&["/usr", "/var", "/nowhere"]),
             mount_roots: paths(&["/", "/mnt/disk"]),
-            home: Some(PathBuf::from("/var/home/u")),
+            home: vec![PathBuf::from("/var/home/u")],
             app: paths(&["/srv/apps/kk", "/srv/apps/KnockKnock-data"]),
             ..ProtectedLocations::default()
         }
@@ -1066,6 +1090,50 @@ mod tests {
     }
 
     #[test]
+    fn a_home_through_a_link_is_protected_with_the_link_and_its_parents() {
+        let files: &[(&str, u128)] = &[
+            ("/", 1),
+            ("/users", 2),
+            ("/users/u", 4),
+            ("/data", 3),
+            ("/data/u", 4),
+        ];
+        let at = ProtectedLocations {
+            home: paths(&["/users/u", "/data/u"]),
+            ..ProtectedLocations::default()
+        }
+        .record(Vec::new(), &[], &identities(files))
+        .expect("record fake locations");
+
+        for path in ["/users", "/users/u", "/data", "/data/u"] {
+            assert_eq!(classify(path, &at), HOME, "{path}");
+        }
+        for path in ["/users/u/x", "/data/u/x", "/users/other"] {
+            assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
+        }
+        // The parents and both names of the home are refused by identity as
+        // well as by text.
+        for number in [2, 3, 4] {
+            assert_eq!(
+                item(&at, &[1], number, true),
+                Err(FailureReason::ProtectedHome),
+                "{number}"
+            );
+        }
+        // The link's own path matches by text even when its identity differs.
+        assert_eq!(
+            at.check_item(
+                Place::default(),
+                (7, 90),
+                Path::new("/users/u"),
+                false,
+                true
+            ),
+            Err(FailureReason::ProtectedHome)
+        );
+    }
+
+    #[test]
     fn names_compare_without_case_on_volumes_without_stable_ids() {
         let at = recorded();
         let start = Place::default();
@@ -1140,7 +1208,7 @@ mod tests {
         ProtectedLocations {
             system: paths(&["/usr", "/var"]),
             mount_roots,
-            home: Some(PathBuf::from(home)),
+            home: vec![PathBuf::from(home)],
             app: paths(&["/home/u/apps/KnockKnock-data"]),
             ..ProtectedLocations::default()
         }

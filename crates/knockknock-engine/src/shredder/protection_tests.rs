@@ -168,6 +168,108 @@ fn the_program_and_its_data_survive_a_deleted_folder() {
     assert_eq!(std::fs::read(data.join("vault.json")).unwrap(), CONTENT);
 }
 
+/// A directory link: a symlink on Unix, a junction on Windows.
+fn link_dir(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(target, link).expect("create symlink");
+    }
+    #[cfg(windows)]
+    {
+        let status = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .status()
+            .expect("run mklink");
+        assert!(
+            status.success(),
+            "mklink /J {} {}",
+            link.display(),
+            target.display()
+        );
+    }
+}
+
+/// The locations of a fake account whose home or app folder is reached
+/// through a link.
+fn linked_protection(home: Option<PathBuf>, app: Vec<PathBuf>) -> Protection {
+    Protection {
+        locations: ProtectedLocations::from_paths(Vec::new(), home, app, Vec::new())
+            .expect("resolve the fake locations")
+            .recorded()
+            .expect("record the fake locations"),
+        protect_system_files: true,
+    }
+}
+
+/// The account reports the home through a link, so its parent holds that
+/// link.
+#[test]
+fn a_link_to_the_home_folder_and_its_parent_are_refused() {
+    let fixture = Fixture::new();
+    let home = fixture.path("data/home");
+    std::fs::create_dir_all(&home).unwrap();
+    std::fs::write(home.join("file"), CONTENT).unwrap();
+    let users = fixture.path("users");
+    std::fs::create_dir(&users).unwrap();
+    let link = users.join("home");
+    link_dir(&home, &link);
+    let protection = linked_protection(Some(link.clone()), Vec::new());
+
+    assert_refused(
+        &protection,
+        &users,
+        TargetKind::Directory,
+        FailureReason::ProtectedHome,
+    );
+    assert_refused(
+        &protection,
+        &link,
+        TargetKind::Directory,
+        FailureReason::ProtectedHome,
+    );
+    assert_eq!(std::fs::read(home.join("file")).unwrap(), CONTENT);
+}
+
+/// The data folder is reached through a link: the link stays, its neighbour
+/// goes.
+#[test]
+fn a_link_to_the_data_folder_is_refused() {
+    let fixture = Fixture::new();
+    let data = fixture.path("data/KnockKnock-data");
+    std::fs::create_dir_all(&data).unwrap();
+    std::fs::write(data.join("vault.json"), CONTENT).unwrap();
+    let users = fixture.path("users");
+    std::fs::create_dir(&users).unwrap();
+    std::fs::write(users.join("other"), CONTENT).unwrap();
+    let link = users.join("KnockKnock-data");
+    link_dir(&data, &link);
+    let protection = linked_protection(None, vec![link.clone()]);
+
+    assert_refused(
+        &protection,
+        &link,
+        TargetKind::Directory,
+        FailureReason::AppFolder,
+    );
+    let root = execute(&protection, &users, TargetKind::Directory);
+    assert!(!root.root_removed);
+    assert_eq!(
+        root.failures
+            .iter()
+            .map(|failure| (failure.path.clone(), failure.reason))
+            .collect::<Vec<_>>(),
+        [(
+            link.to_string_lossy().into_owned(),
+            FailureReason::AppFolder
+        )]
+    );
+    assert!(!users.join("other").exists(), "its neighbour is deleted");
+    assert!(link.symlink_metadata().is_ok(), "the link stays");
+    assert_eq!(std::fs::read(data.join("vault.json")).unwrap(), CONTENT);
+}
+
 /// The registered name is one no path mentions, so only the identities of the
 /// opened folders can refuse.
 #[test]
