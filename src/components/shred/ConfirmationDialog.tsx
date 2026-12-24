@@ -169,7 +169,15 @@ export function ConfirmationDialog({
           {hasProfiles && runningNow.length > 0 && (
             <p className="font-mono text-xs text-foreground">
               Running now and will close:{" "}
-              {runningNow.map((browser) => browser.name).join(", ")}.
+              {runningNow
+                .map((browser) =>
+                  // Every Firefox edition shares one data folder, so all close.
+                  browser.browser_id === "firefox"
+                    ? `${browser.name} (all editions)`
+                    : browser.name
+                )
+                .join(", ")}
+              .
             </p>
           )}
           {unknownSelectedBrowsers.map((name) => (

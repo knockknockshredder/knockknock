@@ -244,7 +244,9 @@ describe("ConfirmationDialog browser cleanup", () => {
       }),
     });
     expect(
-      screen.getByText("Running now and will close: Chrome, Firefox.")
+      screen.getByText(
+        "Running now and will close: Chrome, Firefox (all editions)."
+      )
     ).toBeInTheDocument();
     expect(screen.getByRole("button", { name: "DELETE" })).toBeEnabled();
   });
