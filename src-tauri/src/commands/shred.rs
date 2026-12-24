@@ -16,7 +16,7 @@ use knockknock_engine::shredder::types::*;
 use knockknock_engine::shredder::validation::{
     classify_path, is_network_drive, validate_path, PathClassification,
 };
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, PoisonError};
 use tauri::AppHandle;
 
 #[tauri::command]
@@ -26,6 +26,7 @@ pub async fn execute_roots(
     method: DeletionMethod,
     write_check: WriteCheck,
     log_obfuscation: String,
+    protect_system_files: bool,
 ) -> Result<BatchRootResult, String> {
     let cancel = knockknock_engine::shredder::cancel::get_global_token().ok_or_else(|| {
         "No active shred operation; call begin_shred_operation before executing roots.".to_string()
@@ -46,7 +47,7 @@ pub async fn execute_roots(
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
 
     tokio::task::spawn_blocking(move || {
-        let protection = protection()?;
+        let protection = run_protection(protect_system_files)?;
         let result = knockknock_engine::shredder::execute_roots_core(
             request,
             policy,
@@ -62,9 +63,29 @@ pub async fn execute_roots(
     .map_err(|e| format!("Task failed: {}", e))?
 }
 
-/// What a run may not delete. The stored setting decides whether system
-/// locations, mount roots and the home stay protected; no request value is
-/// accepted here.
+/// The stored setting as it was when the confirmed run began.
+static RUN_PROTECT: Mutex<Option<bool>> = Mutex::new(None);
+
+fn record_run_protection() {
+    *RUN_PROTECT.lock().unwrap_or_else(PoisonError::into_inner) =
+        Some(crate::commands::settings::protect_system_files());
+}
+
+/// What a confirmed run may not delete. `reviewed` is what the confirmation
+/// showed; it can only make the run stricter than the stored setting.
+pub(crate) fn run_protection(reviewed: bool) -> Result<Protection, String> {
+    let stored = RUN_PROTECT
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .ok_or("No active shred operation; call begin_shred_operation first.")?;
+    Ok(Protection {
+        locations: ProtectedLocations::detect().map_err(|error| error.to_string())?,
+        protect_system_files: stored || reviewed,
+    })
+}
+
+/// What a review or a target check reports as protected. The stored setting
+/// decides whether system locations, mount roots and the home stay protected.
 pub(crate) fn protection() -> Result<Protection, String> {
     protection_from(ProtectedLocations::detect)
 }
@@ -111,6 +132,7 @@ pub fn cancel_shred() {
 
 #[tauri::command]
 pub fn begin_shred_operation() {
+    record_run_protection();
     knockknock_engine::shredder::cancel::begin_global_operation();
 }
 
@@ -791,6 +813,27 @@ mod tests {
                     .protect_system_files,
                 "an unreadable settings file keeps protection on"
             );
+        }
+    }
+
+    #[test]
+    fn a_run_is_protected_as_strictly_as_stored_or_reviewed() {
+        let path = settings_file();
+        let json = |protect: bool| format!(r#"{{"protect_system_files":{protect}}}"#);
+        for stored in [false, true] {
+            let _guard = SettingsFile::replace(&path, Some(json(stored).as_bytes()));
+            super::record_run_protection();
+            // A later change belongs to the next confirmation.
+            std::fs::write(&path, json(!stored)).expect("change settings");
+            for reviewed in [false, true] {
+                assert_eq!(
+                    super::run_protection(reviewed)
+                        .expect("protection")
+                        .protect_system_files,
+                    stored || reviewed,
+                    "stored={stored} reviewed={reviewed}"
+                );
+            }
         }
     }
 

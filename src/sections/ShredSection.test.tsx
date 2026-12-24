@@ -499,6 +499,7 @@ describe("ShredSection policy wiring", () => {
         method: "automatic",
         write_check: "spot",
       },
+      protectSystemFiles: true,
     });
     expect(JSON.stringify(args)).not.toContain("explicit_consent");
   });
@@ -2659,6 +2660,27 @@ describe("ShredSection deletes only what was reviewed", () => {
       expect.anything()
     );
   });
+
+  it.each([true, false])(
+    "sends the reviewed protection value %s to both commands",
+    async (protect) => {
+      browserState.browsers = chrome();
+      answer({}, { protect });
+      await renderWithTwoFiles();
+      await openDialog();
+      await pressDelete();
+      await waitFor(() =>
+        expect(invokeMock).toHaveBeenCalledWith(
+          "shred_browser_data",
+          expect.objectContaining({ protectSystemFiles: protect })
+        )
+      );
+      expect(invokeMock).toHaveBeenCalledWith(
+        "execute_roots",
+        expect.objectContaining({ protectSystemFiles: protect })
+      );
+    }
+  );
 
 });
 

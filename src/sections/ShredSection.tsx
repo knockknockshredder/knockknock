@@ -303,15 +303,17 @@ export function ShredSection() {
     // The DELETE action confirms the deletion reviewed in the dialog. The
     // fresh running-state check below still blocks an unknown browser state.
     if (!snapshot || reviewState.status !== "ready") return;
-    const { cleanup } = reviewState.review;
+    const { protect_system_files, cleanup } = reviewState.review;
     void executeShred(
       snapshot,
+      protect_system_files,
       freeSpaceCleanup && cleanup.free_space
     );
   };
 
   const executeShred = async (
     reviewed: ReviewSnapshot,
+    protectSystemFiles: boolean,
     cleanupRequested: boolean
   ) => {
     if (isExecutingRef.current) return;
@@ -539,6 +541,7 @@ export function ShredSection() {
           method: reviewed.method,
           writeCheck: reviewed.writeCheck,
           logObfuscation,
+          protectSystemFiles,
         });
         if (report.run_id) runIds.push(report.run_id);
 
@@ -572,6 +575,7 @@ export function ShredSection() {
                 method: reviewed.method,
                 write_check: reviewed.writeCheck,
               },
+              protectSystemFiles,
             }
           );
           if (browserReport.run_id) runIds.push(browserReport.run_id);

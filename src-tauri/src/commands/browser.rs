@@ -29,6 +29,7 @@ pub async fn detect_browsers() -> Result<Vec<DetectedBrowser>, String> {
 pub async fn shred_browser_data(
     app: AppHandle,
     request: BrowserShredRequest,
+    protect_system_files: bool,
 ) -> Result<knockknock_engine::shredder::root_execution::types::BatchRootResult, String> {
     let cancel = knockknock_engine::shredder::cancel::get_global_token().ok_or_else(|| {
         "No active shred operation; call begin_shred_operation before shredding browser data."
@@ -40,7 +41,7 @@ pub async fn shred_browser_data(
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
 
     tokio::task::spawn_blocking(move || {
-        let protection = crate::commands::shred::protection()?;
+        let protection = crate::commands::shred::run_protection(protect_system_files)?;
         let result = browser::cleanup::shred_browser_core(
             request,
             &protection,
