@@ -19,11 +19,15 @@ pub fn obfuscate_path(path: &Path, mode: LogObfuscation, index: usize) -> String
         LogObfuscation::None => path.to_string_lossy().to_string(),
         LogObfuscation::Numbered => format!("File_{}", index),
         LogObfuscation::PartialMask => {
-            let s = path.to_string_lossy();
-            if s.len() <= 8 {
+            // Count characters, not bytes: a byte slice panics inside a
+            // multi-byte character.
+            let chars: Vec<char> = path.to_string_lossy().chars().collect();
+            if chars.len() <= 8 {
                 "***".to_string()
             } else {
-                format!("{}***{}", &s[..3], &s[s.len() - 5..])
+                let head: String = chars[..3].iter().collect();
+                let tail: String = chars[chars.len() - 5..].iter().collect();
+                format!("{head}***{tail}")
             }
         }
     }
@@ -62,5 +66,14 @@ mod tests {
         assert!(result.starts_with("/ho"));
         assert!(result.contains("***"));
         assert!(result.ends_with("t.txt"));
+    }
+
+    #[test]
+    fn partial_mask_never_slices_inside_a_character() {
+        let p = Path::new("\u{1F600}\u{1F600}/secret/\u{1F4C4}\u{1F4C4}\u{1F4C4}");
+        assert_eq!(
+            obfuscate_path(p, LogObfuscation::PartialMask, 0),
+            "\u{1F600}\u{1F600}/***t/\u{1F4C4}\u{1F4C4}\u{1F4C4}"
+        );
     }
 }
