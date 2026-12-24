@@ -344,21 +344,19 @@ fn long_paths_and_names_that_are_not_unicode_are_deleted() {
     }
     std::fs::create_dir_all(&deep).expect("deep directory");
     std::fs::write(deep.join("file"), b"deep").expect("deep file");
-    let mut files = 1;
     // APFS refuses names that are not UTF-8.
+    let files = 1 + u64::from(cfg!(any(target_os = "linux", windows)));
     #[cfg(target_os = "linux")]
     {
         use std::os::unix::ffi::OsStrExt;
         let name = std::ffi::OsStr::from_bytes(b"not-utf8-\xff");
         std::fs::write(root.join(name), b"bytes").expect("non UTF-8 file");
-        files += 1;
     }
     #[cfg(windows)]
     {
         use std::os::windows::ffi::OsStringExt;
         let name = std::ffi::OsString::from_wide(&[u16::from(b'a'), 0xD800]);
         std::fs::write(root.join(name), b"wide").expect("unpaired surrogate file");
-        files += 1;
     }
 
     let result = run(ExecuteRootsRequest {
