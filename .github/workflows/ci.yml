@@ -59,6 +59,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-4-dev
+          sudo apt-get install -y btrfs-progs policykit-1
 
       - name: Install pnpm
         uses: pnpm/action-setup@v5
@@ -119,9 +120,9 @@ jobs:
           # feature enabled. Update the matching OS count when tests are added
           # or removed; do not lower it to hide missing tests.
           case "${{ matrix.platform }}" in
-            ubuntu-22.04) minimum=235 ;;
-            windows-latest) minimum=230 ;;
-            macos-15) minimum=232 ;;
+            ubuntu-22.04) minimum=274 ;;
+            windows-latest) minimum=260 ;;
+            macos-15) minimum=261 ;;
             *) echo "::error::no recorded test count for ${{ matrix.platform }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/rust-tests.log"
@@ -169,7 +170,7 @@ jobs:
           - platform: windows-latest
             fs: exfat
             image_name: raw-disk.vhdx
-          - platform: macos-15-intel
+          - platform: macos-15
             fs: apfs
             image_name: raw-disk.dmg
 
