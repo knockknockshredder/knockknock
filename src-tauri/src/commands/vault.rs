@@ -14,8 +14,8 @@ pub async fn save_vault(targets: Vec<VaultTarget>, pin: String) -> Result<(), St
         let store = VaultStore::production().map_err(String::from)?;
         store.save_v2(&targets, &pin).map_err(String::from)
     })
-        .await
-        .map_err(|e| format!("Task panicked: {:?}", e))?
+    .await
+    .map_err(|e| format!("Task panicked: {:?}", e))?
 }
 
 #[tauri::command]
@@ -24,8 +24,8 @@ pub async fn load_vault(pin: String) -> Result<VaultLoadDto, String> {
         let store = VaultStore::production().map_err(String::from)?;
         store.load(&pin).map_err(String::from)
     })
-        .await
-        .map_err(|e| format!("Task panicked: {:?}", e))?
+    .await
+    .map_err(|e| format!("Task panicked: {:?}", e))?
 }
 
 #[tauri::command]

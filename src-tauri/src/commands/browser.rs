@@ -60,9 +60,7 @@ pub async fn shred_browser_data(
 /// the destructive gate. A browser is reported running when any of its
 /// known profiles is currently running. An uninspectable profile, unsupported
 /// browser, or unknown browser ID is reported as `Unknown`, never as closed.
-pub(crate) fn browser_running_states(
-    requests: &[BrowserRunningCheck],
-) -> Vec<BrowserRunningState> {
+pub(crate) fn browser_running_states(requests: &[BrowserRunningCheck]) -> Vec<BrowserRunningState> {
     let mut states = Vec::with_capacity(requests.len());
     for request in requests {
         let mut state = BrowserRunningStatus::Closed;
@@ -99,9 +97,11 @@ pub(crate) fn browser_running_states(
 pub async fn check_browser_running_states(
     requests: Vec<BrowserRunningCheck>,
 ) -> Result<Vec<BrowserRunningState>, String> {
-    Ok(tokio::task::spawn_blocking(move || browser_running_states(&requests))
-        .await
-        .map_err(|e| format!("Task failed: {}", e))?)
+    Ok(
+        tokio::task::spawn_blocking(move || browser_running_states(&requests))
+            .await
+            .map_err(|e| format!("Task failed: {}", e))?,
+    )
 }
 
 /// Command core without the `AppHandle` (testable without a Tauri runtime).
@@ -508,7 +508,6 @@ fn collection_error(path: &std::path::Path, error: &std::io::Error) -> crate::sh
     }
 }
 
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -743,8 +742,8 @@ mod tests {
         std::fs::create_dir(&elsewhere).expect("create elsewhere dir");
         std::os::unix::fs::symlink(&elsewhere, base.join("Profile 1")).expect("create symlink");
 
-        let chrome = crate::browser::paths::browser_by_id("chrome")
-            .expect("Chrome browser configuration");
+        let chrome =
+            crate::browser::paths::browser_by_id("chrome").expect("Chrome browser configuration");
         let profiles = find_browser_profiles(&base, chrome);
 
         assert_eq!(profiles, vec![base.join("Default")]);
