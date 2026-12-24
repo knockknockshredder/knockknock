@@ -63,15 +63,17 @@ The SSD controller may place later writes in different physical locations.
 
 Multi-pass overwrite should therefore not be interpreted as increasing physical-erasure assurance on SSDs.
 
-### TRIM / deallocation
+### Free-space cleanup (TRIM)
 
-KnockKnock performs no mount-wide TRIM/fstrim and issues no storage-deallocation requests.
+KnockKnock can optionally ask the operating system to trim free space on an affected volume after deletion. Free-space cleanup is off by default and never changes a deletion result.
 
-Storage deallocation, where the operating system performs it, is independent of KnockKnock.
+* On Linux it runs `fstrim` for the affected mount point through `pkexec`, with one admin prompt per volume. A declined prompt, or a prompt that could not be shown, stops further prompts for that cleanup.
+* On Windows it runs `Defrag.exe <drive> /L` through a UAC prompt, with one prompt per volume. Windows does not confirm whether the drive was trimmed, so a successful exit is reported as not checked.
+* On macOS there is no supported on-demand trim command; the app offers only a hint to restart so the system can finish freeing space.
 
-TRIM is a request through the storage stack indicating that logical blocks are no longer needed.
+The cleanup covers all free space on the drive, including files deleted earlier and other free space, not only the selected targets. It does not remove snapshots, shadow copies, backups, or data in use.
 
-It does not provide proof that:
+TRIM is a request through the storage stack indicating that logical blocks are no longer needed. A successful trim command does not prove that:
 
 * the flash was erased immediately;
 * every historical copy disappeared;
@@ -111,13 +113,21 @@ Examples include filesystems such as:
 
 KnockKnock cannot guarantee deletion of every journal entry through ordinary user-space file operations.
 
+### File names
+
+Deleting or renaming a file removes its directory entry, but the original file name can remain in filesystem metadata or journals. KnockKnock does not guarantee that every record of a file name is erased.
+
 ## Copy-on-Write Filesystems
 
 Copy-on-write behavior can cause older data blocks to remain after a logical write creates new blocks.
 
-This makes conventional overwrite semantics less predictable.
+Copy-on-write filesystems such as APFS, btrfs, and ZFS do not overwrite existing blocks in place. A removed file may remain recoverable from older blocks until they are reused or trimmed.
 
 KnockKnock does not guarantee that file-level overwrite reaches every historical copy created by copy-on-write behavior.
+
+## Extended Attributes and Resource Forks
+
+KnockKnock overwrites the file's main content. Other attached metadata is not overwritten before deletion. This can include extended attributes on Unix and macOS, resource forks, NTFS alternate data streams, file comments, and similar side data. Such metadata may contain portions of the data or other sensitive information.
 
 ## Snapshots and Previous Versions
 
@@ -125,12 +135,13 @@ Snapshots may preserve an earlier version of a file even after the live filesyst
 
 Examples can include:
 
-* APFS snapshots;
-* filesystem snapshots;
-* Volume Shadow Copies;
+* APFS local Time Machine snapshots;
+* btrfs and other filesystem snapshots;
+* LVM snapshots;
+* Windows Volume Shadow Copies;
 * backup-system snapshots.
 
-KnockKnock does not automatically locate or delete external snapshots.
+KnockKnock does not remove snapshots, shadow copies, or previous versions. Windows Volume Shadow Copies can keep old copies of deleted files and are not removed. Snapshots on other drives or made by backup tools are also outside its control.
 
 ## Backups
 
@@ -170,9 +181,11 @@ Data may also exist in:
 * application caches;
 * browser-managed recovery/session data.
 
-KnockKnock blocks browser cleanup while the browser is detected as running by its configured platform policy, with no override. If running state cannot be detected — for example a browser variant that holds no recognizable lock file — cleanup is blocked rather than proceeding on an uncertain state.
+Before deleting browser data, KnockKnock closes the selected browser and confirms it has exited. Closing the selected browser also closes all of its profiles. If the browser is running or its state cannot be confirmed, its data is not touched and browser cleanup is refused.
 
-Close the browser before performing browser cleanup whenever possible.
+KnockKnock ends only processes that belong to the selected browser's recognised installation and the current user, matching by executable path rather than name. Unrelated processes with similar names and other browsers are left alone.
+
+Portable, Flatpak, Snap, Store, and AppImage installations are not recognised: their processes are not identified or ended, and a held profile lock blocks cleanup. Closing has been measured with Chrome, Edge, and Firefox; the same mechanism is used for other supported browsers but has not been measured.
 
 KnockKnock's browser cleanup affects selected local data only. It does not represent deletion from an online account or another device.
 
@@ -214,7 +227,7 @@ Unknown or unusual storage drivers may not always classify cleanly as ordinary l
 
 ## Virtual, Encrypted, and Layered Storage
 
-Virtual disks, storage pools, RAID systems, encrypted containers, filesystem overlays, and other layered storage systems may hide the behavior of the underlying physical media.
+Virtual disks and disk images (such as VHD/VHDX files or VM disk files), storage pools, RAID systems, encrypted containers, filesystem overlays, and other layered storage systems may hide the behavior of the underlying physical media. A file inside a virtual disk is not a direct overwrite of the host drive.
 
 Media-type detection describes what KnockKnock can determine from the operating system; it is not a hardware attestation.
 
@@ -326,6 +339,10 @@ The operating system or other software may independently retain:
 * security logs;
 * recently-used information;
 * backup copies.
+
+## Recent Files Lists
+
+File pickers and desktop environments may record selected file names in recent-file lists. On Linux, desktop portals can record chosen paths in `recently-used.xbel`; on Windows and macOS, recent items or jump lists may also hold entries. KnockKnock does not edit or clear these lists.
 
 ## Logs
 
