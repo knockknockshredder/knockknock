@@ -1,6 +1,7 @@
 use knockknock_engine::shredder::cancel::CancellationToken;
 use knockknock_engine::shredder::execute_roots_core;
 use knockknock_engine::shredder::journal::JournalStore;
+use knockknock_engine::shredder::policy::{ProtectedLocations, Protection};
 use knockknock_engine::shredder::progress::NoopProgressReporter;
 use knockknock_engine::shredder::root_execution::types::{
     ExecuteRootRequest, ExecuteRootsRequest, RootResultDto, RootStatus, TargetKind,
@@ -44,25 +45,23 @@ struct ReportedStatus {
     label: &'static str,
 }
 
-// Single place that reads the engine result status. Adapt this match when the
-// result types move to the shared vocabulary.
 fn result_status(result: &RootResultDto) -> ReportedStatus {
     match result.status {
-        RootStatus::Destroyed => ReportedStatus {
+        RootStatus::Overwritten => ReportedStatus {
             outcome: Outcome::Overwritten,
-            label: "destroyed",
+            label: "overwritten",
+        },
+        RootStatus::MayBeRecoverable => ReportedStatus {
+            outcome: Outcome::MayBeRecoverable,
+            label: "may_be_recoverable",
         },
         RootStatus::Failed => ReportedStatus {
             outcome: Outcome::Failed,
             label: "failed",
         },
-        RootStatus::Cancelled => ReportedStatus {
+        RootStatus::NotStarted => ReportedStatus {
             outcome: Outcome::NotStarted,
-            label: "cancelled",
-        },
-        RootStatus::Skipped => ReportedStatus {
-            outcome: Outcome::NotStarted,
-            label: "skipped",
+            label: "not_started",
         },
     }
 }
@@ -662,6 +661,10 @@ struct CaseRun {
 
 fn run_engine(cases: &[RawCase], scratch: &Path) -> Vec<CaseRun> {
     let journal = JournalStore::at(scratch.join("journal.json"));
+    let protection = Protection {
+        locations: ProtectedLocations::detect().expect("protected locations"),
+        protect_system_files: true,
+    };
     let mut runs = Vec::with_capacity(cases.len());
     for (case_index, case) in cases.iter().enumerate() {
         let request = ExecuteRootsRequest {
@@ -675,6 +678,7 @@ fn run_engine(cases: &[RawCase], scratch: &Path) -> Vec<CaseRun> {
         let result = execute_roots_core(
             request,
             DeletionPolicy::default(),
+            &protection,
             Arc::new(NoopProgressReporter),
             &CancellationToken::new(),
             &journal,
