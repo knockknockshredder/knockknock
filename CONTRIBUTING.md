@@ -111,7 +111,9 @@ with the `disposable-tests` feature and refuse to run unless
 KNOCKKNOCK_DISPOSABLE=1 cargo test --manifest-path src-tauri/Cargo.toml --workspace --features knockknock-engine/disposable-tests -- --test-threads=1
 ```
 
-`pnpm test` and plain `cargo test` run only non-destructive tests (fake I/O).
+`pnpm test` and plain `cargo test` leave these tests out. The remaining tests
+still write to temporary folders and to a `KnockKnock-data` folder that belongs
+to the test build.
 
 ## Destructive-Code Testing
 
