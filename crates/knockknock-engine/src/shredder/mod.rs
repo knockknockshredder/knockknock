@@ -11,6 +11,8 @@ pub mod policy;
 pub mod progress;
 pub mod root_execution;
 pub mod storage;
+#[cfg(windows)]
+pub mod streams;
 pub mod traits;
 pub mod types;
 pub mod validation;
