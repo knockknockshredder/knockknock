@@ -29,6 +29,8 @@ interface SettingsState {
   rightSidebarWidth: number;
   setLeftSidebarWidth: (v: number | ((prev: number) => number)) => void;
   setRightSidebarWidth: (v: number | ((prev: number) => number)) => void;
+  protectSystemFiles: boolean;
+  setProtectSystemFiles: (v: boolean) => void;
 }
 
 const SettingsContext = createContext<SettingsState | null>(null);
@@ -168,6 +170,14 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     [scheduleSave],
   );
 
+  const setProtectSystemFiles = useCallback(
+    (v: boolean) => {
+      setProtectSystemFilesState(v);
+      scheduleSave();
+    },
+    [scheduleSave],
+  );
+
   return (
     <SettingsContext.Provider
       value={{
@@ -179,6 +189,8 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         rightSidebarWidth,
         setLeftSidebarWidth,
         setRightSidebarWidth,
+        protectSystemFiles,
+        setProtectSystemFiles,
       }}
     >
       {children}

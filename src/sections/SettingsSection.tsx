@@ -34,6 +34,8 @@ export function SettingsSection() {
     setAutoClearLog,
     logObfuscation,
     setLogObfuscation,
+    protectSystemFiles,
+    setProtectSystemFiles,
   } = useSettings();
   const { setVaultPin, addLogEntry } = useShred();
   const [pinEnabled, setPinEnabled] = useState(false);
@@ -42,6 +44,7 @@ export function SettingsSection() {
   const [pinSetupFromToggle, setPinSetupFromToggle] = useState(false);
   const [pinVerifyOpen, setPinVerifyOpen] = useState(false);
   const [confirmDisableOpen, setConfirmDisableOpen] = useState(false);
+  const [confirmProtectOffOpen, setConfirmProtectOffOpen] = useState(false);
   // Tracks which PIN-gated action follows a successful PinVerify, since
   // enabling and disabling both reuse the same dialog.
   const [pendingPinAction, setPendingPinAction] = useState<"enable" | "disable" | null>(null);
@@ -69,6 +72,49 @@ export function SettingsSection() {
           checked={autoClearLog}
           onCheckedChange={setAutoClearLog}
         />
+      </section>
+
+      <section>
+        <h2 className="mb-2 font-mono text-xs uppercase tracking-wider text-muted-foreground">
+          Protection
+        </h2>
+        <ToggleSetting
+          label="Protect system files"
+          description="Refuse system locations, drive roots, and the home folder"
+          checked={protectSystemFiles}
+          onCheckedChange={(enabled) => {
+            if (enabled) {
+              setProtectSystemFiles(true);
+            } else {
+              setConfirmProtectOffOpen(true);
+            }
+          }}
+        />
+        <AlertDialog
+          open={confirmProtectOffOpen}
+          onOpenChange={setConfirmProtectOffOpen}
+        >
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Turn off system file protection?</AlertDialogTitle>
+              <AlertDialogDescription>
+                System locations, drive roots, and the home folder will no
+                longer be protected.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={() => {
+                  setConfirmProtectOffOpen(false);
+                  setProtectSystemFiles(false);
+                }}
+              >
+                Turn off
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </section>
 
       <section>
