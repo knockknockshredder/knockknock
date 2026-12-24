@@ -1,0 +1,65 @@
+import type {
+  FailureReason,
+  RecoverableReason,
+  RootStatus,
+  WriteCheckOutcome,
+} from "@/types";
+
+/**
+ * Interface copy for engine result codes. Each map is a `Record` keyed by the
+ * exact union, so adding a code without copy breaks the type check.
+ */
+export const ROOT_STATUS_COPY: Record<RootStatus, string> = {
+  overwritten: "Overwritten",
+  may_be_recoverable: "Deleted, may be recoverable",
+  failed: "Failed",
+  not_started: "Not started",
+};
+
+export const RECOVERABLE_REASON_COPY: Record<RecoverableReason, string> = {
+  filesystem_not_in_place: "Filesystem does not overwrite files in place",
+  filesystem_unknown: "Filesystem is not confirmed to overwrite in place",
+  shared_extents: "Storage blocks are shared with another file",
+  compressed: "File is compressed",
+  sparse: "File is sparse",
+  data_journaling: "Filesystem journal may hold older data",
+  stored_in_metadata: "File data is stored in filesystem metadata",
+  allocation_unknown: "Could not check where the file is stored",
+  overwrite_incomplete: "Overwrite did not cover the whole file",
+  write_check_failed: "Write check did not pass",
+  stream_overwrite_failed: "Named data stream was not overwritten",
+  removal_not_confirmed: "Removal could not be confirmed",
+  encrypted: "File is encrypted",
+};
+
+export const FAILURE_REASON_COPY: Record<FailureReason, string> = {
+  not_found: "Not found",
+  permission_denied: "Permission denied",
+  in_use: "File is in use",
+  read_only_filesystem: "Drive is read-only",
+  hard_link: "File has multiple hard links",
+  link: "Links are not allowed as targets",
+  network: "Network location is not supported",
+  protected_system: "System location is protected",
+  protected_mount_root: "Mount root is protected",
+  protected_home: "Home folder is protected",
+  app_folder: "KnockKnock's own folder is protected",
+  other_mount: "Inside another mounted drive",
+  special_file: "Special file",
+  too_deep: "Folder is nested too deeply",
+  changed: "Item changed during deletion",
+  kind_mismatch: "Item type does not match",
+  duplicate_target: "Target is listed more than once",
+  invalid_path: "Invalid path",
+  unsupported_method: "Deletion method is not supported for this location",
+  browser_not_closed: "Browser could not be closed",
+  folder_not_empty: "Folder is not empty",
+  io: "Input/output error",
+};
+
+export const WRITE_CHECK_OUTCOME_COPY: Record<WriteCheckOutcome, string> = {
+  not_run: "Write check not run",
+  passed: "Write check passed",
+  passed_cached: "Write check passed without bypassing the system cache",
+  failed: "Write check failed",
+};

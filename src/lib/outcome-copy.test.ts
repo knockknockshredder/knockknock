@@ -1,0 +1,159 @@
+import { describe, expect, it } from "vitest";
+import type {
+  FailureReason,
+  RecoverableReason,
+  RootStatus,
+  WriteCheckOutcome,
+} from "@/types";
+import {
+  FAILURE_REASON_COPY,
+  RECOVERABLE_REASON_COPY,
+  ROOT_STATUS_COPY,
+  WRITE_CHECK_OUTCOME_COPY,
+} from "./outcome-copy";
+
+const ROOT_STATUSES: RootStatus[] = [
+  "overwritten",
+  "may_be_recoverable",
+  "failed",
+  "not_started",
+];
+
+const RECOVERABLE_REASONS: RecoverableReason[] = [
+  "filesystem_not_in_place",
+  "filesystem_unknown",
+  "shared_extents",
+  "compressed",
+  "sparse",
+  "data_journaling",
+  "stored_in_metadata",
+  "allocation_unknown",
+  "overwrite_incomplete",
+  "write_check_failed",
+  "stream_overwrite_failed",
+  "removal_not_confirmed",
+  "encrypted",
+];
+
+const FAILURE_REASONS: FailureReason[] = [
+  "not_found",
+  "permission_denied",
+  "in_use",
+  "read_only_filesystem",
+  "hard_link",
+  "link",
+  "network",
+  "protected_system",
+  "protected_mount_root",
+  "protected_home",
+  "app_folder",
+  "other_mount",
+  "special_file",
+  "too_deep",
+  "changed",
+  "kind_mismatch",
+  "duplicate_target",
+  "invalid_path",
+  "unsupported_method",
+  "browser_not_closed",
+  "folder_not_empty",
+  "io",
+];
+
+const WRITE_CHECK_OUTCOMES: WriteCheckOutcome[] = [
+  "not_run",
+  "passed",
+  "passed_cached",
+  "failed",
+];
+
+function expectOneShortLinePerCode(
+  map: Record<string, string>,
+  codes: string[],
+) {
+  expect(Object.keys(map).sort()).toEqual([...codes].sort());
+  for (const code of codes) {
+    const copy = map[code];
+    expect(copy.trim()).not.toBe("");
+    expect(copy).not.toContain("\n");
+  }
+}
+
+describe("outcome copy", () => {
+  it("maps every root status to one short line", () => {
+    expectOneShortLinePerCode(ROOT_STATUS_COPY, ROOT_STATUSES);
+    expect(ROOT_STATUS_COPY).toEqual({
+      overwritten: "Overwritten",
+      may_be_recoverable: "Deleted, may be recoverable",
+      failed: "Failed",
+      not_started: "Not started",
+    });
+  });
+
+  it("maps every recoverable reason to one short line", () => {
+    expectOneShortLinePerCode(RECOVERABLE_REASON_COPY, RECOVERABLE_REASONS);
+    expect(RECOVERABLE_REASON_COPY).toEqual({
+      filesystem_not_in_place: "Filesystem does not overwrite files in place",
+      filesystem_unknown: "Filesystem is not confirmed to overwrite in place",
+      shared_extents: "Storage blocks are shared with another file",
+      compressed: "File is compressed",
+      sparse: "File is sparse",
+      data_journaling: "Filesystem journal may hold older data",
+      stored_in_metadata: "File data is stored in filesystem metadata",
+      allocation_unknown: "Could not check where the file is stored",
+      overwrite_incomplete: "Overwrite did not cover the whole file",
+      write_check_failed: "Write check did not pass",
+      stream_overwrite_failed: "Named data stream was not overwritten",
+      removal_not_confirmed: "Removal could not be confirmed",
+      encrypted: "File is encrypted",
+    });
+  });
+
+  it("maps every failure reason to one short line", () => {
+    expectOneShortLinePerCode(FAILURE_REASON_COPY, FAILURE_REASONS);
+    expect(FAILURE_REASON_COPY).toEqual({
+      not_found: "Not found",
+      permission_denied: "Permission denied",
+      in_use: "File is in use",
+      read_only_filesystem: "Drive is read-only",
+      hard_link: "File has multiple hard links",
+      link: "Links are not allowed as targets",
+      network: "Network location is not supported",
+      protected_system: "System location is protected",
+      protected_mount_root: "Mount root is protected",
+      protected_home: "Home folder is protected",
+      app_folder: "KnockKnock's own folder is protected",
+      other_mount: "Inside another mounted drive",
+      special_file: "Special file",
+      too_deep: "Folder is nested too deeply",
+      changed: "Item changed during deletion",
+      kind_mismatch: "Item type does not match",
+      duplicate_target: "Target is listed more than once",
+      invalid_path: "Invalid path",
+      unsupported_method: "Deletion method is not supported for this location",
+      browser_not_closed: "Browser could not be closed",
+      folder_not_empty: "Folder is not empty",
+      io: "Input/output error",
+    });
+  });
+
+  it("maps every write check outcome to one short line", () => {
+    expectOneShortLinePerCode(WRITE_CHECK_OUTCOME_COPY, WRITE_CHECK_OUTCOMES);
+    expect(WRITE_CHECK_OUTCOME_COPY).toEqual({
+      not_run: "Write check not run",
+      passed: "Write check passed",
+      passed_cached: "Write check passed without bypassing the system cache",
+      failed: "Write check failed",
+    });
+  });
+
+  it("never claims more than the engine reports", () => {
+    const allCopy = [
+      ...Object.values(ROOT_STATUS_COPY),
+      ...Object.values(RECOVERABLE_REASON_COPY),
+      ...Object.values(FAILURE_REASON_COPY),
+      ...Object.values(WRITE_CHECK_OUTCOME_COPY),
+    ].join(" ");
+    expect(allCopy).not.toMatch(/securely|permanently|unrecoverable/i);
+  });
+});
