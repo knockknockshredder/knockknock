@@ -201,6 +201,22 @@ fn the_add_time_check_compares_the_identities_of_what_it_opens() {
     fixture.assert_untouched();
 }
 
+/// A walk that cannot reach the target refuses instead of allowing it.
+#[test]
+fn the_add_time_check_refuses_when_the_walk_cannot_reach_the_target() {
+    let fixture = Fixture::new();
+    let protection = fixture.protection();
+    let not_a_folder = fixture.path("mine/file");
+    assert!(
+        check(&protection, &not_a_folder.join("child")).is_err(),
+        "a parent that cannot be opened must refuse"
+    );
+    assert_eq!(
+        check(&protection, &fixture.path("mine/missing")),
+        Err(FailureReason::NotFound)
+    );
+}
+
 #[cfg(any(windows, target_os = "macos"))]
 #[test]
 fn another_case_of_a_protected_folder_is_refused() {
