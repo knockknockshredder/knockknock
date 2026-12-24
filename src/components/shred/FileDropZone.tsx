@@ -5,6 +5,7 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useShred } from "@/contexts/ShredContext";
+import { FAILURE_REASON_COPY } from "@/lib/outcome-copy";
 import { cn, isWindows } from "@/lib/utils";
 import type { FileMetadata, RefusedPath } from "@/types";
 
@@ -31,12 +32,9 @@ export function FileDropZone({ compact = false }: FileDropZoneProps) {
           addLogEntry("info", `Added ${validFiles.length} target(s)`);
         }
         for (const item of refused) {
-          addLogEntry("warning", `${item.path}: ${item.reason}`);
-        }
-        if (validFiles.length < paths.length) {
           addLogEntry(
             "warning",
-            `${paths.length - validFiles.length} target(s) rejected (protected path, network drive, or invalid path)`
+            `${item.path}: ${FAILURE_REASON_COPY[item.reason]}`
           );
         }
       } catch (err) {

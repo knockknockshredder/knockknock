@@ -237,8 +237,12 @@ describe("FileDropZone", () => {
     );
   });
 
-  it("logs each refused path with its stable reason code", async () => {
-    openMock.mockResolvedValue(["/home/u/a.txt", "/home/u/secret"]);
+  it("logs each refused path with its mapped reason", async () => {
+    openMock.mockResolvedValue([
+      "/home/u/a.txt",
+      "/home/u/secret",
+      "/home/u/link",
+    ]);
     invokeMock.mockImplementation((command: string) => {
       if (command === "validate_paths") {
         return Promise.resolve([
@@ -247,6 +251,10 @@ describe("FileDropZone", () => {
             {
               path: "/home/u/secret",
               reason: "protected_system",
+            },
+            {
+              path: "/home/u/link",
+              reason: "link",
             },
           ],
         ]);
@@ -261,8 +269,12 @@ describe("FileDropZone", () => {
     await waitFor(() =>
       expect(addLogEntryMock).toHaveBeenCalledWith(
         "warning",
-        "/home/u/secret: protected_system"
+        "/home/u/secret: System location is protected"
       )
+    );
+    expect(addLogEntryMock).toHaveBeenCalledWith(
+      "warning",
+      "/home/u/link: Links are not allowed as targets"
     );
     expect(addFilesMock).toHaveBeenCalledTimes(1);
   });
