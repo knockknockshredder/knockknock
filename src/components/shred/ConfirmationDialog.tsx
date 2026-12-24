@@ -1,6 +1,7 @@
 // src/components/shred/ConfirmationDialog.tsx
-import type { ReactNode } from "react";
-import type { BrowserRunningStatus } from "@/types";
+import { useId, useState, type ReactNode } from "react";
+import { FAILURE_REASON_COPY } from "@/lib/outcome-copy";
+import type { DeletionReview } from "@/types";
 import {
   AlertDialog,
   AlertDialogAction,
@@ -12,16 +13,58 @@ import {
   AlertDialogTitle,
 } from "@/components/ui/alert-dialog";
 
+export type ConfirmationReviewState =
+  | { status: "ready"; review: DeletionReview }
+  | { status: "failed" };
+
+const BROWSER_CLOSE_COPY =
+  "If a selected browser is open, the whole browser will close, including its other profiles, even if it was started after this check.";
+
+interface ReviewDetailsProps {
+  summary: string;
+  listLabel: string;
+  items: ReactNode[];
+}
+
+function ReviewDetails({ summary, listLabel, items }: ReviewDetailsProps) {
+  const [open, setOpen] = useState(false);
+  const listId = useId();
+
+  return (
+    <div className="flex flex-col items-start gap-1">
+      <button
+        type="button"
+        aria-expanded={open}
+        aria-controls={listId}
+        onClick={() => setOpen((previous) => !previous)}
+        className="text-left font-mono text-xs text-foreground underline decoration-dotted underline-offset-2 hover:text-accent focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
+      >
+        {summary}
+      </button>
+      {open && (
+        <ul
+          id={listId}
+          aria-label={listLabel}
+          tabIndex={0}
+          className="max-h-32 w-full overflow-y-auto border border-border bg-background px-2 py-1 font-mono text-xs"
+        >
+          {items}
+        </ul>
+      )}
+    </div>
+  );
+}
+
 interface ConfirmationDialogProps {
   open: boolean;
   onOpenChange: (open: boolean) => void;
   fileCount: number;
   folderCount: number;
   profileCount: number;
-  /** Selected browsers whose cached state is not reliably closed. DELETE is
-   * disabled while non-empty; the fresh backend pre-delete check remains the
-   * final decision either way. */
-  blockedSelectedBrowsers: Array<{ name: string; state: BrowserRunningStatus }>;
+  reviewState: ConfirmationReviewState;
+  protectSystemFiles: boolean;
+  /** Selected browsers whose running state the backend reports as unknown. */
+  unknownSelectedBrowsers: string[];
   onConfirm: () => void;
 }
 
@@ -31,7 +74,9 @@ export function ConfirmationDialog({
   fileCount,
   folderCount,
   profileCount,
-  blockedSelectedBrowsers,
+  reviewState,
+  protectSystemFiles,
+  unknownSelectedBrowsers,
   onConfirm,
 }: ConfirmationDialogProps) {
   const hasFiles = fileCount > 0;
@@ -100,6 +145,11 @@ export function ConfirmationDialog({
     description = "Nothing selected.";
   }
 
+  const reviewFailed = reviewState.status === "failed";
+  const review = reviewState.status === "ready" ? reviewState.review : null;
+  const confirmDisabled = reviewFailed || unknownSelectedBrowsers.length > 0;
+  const runningNow = review?.browsers_to_close ?? [];
+
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
       <AlertDialogContent>
@@ -108,16 +158,86 @@ export function ConfirmationDialog({
             Confirm Deletion
           </AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
-          {blockedSelectedBrowsers.length > 0 && (
-            <p className="mt-2 text-amber-500 font-mono text-xs" role="alert">
-              {blockedSelectedBrowsers
-                .map(({ name, state }) =>
-                  state === "running"
-                    ? `${name} is currently running. Close it before deleting browser data.`
-                    : `KnockKnock could not confirm that ${name} is closed. Browser data deletion is unavailable.`
-                )
-                .join(" ")}
+          {hasProfiles && (
+            <p className="mt-2 font-mono text-xs text-muted-foreground">
+              {BROWSER_CLOSE_COPY}
             </p>
+          )}
+          {hasProfiles && runningNow.length > 0 && (
+            <p className="font-mono text-xs text-foreground">
+              Running now and will close:{" "}
+              {runningNow.map((browser) => browser.name).join(", ")}.
+            </p>
+          )}
+          {unknownSelectedBrowsers.map((name) => (
+            <p
+              key={name}
+              className="mt-2 text-amber-500 font-mono text-xs"
+              role="alert"
+            >
+              KnockKnock could not confirm that {name} is closed. Browser data
+              deletion is unavailable.
+            </p>
+          ))}
+          {reviewFailed && (
+            <p className="mt-2 text-amber-500 font-mono text-xs" role="alert">
+              Deletion check failed.
+            </p>
+          )}
+          {review && (
+            <div className="mt-2 flex flex-col items-start gap-2">
+              {review.read_only.length > 0 && (
+                <ReviewDetails
+                  summary={`${review.read_only.length} read-only file${
+                    review.read_only.length === 1 ? "" : "s"
+                  }`}
+                  listLabel="Read-only files"
+                  items={review.read_only.map((path, index) => (
+                    <li key={`${path}-${index}`} className="break-all">
+                      {path}
+                    </li>
+                  ))}
+                />
+              )}
+              {review.protected.length > 0 && (
+                <ReviewDetails
+                  summary={`${review.protected.length} protected item${
+                    review.protected.length === 1 ? "" : "s"
+                  } will be ${protectSystemFiles ? "refused" : "deleted"}`}
+                  listLabel="Protected items"
+                  items={review.protected.map((item, index) => (
+                    <li
+                      key={`${item.path}-${index}`}
+                      className="flex flex-wrap gap-x-2"
+                    >
+                      <span className="break-all">{item.path}</span>
+                      <span className="text-muted-foreground">
+                        {FAILURE_REASON_COPY[item.reason]}
+                      </span>
+                    </li>
+                  ))}
+                />
+              )}
+              {review.blocked.length > 0 && (
+                <ReviewDetails
+                  summary={`${review.blocked.length} blocked item${
+                    review.blocked.length === 1 ? "" : "s"
+                  } will be skipped`}
+                  listLabel="Blocked items"
+                  items={review.blocked.map((item, index) => (
+                    <li
+                      key={`${item.path}-${index}`}
+                      className="flex flex-wrap gap-x-2"
+                    >
+                      <span className="break-all">{item.path}</span>
+                      <span className="text-muted-foreground">
+                        {FAILURE_REASON_COPY[item.reason]}
+                      </span>
+                    </li>
+                  ))}
+                />
+              )}
+            </div>
           )}
         </AlertDialogHeader>
         <AlertDialogFooter>
@@ -127,7 +247,7 @@ export function ConfirmationDialog({
               onConfirm();
               onOpenChange(false);
             }}
-            disabled={blockedSelectedBrowsers.length > 0}
+            disabled={confirmDisabled}
             className="bg-red-600 text-white hover:bg-red-700"
           >
             DELETE

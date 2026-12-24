@@ -45,6 +45,15 @@ vi.mock("@tauri-apps/api/core", () => ({
     const result = await (args === undefined
       ? invokeMock(command)
       : invokeMock(command, args));
+    if (command === "review_deletion" && result === undefined) {
+      return {
+        read_only: [],
+        protected: [],
+        blocked: [],
+        browsers_to_close: [],
+        cleanup: { free_space: false, restart_to_finish: false },
+      };
+    }
     if (command !== "check_browser_running_states" || result.length > 0) {
       return result;
     }
@@ -72,7 +81,11 @@ vi.mock("@/contexts/BrowserContext", () => ({
 }));
 
 vi.mock("@/contexts/SettingsContext", () => ({
-  useSettings: () => ({ logObfuscation: "none", autoClearLog: false }),
+  useSettings: () => ({
+    logObfuscation: "none",
+    autoClearLog: false,
+    protectSystemFiles: true,
+  }),
 }));
 
 let latest: ReturnType<typeof useShred>;
@@ -472,7 +485,131 @@ describe("ShredSection policy wiring", () => {
     expect(invokeMock).toHaveBeenCalledWith("execute_roots", expect.anything());
   });
 
-  it("blocks the whole operation before any mutation when a selected browser is running", async () => {
+  it("reviews deletion before showing confirmation with targets and selected browsers", async () => {
+    browserState.browsers = [
+      {
+        id: "chrome",
+        name: "Chrome",
+        icon: "",
+        isRunning: false,
+        profiles: [
+          {
+            id: "p1",
+            name: "Default",
+            path: "C:\\chrome\\default",
+            size: 1,
+            selected: true,
+          },
+        ],
+      },
+    ];
+    const review = deferred<Record<string, unknown>>();
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [target("C:\\a.txt")],
+        });
+      }
+      if (command === "validate_targets") {
+        return Promise.resolve([metadata("C:\\a.txt")]);
+      }
+      if (command === "is_pin_enabled") return Promise.resolve(false);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "review_deletion") return review.promise;
+      if (command === "check_browser_running_states") {
+        return Promise.resolve([{ browserId: "chrome", state: "closed" }]);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    render(
+      <ShredProvider>
+        <ShredSection />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Delete Selected (1 file + 1 profile)" })
+    );
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("review_deletion", {
+        request: {
+          targets: ["C:\\a.txt"],
+          browsers: [
+            { browser_id: "chrome", profile_paths: ["C:\\chrome\\default"] },
+          ],
+        },
+      })
+    );
+    expect(
+      screen.queryByRole("button", { name: "DELETE" })
+    ).not.toBeInTheDocument();
+
+    await act(async () => {
+      review.resolve({
+        read_only: ["C:\\a.txt"],
+        protected: [],
+        blocked: [],
+        browsers_to_close: [],
+        cleanup: { free_space: false, restart_to_finish: false },
+      });
+    });
+    expect(
+      await screen.findByRole("button", { name: "1 read-only file" })
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "DELETE" })).toBeEnabled();
+  });
+
+  it("blocks confirming and does not start deletion when review fails", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [target("C:\\a.txt")],
+        });
+      }
+      if (command === "validate_targets") {
+        return Promise.resolve([metadata("C:\\a.txt")]);
+      }
+      if (command === "is_pin_enabled") return Promise.resolve(false);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "review_deletion") {
+        return Promise.reject(new Error("review unavailable"));
+      }
+      return Promise.resolve(undefined);
+    });
+
+    render(
+      <ShredProvider>
+        <ShredSection />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Delete Selected (1 file)" })
+    );
+    expect(await screen.findByText("Deletion check failed.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "DELETE" })).toBeDisabled();
+    expect(invokeMock).not.toHaveBeenCalledWith("begin_shred_operation");
+    expect(invokeMock).not.toHaveBeenCalledWith("execute_roots", expect.anything());
+  });
+
+  it("allows the whole operation when a selected browser is running and names it as closing", async () => {
     browserState.browsers = [
       {
         id: "chrome",
@@ -505,9 +642,25 @@ describe("ShredSection policy wiring", () => {
       }
       if (command === "is_pin_enabled") return Promise.resolve(false);
       if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "review_deletion") {
+        return Promise.resolve({
+          read_only: [],
+          protected: [],
+          blocked: [],
+          browsers_to_close: [{ browser_id: "chrome", name: "Chrome" }],
+          cleanup: { free_space: false, restart_to_finish: false },
+        });
+      }
       if (command === "check_browser_running_states") {
         return Promise.resolve([{ browserId: "chrome", state: "running" }]);
       }
+      if (command === "execute_roots") {
+        return Promise.resolve({ run_id: "run-roots", roots: [] });
+      }
+      if (command === "shred_browser_data") {
+        return Promise.resolve({ run_id: "run-browser", roots: [] });
+      }
+      if (command === "is_shred_operation_cancelled") return Promise.resolve(false);
       return Promise.resolve(undefined);
     });
 
@@ -525,20 +678,17 @@ describe("ShredSection policy wiring", () => {
     await user.click(
       screen.getByRole("button", { name: "Delete Selected (1 file + 1 profile)" })
     );
-    await user.click(await screen.findByRole("button", { name: "DELETE" }));
+    const deleteButton = await screen.findByRole("button", { name: "DELETE" });
+    expect(deleteButton).toBeEnabled();
+    expect(
+      screen.getByText("Running now and will close: Chrome.")
+    ).toBeInTheDocument();
+    await user.click(deleteButton);
 
-    await waitFor(() =>
-      expect(
-        latest.logEntries.some((entry) =>
-          entry.message.includes(
-            "Browser data deletion blocked: Chrome is currently running"
-          )
-        )
-      ).toBe(true)
-    );
-    expect(invokeMock).not.toHaveBeenCalledWith("begin_shred_operation");
-    expect(invokeMock).not.toHaveBeenCalledWith("execute_roots", expect.anything());
-    expect(invokeMock).not.toHaveBeenCalledWith(
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    expect(invokeMock).toHaveBeenCalledWith("begin_shred_operation");
+    expect(invokeMock).toHaveBeenCalledWith("execute_roots", expect.anything());
+    expect(invokeMock).toHaveBeenCalledWith(
       "shred_browser_data",
       expect.anything()
     );
@@ -601,16 +751,89 @@ describe("ShredSection policy wiring", () => {
       screen.getByRole("button", { name: "Delete Selected (1 file + 1 profile)" })
     );
     const deleteButton = await screen.findByRole("button", { name: "DELETE" });
-    expect(deleteButton).toBeEnabled();
-    await user.click(deleteButton);
+    expect(deleteButton).toBeDisabled();
     expect(invokeMock.mock.calls.map(([command]) => command)).toContain(
       "check_browser_running_states"
     );
+    expect(
+      screen.getByText(
+        "KnockKnock could not confirm that Unknown Browser is closed. Browser data deletion is unavailable."
+      )
+    ).toBeInTheDocument();
+    expect(invokeMock).not.toHaveBeenCalledWith("begin_shred_operation");
+    expect(invokeMock).not.toHaveBeenCalledWith("execute_roots", expect.anything());
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      "shred_browser_data",
+      expect.anything()
+    );
+  });
+
+  it("still blocks before mutation when the fresh pre-execution check reports unknown", async () => {
+    browserState.browsers = [
+      {
+        id: "chrome",
+        name: "Chrome",
+        icon: "",
+        isRunning: false,
+        profiles: [
+          {
+            id: "p1",
+            name: "Default",
+            path: "C:\\chrome\\default",
+            size: 1,
+            selected: true,
+          },
+        ],
+      },
+    ];
+    let checks = 0;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [target("C:\\a.txt")],
+        });
+      }
+      if (command === "validate_targets") {
+        return Promise.resolve([metadata("C:\\a.txt")]);
+      }
+      if (command === "is_pin_enabled") return Promise.resolve(false);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "check_browser_running_states") {
+        checks += 1;
+        return Promise.resolve([
+          { browserId: "chrome", state: checks === 1 ? "closed" : "unknown" },
+        ]);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    render(
+      <ShredProvider>
+        <ShredSection />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Delete Selected (1 file + 1 profile)" })
+    );
+    const deleteButton = await screen.findByRole("button", { name: "DELETE" });
+    expect(deleteButton).toBeEnabled();
+    await user.click(deleteButton);
 
     await waitFor(() =>
       expect(
         latest.logEntries.some((entry) =>
-          entry.message.includes("Could not confirm that the selected browser is closed")
+          entry.message.includes(
+            "Could not confirm that the selected browser is closed"
+          )
         )
       ).toBe(true)
     );
@@ -746,17 +969,13 @@ describe("ShredSection policy wiring", () => {
     await user.click(
       screen.getByRole("button", { name: "Delete Selected (1 file + 1 profile)" })
     );
-    await user.click(await screen.findByRole("button", { name: "DELETE" }));
-
-    await waitFor(() =>
-      expect(
-        latest.logEntries.some((entry) =>
-          entry.message.includes(
-            "Could not confirm that the selected browser is closed"
-          )
-        )
-      ).toBe(true)
-    );
+    const deleteButton = await screen.findByRole("button", { name: "DELETE" });
+    expect(deleteButton).toBeDisabled();
+    expect(
+      screen.getByText(
+        "KnockKnock could not confirm that Chrome is closed. Browser data deletion is unavailable."
+      )
+    ).toBeInTheDocument();
     expect(invokeMock).not.toHaveBeenCalledWith("begin_shred_operation");
     expect(invokeMock).not.toHaveBeenCalledWith("execute_roots", expect.anything());
     expect(invokeMock).not.toHaveBeenCalledWith(

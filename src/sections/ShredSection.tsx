@@ -5,7 +5,7 @@ import { listen } from "@tauri-apps/api/event";
 import { ShredButton } from "@/components/shred/ShredButton";
 import { DeletionMethodSelector } from "@/components/shred/DeletionMethodSelector";
 import { WriteCheckSelector } from "@/components/shred/WriteCheckSelector";
-import { ConfirmationDialog } from "@/components/shred/ConfirmationDialog";
+import { ConfirmationDialog, type ConfirmationReviewState } from "@/components/shred/ConfirmationDialog";
 import { useShred } from "@/contexts/ShredContext";
 import { useBrowser } from "@/contexts/BrowserContext";
 import { useSettings } from "@/contexts/SettingsContext";
@@ -14,7 +14,8 @@ import { PinVerify } from "@/components/settings/PinVerify";
 import type {
   BatchRootResult,
   BrowserRunningState,
-  BrowserRunningStatus,
+  DeletionReview,
+  DetectedBrowser,
   ProgressEvent,
   RootResultDto,
   ShredStatus,
@@ -61,6 +62,19 @@ function isWriteCheckFailure(root: RootResultDto): boolean {
   return root.write_check === "failed";
 }
 
+function selectedBrowserProfiles(browsers: DetectedBrowser[]) {
+  return browsers.flatMap((browser) =>
+    browser.profiles
+      .filter((profile) => profile.selected)
+      .map((profile) => ({
+        browser_name: browser.name,
+        browser_id: browser.id,
+        profile_path: profile.path,
+        data_types: ["cache", "cookies", "history", "passwords"] as const,
+      }))
+  );
+}
+
 export function ShredSection() {
   const {
     files,
@@ -82,9 +96,14 @@ export function ShredSection() {
   } = useShred();
 
   const { getSelectedCount, browsers } = useBrowser();
-  const { logObfuscation, autoClearLog } = useSettings();
+  const { logObfuscation, autoClearLog, protectSystemFiles } = useSettings();
 
   const [dialogOpen, setDialogOpen] = useState(false);
+  const [reviewState, setReviewState] = useState<ConfirmationReviewState>({
+    status: "failed",
+  });
+  const [unknownSelectedBrowsers, setUnknownSelectedBrowsers] = useState<string[]>([]);
+  const reviewTokenRef = useRef(0);
   const unlistenRef = useRef<(() => void) | null>(null);
   const isExecutingRef = useRef(false); // guards against StrictMode double-fire
   const stopRequestedRef = useRef(false);
@@ -111,21 +130,84 @@ export function ShredSection() {
     (f) => f.kind === "directory"
   ).length;
   const selectedProfileCount = getSelectedCount();
-  const blockedSelectedBrowsers = browsers
-    .filter((b) => b.runningState !== "closed" && b.profiles.some((p) => p.selected))
-    .map((b) => ({ name: b.name, state: b.runningState }));
 
   /**
-   * Open the confirmation dialog. The running-browser warning shown in the
-   * dialog comes from the cached BrowserContext state (kept live by the
-   * lightweight watcher); a general installed-browser scan runs only at app
-   * initialization or on explicit user refresh (LeftSidebar), never per
-   * dialog open. The fresh backend running-state check before execution is
-   * the final decision — cached state here is never trusted for safety.
+   * Review the pending deletion and the fresh browser running states before
+   * opening the destructive confirmation. The dialog never opens for an
+   * unchecked or stale result; a failed review blocks confirmation.
    */
-  const openConfirmationDialog = useCallback(() => {
+  const openConfirmationDialog = useCallback(async () => {
+    const token = reviewTokenRef.current + 1;
+    reviewTokenRef.current = token;
+    setDialogOpen(false);
+
+    const targets = files
+      .filter(isNextRunTarget)
+      .map((file) => file.path);
+    const profiles = selectedBrowserProfiles(browsers);
+    const profilePathsByBrowser = new Map<string, string[]>();
+    const browserNames = new Map<string, string>();
+    for (const profile of profiles) {
+      browserNames.set(profile.browser_id, profile.browser_name);
+      const paths = profilePathsByBrowser.get(profile.browser_id) ?? [];
+      paths.push(profile.profile_path);
+      profilePathsByBrowser.set(profile.browser_id, paths);
+    }
+    const reviewBrowsers = Array.from(
+      profilePathsByBrowser,
+      ([browser_id, profile_paths]) => ({ browser_id, profile_paths })
+    );
+    const runningRequests = reviewBrowsers.map(
+      ({ browser_id, profile_paths }) => ({
+        browserId: browser_id,
+        profilePaths: profile_paths,
+      })
+    );
+
+    let nextReviewState: ConfirmationReviewState;
+    let nextUnknownBrowsers: string[] = [];
+    try {
+      const reviewPromise = invoke<DeletionReview>("review_deletion", {
+        request: { targets, browsers: reviewBrowsers },
+      });
+      const statesPromise: Promise<BrowserRunningState[] | null> =
+        runningRequests.length === 0
+          ? Promise.resolve([])
+          : invoke<BrowserRunningState[]>("check_browser_running_states", {
+              requests: runningRequests,
+            }).catch(() => null);
+      const [review, states] = await Promise.all([
+        reviewPromise,
+        statesPromise,
+      ]);
+      if (token !== reviewTokenRef.current) return;
+
+      nextReviewState = { status: "ready", review };
+      if (runningRequests.length > 0) {
+        if (states === null) {
+          nextUnknownBrowsers = Array.from(browserNames.values());
+        } else {
+          const stateById = new Map(
+            states.map((state) => [state.browserId, state.state])
+          );
+          nextUnknownBrowsers = Array.from(
+            browserNames,
+            ([browserId, name]) => {
+              const state = stateById.get(browserId);
+              return state === "closed" || state === "running" ? null : name;
+            }
+          ).filter((name): name is string => name !== null);
+        }
+      }
+    } catch {
+      if (token !== reviewTokenRef.current) return;
+      nextReviewState = { status: "failed" };
+    }
+
+    setReviewState(nextReviewState);
+    setUnknownSelectedBrowsers(nextUnknownBrowsers);
     setDialogOpen(true);
-  }, []);
+  }, [browsers, files]);
 
   // Handle tray menu "Quick Shred" — triggers the same PIN→confirmation
   // flow as clicking the Shred button, using the existing executeShred
@@ -173,9 +255,8 @@ export function ShredSection() {
   };
 
   const handleConfirm = () => {
-    // The DELETE action on the dialog confirms the destructive deletion. It
-    // is NOT consent to delete browser data while the browser is running —
-    // the fresh running-state check below still blocks in that case.
+    // The DELETE action confirms the deletion reviewed in the dialog. The
+    // fresh running-state check below still blocks an unknown browser state.
     void executeShred();
   };
 
@@ -186,23 +267,11 @@ export function ShredSection() {
     isExecutingRef.current = true;
     stopRequestedRef.current = false;
 
-    const selectedProfiles = browsers.flatMap((b) =>
-      b.profiles
-        .filter((p) => p.selected)
-        .map((p) => ({
-          browser_name: b.name,
-          browser_id: b.id,
-          profile_path: p.path,
-          data_types: ["cache", "cookies", "history", "passwords"] as const,
-        }))
-    );
+    const selectedProfiles = selectedBrowserProfiles(browsers);
 
-    // Running-state precondition: browser cleanup only proceeds while every
-    // selected browser is currently closed, verified FRESH right now. The
-    // dialog's cached state is never the final decision. This runs before
-    // anything destructive starts, so a running browser also blocks
-    // file/folder roots selected in the same operation. Fail-closed: if the
-    // running state cannot be confirmed, nothing starts.
+    // Running-state precondition: a running browser can be closed by the
+    // backend, so it does not block cleanup. Only an unknown state is
+    // fail-closed and blocks the whole operation before any mutation.
     if (selectedProfiles.length > 0) {
       const requests = Array.from(
         selectedProfiles.reduce((byBrowser, profile) => {
@@ -213,7 +282,7 @@ export function ShredSection() {
         }, new Map<string, string[]>())
       ).map(([browserId, profilePaths]) => ({ browserId, profilePaths }));
 
-      let blockedBrowser: { name: string; state: BrowserRunningStatus } | null = null;
+      let blockedBrowser: string | null = null;
       let checkFailed = false;
       try {
         const states = await invoke<BrowserRunningState[]>(
@@ -221,14 +290,12 @@ export function ShredSection() {
           { requests }
         );
         const stateById = new Map(states.map((state) => [state.browserId, state.state]));
-        const blockedProfile = selectedProfiles.find(
-          (profile) => stateById.get(profile.browser_id) !== "closed"
-        );
+        const blockedProfile = selectedProfiles.find((profile) => {
+          const state = stateById.get(profile.browser_id);
+          return state !== "closed" && state !== "running";
+        });
         if (blockedProfile) {
-          blockedBrowser = {
-            name: blockedProfile.browser_name,
-            state: stateById.get(blockedProfile.browser_id) ?? "unknown",
-          };
+          blockedBrowser = blockedProfile.browser_name;
         }
       } catch {
         checkFailed = true;
@@ -242,12 +309,10 @@ export function ShredSection() {
         isExecutingRef.current = false;
         return;
       }
-      if (blockedBrowser) {
+      if (blockedBrowser !== null) {
         addLogEntry(
           "warning",
-          blockedBrowser.state === "running"
-            ? `Browser data deletion blocked: ${blockedBrowser.name} is currently running. Close it before deleting browser data.`
-            : "Could not confirm that the selected browser is closed. Browser data was not deleted."
+          "Could not confirm that the selected browser is closed. Browser data was not deleted."
         );
         isExecutingRef.current = false;
         return;
@@ -560,7 +625,9 @@ export function ShredSection() {
         fileCount={pendingFileCount}
         folderCount={pendingFolderCount}
         profileCount={selectedProfileCount}
-        blockedSelectedBrowsers={blockedSelectedBrowsers}
+        reviewState={reviewState}
+        protectSystemFiles={protectSystemFiles}
+        unknownSelectedBrowsers={unknownSelectedBrowsers}
         onConfirm={handleConfirm}
       />
       <PinVerify

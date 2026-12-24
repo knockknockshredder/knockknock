@@ -1,23 +1,44 @@
 // src/components/shred/ConfirmationDialog.test.tsx
-import { render, screen } from "@testing-library/react";
+import { render, screen, within } from "@testing-library/react";
+import userEvent from "@testing-library/user-event";
 import { describe, expect, it, vi } from "vitest";
 import { ConfirmationDialog } from "./ConfirmationDialog";
+import type { DeletionReview } from "@/types";
 
-function renderDialog(overrides: {
+const BROWSER_CLOSE_LINE =
+  "If a selected browser is open, the whole browser will close, including its other profiles, even if it was started after this check.";
+
+function emptyReview(overrides: Partial<DeletionReview> = {}): DeletionReview {
+  return {
+    read_only: [],
+    protected: [],
+    blocked: [],
+    browsers_to_close: [],
+    ...overrides,
+  };
+}
+
+interface RenderOptions {
   fileCount?: number;
   folderCount?: number;
   profileCount?: number;
-  blockedSelectedBrowsers?: Array<{
-    name: string;
-    state: "closed" | "running" | "unknown";
-  }>;
-} = {}) {
-  const {
-    fileCount = 0,
-    folderCount = 0,
-    profileCount = 0,
-    blockedSelectedBrowsers = [],
-  } = overrides;
+  review?: DeletionReview | null;
+  protectSystemFiles?: boolean;
+  unknownSelectedBrowsers?: string[];
+}
+
+function renderDialog({
+  fileCount = 0,
+  folderCount = 0,
+  profileCount = 0,
+  review = emptyReview(),
+  protectSystemFiles = true,
+  unknownSelectedBrowsers = [],
+}: RenderOptions = {}) {
+  const reviewState =
+    review === null
+      ? ({ status: "failed" } as const)
+      : ({ status: "ready", review } as const);
   return render(
     <ConfirmationDialog
       open
@@ -25,7 +46,9 @@ function renderDialog(overrides: {
       fileCount={fileCount}
       folderCount={folderCount}
       profileCount={profileCount}
-      blockedSelectedBrowsers={blockedSelectedBrowsers}
+      reviewState={reviewState}
+      protectSystemFiles={protectSystemFiles}
+      unknownSelectedBrowsers={unknownSelectedBrowsers}
       onConfirm={vi.fn()}
     />
   );
@@ -70,33 +93,160 @@ describe("ConfirmationDialog counts", () => {
     renderDialog();
     expect(descriptionText()).toBe("Nothing selected.");
   });
+});
 
-  it("warns about a selected running browser and disables DELETE", () => {
+describe("ConfirmationDialog deletion review", () => {
+  it("shows one line per finding and renders details only on click", async () => {
+    const user = userEvent.setup();
+    const readOnly = Array.from(
+      { length: 150 },
+      (_, index) => `/read-only/file-${index}.txt`
+    );
     renderDialog({
       fileCount: 1,
-      blockedSelectedBrowsers: [{ name: "Chrome", state: "running" }],
+      review: emptyReview({
+        read_only: readOnly,
+        protected: [
+          { path: "/system/config", reason: "protected_system" },
+        ],
+        blocked: [
+          { path: "/missing.txt", reason: "not_found" },
+          { path: "/link", reason: "link" },
+        ],
+      }),
+    });
+
+    const readOnlyButton = screen.getByRole("button", {
+      name: "150 read-only files",
+    });
+    const protectedButton = screen.getByRole("button", {
+      name: "1 protected item will be refused",
+    });
+    const blockedButton = screen.getByRole("button", {
+      name: "2 blocked items will be skipped",
+    });
+    for (const button of [readOnlyButton, protectedButton, blockedButton]) {
+      expect(button).toHaveAttribute("aria-expanded", "false");
+    }
+
+    // Details are not mounted until opened, even for a very long list.
+    expect(screen.queryByText("/read-only/file-0.txt")).not.toBeInTheDocument();
+    expect(screen.queryByText("/system/config")).not.toBeInTheDocument();
+    expect(screen.queryByText("/missing.txt")).not.toBeInTheDocument();
+    expect(screen.queryByText("Not found")).not.toBeInTheDocument();
+
+    await user.click(readOnlyButton);
+    expect(readOnlyButton).toHaveAttribute("aria-expanded", "true");
+    const readOnlyList = screen.getByRole("list", { name: "Read-only files" });
+    expect(within(readOnlyList).getAllByRole("listitem")).toHaveLength(150);
+    expect(readOnlyList).toHaveClass("overflow-y-auto");
+    expect(screen.getByText("/read-only/file-0.txt")).toBeInTheDocument();
+
+    await user.click(protectedButton);
+    const protectedList = screen.getByRole("list", { name: "Protected items" });
+    expect(within(protectedList).getByText("/system/config")).toBeInTheDocument();
+    expect(
+      within(protectedList).getByText("System location is protected")
+    ).toBeInTheDocument();
+
+    await user.click(blockedButton);
+    const blockedList = screen.getByRole("list", { name: "Blocked items" });
+    expect(within(blockedList).getByText("/missing.txt")).toBeInTheDocument();
+    expect(within(blockedList).getByText("Not found")).toBeInTheDocument();
+    expect(within(blockedList).getByText("/link")).toBeInTheDocument();
+    expect(
+      within(blockedList).getByText("Links are not allowed as targets")
+    ).toBeInTheDocument();
+  });
+
+  it("says protected items will be refused while protection is on", () => {
+    renderDialog({
+      fileCount: 1,
+      protectSystemFiles: true,
+      review: emptyReview({
+        protected: [
+          { path: "/system/config", reason: "protected_system" },
+        ],
+      }),
     });
     expect(
-      screen.getByText(
-        "Chrome is currently running. Close it before deleting browser data."
-      )
+      screen.getByRole("button", {
+        name: "1 protected item will be refused",
+      })
     ).toBeInTheDocument();
-    expect(
-      screen.getByRole("button", { name: "DELETE" })
-    ).toBeDisabled();
   });
 
-  it("keeps DELETE enabled when no selected browser is running", () => {
-    renderDialog({ fileCount: 1, blockedSelectedBrowsers: [] });
-    expect(
-      screen.getByRole("button", { name: "DELETE" })
-    ).toBeEnabled();
-  });
-
-  it("blocks DELETE when a selected browser state is unknown", () => {
+  it("says protected items will be deleted while protection is off", async () => {
+    const user = userEvent.setup();
     renderDialog({
       fileCount: 1,
-      blockedSelectedBrowsers: [{ name: "Unknown Browser", state: "unknown" }],
+      protectSystemFiles: false,
+      review: emptyReview({
+        protected: [
+          { path: "/system/config", reason: "protected_system" },
+        ],
+      }),
+    });
+    const summary = screen.getByRole("button", {
+      name: "1 protected item will be deleted",
+    });
+    expect(summary).toBeInTheDocument();
+    expect(
+      screen.queryByRole("button", {
+        name: "1 protected item will be refused",
+      })
+    ).not.toBeInTheDocument();
+
+    await user.click(summary);
+    expect(screen.getByText("/system/config")).toBeInTheDocument();
+  });
+
+  it("blocks confirming and shows that the check failed when review fails", () => {
+    renderDialog({ fileCount: 1, review: null });
+    expect(screen.getByText("Deletion check failed.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "DELETE" })).toBeDisabled();
+  });
+
+  it("keeps DELETE enabled when the review finds no blockers", () => {
+    renderDialog({ fileCount: 1 });
+    expect(screen.getByRole("button", { name: "DELETE" })).toBeEnabled();
+  });
+});
+
+describe("ConfirmationDialog browser cleanup", () => {
+  it("always says an open selected browser will close, with all its profiles", () => {
+    renderDialog({ profileCount: 1 });
+    expect(screen.getByText(BROWSER_CLOSE_LINE)).toBeInTheDocument();
+    expect(screen.queryByText(/Running now and will close/)).not.toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "DELETE" })).toBeEnabled();
+  });
+
+  it("does not mention browser closing without selected profiles", () => {
+    renderDialog({ fileCount: 1 });
+    expect(screen.queryByText(BROWSER_CLOSE_LINE)).not.toBeInTheDocument();
+  });
+
+  it("names the browsers running now as closing without blocking", () => {
+    renderDialog({
+      profileCount: 1,
+      review: emptyReview({
+        browsers_to_close: [
+          { browser_id: "chrome", name: "Chrome" },
+          { browser_id: "firefox", name: "Firefox" },
+        ],
+      }),
+    });
+    expect(
+      screen.getByText("Running now and will close: Chrome, Firefox.")
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "DELETE" })).toBeEnabled();
+  });
+
+  it("blocks DELETE and shows the reason when the browser state is unknown", () => {
+    renderDialog({
+      fileCount: 1,
+      profileCount: 1,
+      unknownSelectedBrowsers: ["Unknown Browser"],
     });
     expect(
       screen.getByText(

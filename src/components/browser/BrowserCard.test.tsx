@@ -29,7 +29,7 @@ describe("BrowserCard running indicator", () => {
     await waitFor(() =>
       expect(
         screen.getByText(
-          "Chrome is currently running. Close it before deleting browser data."
+          "Chrome is running. Deleting browser data will close Chrome and all its profiles."
         )
       ).toBeInTheDocument()
     );

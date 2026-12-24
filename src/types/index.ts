@@ -212,6 +212,33 @@ export type FailureReason =
   | "folder_not_empty"
   | "io";
 
+export interface ProtectedReviewItem {
+  path: string;
+  reason: FailureReason;
+}
+
+export interface BlockedReviewItem {
+  path: string;
+  reason: FailureReason;
+}
+
+export interface ReviewBrowser {
+  browser_id: string;
+  profile_paths: string[];
+}
+
+export interface ReviewBrowserToClose {
+  browser_id: string;
+  name: string;
+}
+
+export interface DeletionReview {
+  read_only: string[];
+  protected: ProtectedReviewItem[];
+  blocked: BlockedReviewItem[];
+  browsers_to_close: ReviewBrowserToClose[];
+}
+
 export type VaultSchemaSource = "v1" | "v2";
 
 export interface VaultTarget {
