@@ -78,12 +78,16 @@ pub fn volume_expectation(file_or_dir: &File) -> OverwriteExpectation {
     decide_volume(platform::volume_facts(file_or_dir))
 }
 
-/// What a handle without write access showed about the file's content being
-/// kept outside the file, as with Windows `compact /exe`. Only
-/// [`inspect_backing`] makes one for a file.
+/// What a read-only handle showed about the file's content being kept outside
+/// the file, as with Windows `compact /exe`.
+///
+/// Only [`open_for_overwrite`] produces one for a main stream, after checking
+/// that the handle it opened is the file that was inspected. A named stream
+/// has no external backing of its own; [`Backing::named_stream`] stands for
+/// that answer.
 #[derive(Debug)]
 #[must_use]
-pub struct Backing(Option<RecoverableReason>);
+pub(crate) struct Backing(Option<RecoverableReason>);
 
 impl Backing {
     /// External backing covers the main stream only.
@@ -93,14 +97,111 @@ impl Backing {
     }
 }
 
-/// Must run before the file (or one of its streams) is opened for writing:
-/// that open moves externally backed content into new clusters and leaves the
-/// old ones behind. On Windows a handle with write access is answered with
-/// `AllocationUnknown`.
+/// The handle opened for overwriting and the state recorded before its first
+/// write.
+#[derive(Debug)]
+#[must_use]
+pub struct OpenedForWrite {
+    file: File,
+    before: BeforeWrite,
+}
+
+impl OpenedForWrite {
+    /// The handle that will be overwritten.
+    pub fn file(&self) -> &File {
+        &self.file
+    }
+
+    /// The same handle, for the passes to write through.
+    pub fn file_mut(&mut self) -> &mut File {
+        &mut self.file
+    }
+
+    /// The handle and the state recorded before its first write.
+    pub fn into_parts(self) -> (File, BeforeWrite) {
+        (self.file, self.before)
+    }
+}
+
+/// Inspect `read_only` for content kept outside the file, call `open` to get
+/// the handle that will be overwritten, and record that file before its first
+/// write.
+///
+/// The inspection runs before `open`: on Windows, opening a file such as a
+/// `compact /exe` one for writing moves its content into new clusters and
+/// leaves the old copies behind. The two handles must be the same file; when
+/// their identities differ or cannot be compared,
+/// [`RecoverableReason::AllocationUnknown`] is recorded instead of the answer
+/// for the inspected handle.
+///
+/// `read_only` must have been opened without write access. On Windows, a
+/// handle that can write yields [`RecoverableReason::AllocationUnknown`].
 ///
 /// The caller must refuse network targets first.
-pub fn inspect_backing(read_only: &File) -> Backing {
-    Backing(platform::external_backing(read_only))
+pub fn open_for_overwrite<E>(
+    read_only: &File,
+    open: impl FnOnce() -> Result<File, E>,
+) -> Result<OpenedForWrite, E> {
+    let inspected = platform::external_backing(read_only);
+    let file = open()?;
+    let backing = backing_if_same(inspected, same_file(read_only, &file));
+    let before = record_before_write(&file, backing);
+    Ok(OpenedForWrite { file, before })
+}
+
+/// Trust a backing answer only when both handles are the same file.
+fn backing_if_same(inspected: Option<RecoverableReason>, same: Option<bool>) -> Backing {
+    match same {
+        Some(true) => Backing(inspected),
+        _ => Backing(Some(RecoverableReason::AllocationUnknown)),
+    }
+}
+
+/// Whether two open handles refer to the same file. `None` when the platform
+/// cannot tell.
+#[cfg(unix)]
+fn same_file(a: &File, b: &File) -> Option<bool> {
+    use std::os::fd::AsRawFd;
+    let stat = |file: &File| -> Option<libc::stat> {
+        // SAFETY: all-zero is a valid `stat`; the call fills the whole
+        // structure on success.
+        let mut value = unsafe { std::mem::zeroed::<libc::stat>() };
+        // SAFETY: the descriptor is open and `value` is writable for its size.
+        if unsafe { libc::fstat(file.as_raw_fd(), &mut value) } != 0 {
+            return None;
+        }
+        Some(value)
+    };
+    let a = stat(a)?;
+    let b = stat(b)?;
+    Some(a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+}
+
+/// Whether two open handles refer to the same file. `None` when the platform
+/// cannot tell.
+#[cfg(windows)]
+fn same_file(a: &File, b: &File) -> Option<bool> {
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    };
+    let information = |file: &File| -> Option<BY_HANDLE_FILE_INFORMATION> {
+        // SAFETY: all-zero is a valid output value for this call.
+        let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+        // SAFETY: the handle is open and `information` is writable for its
+        // size.
+        let ok =
+            unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) };
+        (ok != 0).then_some(information)
+    };
+    let a = information(a)?;
+    let b = information(b)?;
+    Some(
+        a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
+            && a.nFileIndexHigh == b.nFileIndexHigh
+            && a.nFileIndexLow == b.nFileIndexLow,
+    )
 }
 
 /// What was recorded about one file before the first write.
@@ -111,8 +212,12 @@ pub struct BeforeWrite(Result<Vec<Range>, RecoverableReason>);
 /// Record where the file's content is, on the handle that will overwrite it
 /// and before its first write.
 ///
+/// Main streams are recorded through [`open_for_overwrite`]. Only named
+/// streams, which have no external backing of their own, pass
+/// [`Backing::named_stream`] directly.
+///
 /// The caller must refuse network targets first.
-pub fn record_before_write(file: &File, backing: Backing) -> BeforeWrite {
+pub(crate) fn record_before_write(file: &File, backing: Backing) -> BeforeWrite {
     BeforeWrite(record(volume_expectation(file), backing, || {
         platform::file_facts(file)
     }))
@@ -120,9 +225,18 @@ pub fn record_before_write(file: &File, backing: Backing) -> BeforeWrite {
 
 impl BeforeWrite {
     /// The answer for the file, after the last pass was synced. `InPlace` only
-    /// if nothing was against it before and the content did not move.
+    /// if nothing was against it before, the volume still allows it, and the
+    /// content did not move.
+    ///
+    /// `file` is the handle that was recorded. Call this only after the last
+    /// pass was written and synced. A volume change made between this check
+    /// and the one before the write is caught here while it still shows in the
+    /// volume's layers. A snapshot created and removed between the two checks
+    /// cannot be seen.
     pub fn after_sync(self, file: &File) -> OverwriteExpectation {
-        compare(self.0, || platform::file_facts(file))
+        compare(self.0, volume_expectation(file), || {
+            platform::file_facts(file)
+        })
     }
 }
 
@@ -150,10 +264,11 @@ fn record(
 
 fn compare(
     before: Result<Vec<Range>, RecoverableReason>,
+    volume: OverwriteExpectation,
     facts: impl FnOnce() -> Option<FileFacts>,
 ) -> OverwriteExpectation {
     let both = before.and_then(|before| {
-        let after = record(OverwriteExpectation::InPlace, Backing(None), facts)?;
+        let after = record(volume, Backing(None), facts)?;
         Ok((before, after))
     });
     match both {
@@ -260,7 +375,7 @@ mod platform {
             .find_map(|line| line.strip_prefix("mnt_id:"))?
             .trim();
         let mountinfo = std::fs::read_to_string("/proc/self/mountinfo").ok()?;
-        let (device, name) = find_mount(&mountinfo, mount_id)?;
+        let (device, name, options) = find_mount(&mountinfo, mount_id)?;
         let mut facts = VolumeFacts {
             filesystem: filesystem(name),
             data_journaling: false,
@@ -277,18 +392,37 @@ mod platform {
                     .join("options");
                 facts.data_journaling = journals_data(&std::fs::read_to_string(options).ok()?);
             }
-            facts.unproven_layer = !layers_in_place(&sysfs)?;
+            facts.unproven_layer = if extra_data_device(name, options) {
+                true
+            } else {
+                !layers_in_place(&sysfs)?
+            };
         }
         Some(facts)
     }
 
-    /// `(major:minor, filesystem type)` of the mount with this ID.
-    fn find_mount<'a>(mountinfo: &'a str, mount_id: &str) -> Option<(&'a str, &'a str)> {
+    /// `(major:minor, filesystem type, super options)` of the mount with this
+    /// ID.
+    fn find_mount<'a>(mountinfo: &'a str, mount_id: &str) -> Option<(&'a str, &'a str, &'a str)> {
         let line = mountinfo
             .lines()
             .find(|line| line.split(' ').next() == Some(mount_id))?;
         let (mount, filesystem) = line.split_once(" - ")?;
-        Some((mount.split(' ').nth(2)?, filesystem.split(' ').next()?))
+        let mut fields = filesystem.split(' ');
+        let kind = fields.next()?;
+        let _source = fields.next()?;
+        let options = fields.next()?;
+        Some((mount.split(' ').nth(2)?, kind, options))
+    }
+
+    /// A mounted filesystem that keeps file data on a device other than the
+    /// one the mount names: XFS realtime extents live on `rtdev=`, whose
+    /// layers are not judged here.
+    fn extra_data_device(name: &str, options: &str) -> bool {
+        name == "xfs"
+            && options
+                .split(',')
+                .any(|option| option.starts_with("rtdev="))
     }
 
     fn filesystem(name: &str) -> Filesystem {
@@ -304,20 +438,43 @@ mod platform {
         ext4_options.lines().any(|line| line == "data=journal")
     }
 
+    /// The volume group id at the start of an LVM mapping's uuid: the first
+    /// 32 characters after `LVM-`.
+    fn lvm_vg(uuid: &str) -> Option<&str> {
+        uuid.strip_prefix("LVM-").and_then(|ids| ids.get(..32))
+    }
+
     /// Device-mapper targets known to write in place: plain LVM volumes,
-    /// dm-crypt, multipath and partition mappings. Every LVM device with a
-    /// suffix (thin pool, VDO pool, snapshot, cache parts) is something else.
+    /// dm-crypt mappings of a listed type, multipath and partition mappings.
+    /// Every LVM device with a suffix (thin pool, VDO pool, snapshot, cache
+    /// parts) is something else. dm-integrity and cryptsetup's sublayered
+    /// helper devices can keep old data, so only the plain dm-crypt types
+    /// pass.
     fn dm_passes(uuid: &str) -> bool {
         if let Some(ids) = uuid.strip_prefix("LVM-") {
             return !ids.is_empty() && !ids.contains('-');
         }
+        if let Some(rest) = uuid.strip_prefix("CRYPT-") {
+            let Some((kind, rest)) = rest.split_once('-') else {
+                return false;
+            };
+            if !matches!(kind, "LUKS1" | "LUKS2" | "PLAIN" | "TCRYPT" | "BITLK") {
+                return false;
+            }
+            // `LUKS2-OPAL` is its own cryptsetup type, not a plain LUKS2
+            // mapping.
+            return !rest.is_empty() && !(kind == "LUKS2" && rest.starts_with("OPAL"));
+        }
         let partition = uuid
             .strip_prefix("part")
             .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()));
-        (uuid.starts_with("CRYPT-") || uuid.starts_with("mpath-") || partition)
-            && !["-tpool", "-vpool", "-real", "-cow"]
-                .iter()
-                .any(|suffix| uuid.ends_with(suffix))
+        let multipath = uuid
+            .strip_prefix("mpath-")
+            .is_some_and(|rest| !rest.is_empty());
+        let suffixed = ["-tpool", "-vpool", "-real", "-cow"]
+            .iter()
+            .any(|suffix| uuid.ends_with(suffix));
+        (partition || multipath) && !suffixed
     }
 
     /// A sysfs attribute, or `missing` where the device does not have it.
@@ -342,6 +499,16 @@ mod platform {
         )
     }
 
+    /// A device without a mapper or an array on it must not sit on a
+    /// synthetic kernel bus whose copies live elsewhere. `virtual` covers
+    /// network block devices such as nbd, drbd and zvol; Ceph RBD devices are
+    /// bus devices under `/sys/devices/rbd`.
+    fn synthetic_bus(device: &Path) -> bool {
+        device
+            .components()
+            .any(|part| matches!(part.as_os_str().to_str(), Some("virtual" | "rbd")))
+    }
+
     /// Whether everything under this block device is known to overwrite in
     /// place. `None` when sysfs cannot be read.
     fn layers_in_place(device: &Path) -> Option<bool> {
@@ -357,25 +524,35 @@ mod platform {
         }
         let dm = device.join("dm").is_dir();
         let md = device.join("md").is_dir();
-        let passes = if dm {
-            dm_passes(&attribute(&device, "dm/uuid", "")?)
-        } else if md {
-            md_passes(&device)?
+        let uuid = if dm {
+            Some(attribute(&device, "dm/uuid", "")?)
         } else {
-            // Of the devices without hardware behind them, only the kinds
-            // above are understood.
-            !device
-                .components()
-                .any(|part| part.as_os_str() == "virtual")
+            None
+        };
+        let passes = match uuid.as_deref() {
+            Some(uuid) => dm_passes(uuid),
+            None if md => md_passes(&device)?,
+            None => !synthetic_bus(&device),
         };
         if !passes {
             return Some(false);
         }
+        // An LVM mapping's slaves are its physical volumes, or its own
+        // sub-volumes (raid images and metadata). A slave from the same
+        // volume group means the top device is assembled, not one plain
+        // volume; a volume group stacked on another group's LV still passes.
+        let group = uuid.as_deref().and_then(lvm_vg);
         let mut below = 0;
         match std::fs::read_dir(device.join("slaves")) {
             Ok(slaves) => {
                 for slave in slaves {
-                    if !layers_in_place(&slave.ok()?.path())? {
+                    let slave = slave.ok()?.path();
+                    if let Some(group) = group {
+                        if lvm_vg(&attribute(&slave, "dm/uuid", "")?) == Some(group) {
+                            return Some(false);
+                        }
+                    }
+                    if !layers_in_place(&slave)? {
                         return Some(false);
                     }
                     below += 1;
@@ -436,22 +613,47 @@ mod platform {
 
     pub(super) fn file_facts(file: &File) -> Option<FileFacts> {
         let flags = rustix::fs::ioctl_getflags(file).ok()?;
-        let (extents, ranges) = if file.metadata().ok()?.len() == 0 {
+        let len = file.metadata().ok()?.len();
+        let (extents, ranges) = if len == 0 {
             (Extents::InBlocks, Vec::new())
         } else {
             map_extents(file)?
         };
+        let sparse = has_holes(&ranges, len);
         Some(FileFacts {
             ranges,
-            // Compression and encryption show in the extent flags. A hole has
-            // no old content, so a sparse file needs no downgrade here.
+            // Compression and encryption show in the extent flags. A file
+            // that was sparse before the write stays sparse in the report even
+            // after the overwrite fills its blocks.
             compressed: false,
-            sparse: false,
+            sparse,
             encrypted: false,
             data_journaling: flags.contains(IFlags::JOURNALING),
             reparse_point: false,
             extents,
         })
+    }
+
+    /// Whether any byte of the logical range `0..len` has no extent behind it.
+    /// Filesystems return only mapped extents, so a gap before the first
+    /// extent, between extents or after the last one is a hole.
+    fn has_holes(ranges: &[Range], len: u64) -> bool {
+        if len == 0 {
+            return false;
+        }
+        let mut ordered: Vec<&Range> = ranges.iter().collect();
+        ordered.sort_by_key(|range| range.logical);
+        let mut covered = 0u64;
+        for range in ordered {
+            if range.logical > covered {
+                return true;
+            }
+            covered = covered.max(range.logical.saturating_add(range.length));
+            if covered >= len {
+                return false;
+            }
+        }
+        covered < len
     }
 
     // Layout and values from the kernel's `linux/fiemap.h`.
@@ -581,12 +783,21 @@ mod platform {
         #[test]
         fn finds_the_mount_and_reads_the_data_mode() {
             let mountinfo = "22 1 8:2 / / rw,relatime - ext4 /dev/sda2 rw\n\
-                 229 82 7:0 / /mnt/m rw,relatime shared:5 - ext4 /dev/loop0 rw\n";
-            assert_eq!(find_mount(mountinfo, "229"), Some(("7:0", "ext4")));
-            assert_eq!(find_mount(mountinfo, "22"), Some(("8:2", "ext4")));
+                 229 82 7:0 / /mnt/m rw,relatime shared:5 - ext4 /dev/loop0 rw\n\
+                 230 82 7:1 / /mnt/x rw,relatime shared:5 - xfs /dev/loop1 rw,attr2,rtdev=/dev/loop2\n";
+            assert_eq!(find_mount(mountinfo, "229"), Some(("7:0", "ext4", "rw")));
+            assert_eq!(find_mount(mountinfo, "22"), Some(("8:2", "ext4", "rw")));
+            assert_eq!(
+                find_mount(mountinfo, "230"),
+                Some(("7:1", "xfs", "rw,attr2,rtdev=/dev/loop2"))
+            );
             assert_eq!(find_mount(mountinfo, "2"), None);
             assert!(journals_data("rw\ndata=journal\nbarrier\n"));
             assert!(!journals_data("rw\ndata=ordered\n"));
+            assert!(extra_data_device("xfs", "rw,attr2,rtdev=/dev/loop2"));
+            assert!(!extra_data_device("xfs", "rw,attr2,logdev=/dev/loop2"));
+            assert!(!extra_data_device("ext4", "rw,rtdev=/dev/loop2"));
+            assert!(!extra_data_device("xfs", "rw,attr2"));
         }
 
         #[test]
@@ -615,6 +826,10 @@ mod platform {
             for uuid in [
                 format!("LVM-{id}"),
                 "CRYPT-LUKS2-0123-name".to_string(),
+                "CRYPT-LUKS1-0123-name".to_string(),
+                "CRYPT-PLAIN-name".to_string(),
+                "CRYPT-TCRYPT-name".to_string(),
+                "CRYPT-BITLK-name".to_string(),
                 "mpath-3600508b400105e210000900000490000".to_string(),
                 "part1-mpath-3600508b400105e210000900000490000".to_string(),
             ] {
@@ -632,7 +847,18 @@ mod platform {
                 "DMRAID-isw",
                 "stratis-1-x",
                 "partial",
+                "mpath-",
+                "mpath-abc-real",
+                "part1-cow",
+                "CRYPT-",
+                "CRYPT-LUKS2-",
                 "CRYPT-x-real",
+                "CRYPT-INTEGRITY-0123-name",
+                "CRYPT-SUBDEV-0123-name",
+                "CRYPT-LUKS2-OPAL-0123-name",
+                "CRYPT-LUKS2-OPAL-name",
+                "CRYPT-TEMP-name",
+                "CRYPT-FVAULT2-name",
                 "something",
             ] {
                 assert!(!dm_passes(uuid), "{uuid:?}");
@@ -691,6 +917,9 @@ mod platform {
             sysfs.add("virtual/bcache0", &[("bcache/state", "clean")], &["sda"]);
             sysfs.add("virtual/bcache0/bcache0p1", &[("partition", "1")], &[]);
             sysfs.add("virtual/nbd0", &[], &[]);
+            sysfs.add("virtual/drbd0", &[], &[]);
+            sysfs.add("virtual/zd0", &[], &[]);
+            sysfs.add("rbd/0/rbd0", &[], &[]);
             for (name, level, degraded) in [
                 ("md1", "raid1", "0"),
                 ("md10", "raid10", "0"),
@@ -733,6 +962,9 @@ mod platform {
                 "virtual/bcache0",
                 "virtual/bcache0/bcache0p1",
                 "virtual/nbd0",
+                "virtual/drbd0",
+                "virtual/zd0",
+                "rbd/0/rbd0",
                 "virtual/md-degraded",
                 "virtual/md5",
                 "virtual/md-reshaping",
@@ -740,6 +972,54 @@ mod platform {
                 assert_eq!(sysfs.check(name), Some(false), "{name}");
             }
             assert_eq!(sysfs.check("missing"), None);
+        }
+
+        #[test]
+        fn an_lvm_volume_with_a_slave_from_its_own_group_is_refused() {
+            let sysfs = Sysfs(tempfile::tempdir().unwrap());
+            let vg_a = "a".repeat(32);
+            let vg_b = "b".repeat(32);
+            let lvm = |vg: &str, lv: char| format!("LVM-{vg}{}", lv.to_string().repeat(32));
+            sysfs.add("sda", &[], &[]);
+            // LVM raid: the top volume's slaves are its image and metadata
+            // sub-volumes from the same group.
+            sysfs.add(
+                "virtual/raid-top",
+                &[("dm/uuid", &lvm(&vg_a, '1'))],
+                &["virtual/rimage", "virtual/rmeta"],
+            );
+            sysfs.add("virtual/rimage", &[("dm/uuid", &lvm(&vg_a, '2'))], &["sda"]);
+            sysfs.add("virtual/rmeta", &[("dm/uuid", &lvm(&vg_a, '3'))], &["sda"]);
+            // A group built on an LV of another group is still plain LVM on
+            // plain LVM.
+            sysfs.add("virtual/inner", &[("dm/uuid", &lvm(&vg_b, '4'))], &["sda"]);
+            sysfs.add(
+                "virtual/outer",
+                &[("dm/uuid", &lvm(&vg_a, '5'))],
+                &["virtual/inner"],
+            );
+            assert_eq!(sysfs.check("virtual/raid-top"), Some(false));
+            assert_eq!(sysfs.check("virtual/inner"), Some(true));
+            assert_eq!(sysfs.check("virtual/outer"), Some(true));
+        }
+
+        #[test]
+        fn holes_in_a_file_show_as_sparse() {
+            let run = |logical, physical, length| Range {
+                logical,
+                physical,
+                length,
+            };
+            assert!(!has_holes(&[], 0));
+            assert!(!has_holes(&[run(0, 8, 8)], 8));
+            // An odd length rounded up to whole blocks is still full.
+            assert!(!has_holes(&[run(0, 8, 8192)], 5000));
+            // Preallocated blocks are mapped, though unwritten.
+            assert!(!has_holes(&[run(0, 8, 16384)], 16384));
+            assert!(!has_holes(&[run(4096, 104, 4096), run(0, 100, 4096)], 8192));
+            assert!(has_holes(&[run(8192, 4, 4096)], 12288));
+            assert!(has_holes(&[run(0, 8, 4096), run(8192, 16, 4096)], 12288));
+            assert!(has_holes(&[run(0, 8, 4096)], 12288));
         }
 
         #[test]
@@ -831,13 +1111,16 @@ mod platform {
         ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_OBJECT_NOT_EXTERNALLY_BACKED, HANDLE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
-        GetVolumeInformationByHandleW, FILE_APPEND_DATA, FILE_ATTRIBUTE_COMPRESSED,
-        FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_SPARSE_FILE,
-        FILE_WRITE_DATA,
+        BusTypeSpaces, GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, FILE_APPEND_DATA,
+        FILE_ATTRIBUTE_COMPRESSED, FILE_ATTRIBUTE_ENCRYPTED, FILE_ATTRIBUTE_REPARSE_POINT,
+        FILE_ATTRIBUTE_SPARSE_FILE, FILE_WRITE_DATA, IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+        VOLUME_NAME_GUID,
     };
     use windows_sys::Win32::System::Ioctl::{
-        FSCTL_GET_COMPRESSION, FSCTL_GET_EXTERNAL_BACKING, FSCTL_GET_RETRIEVAL_POINTERS,
-        STARTING_VCN_INPUT_BUFFER,
+        PropertyStandardQuery, StorageDeviceProperty, FSCTL_GET_COMPRESSION,
+        FSCTL_GET_EXTERNAL_BACKING, FSCTL_GET_RETRIEVAL_POINTERS, IOCTL_STORAGE_QUERY_PROPERTY,
+        STARTING_VCN_INPUT_BUFFER, STORAGE_DEVICE_DESCRIPTOR, STORAGE_PROPERTY_QUERY,
+        VOLUME_DISK_EXTENTS,
     };
     use windows_sys::Win32::System::SystemServices::{FILE_FILE_COMPRESSION, FILE_NAMED_STREAMS};
     use windows_sys::Win32::System::IO::{DeviceIoControl, IO_STATUS_BLOCK};
@@ -873,8 +1156,133 @@ mod platform {
         Some(VolumeFacts {
             filesystem: filesystem(&name),
             data_journaling: false,
-            unproven_layer: false,
+            unproven_layer: !backing_allows_in_place(volume_backing(file)),
         })
+    }
+
+    /// A volume is judged from its own layers only when it sits on one disk
+    /// extent and is not a Storage Spaces volume. VHD/VHDX volumes keep their
+    /// previous answer.
+    fn backing_allows_in_place(backing: Option<(i32, u32)>) -> bool {
+        matches!(backing, Some((bus, extents)) if bus != BusTypeSpaces && extents == 1)
+    }
+
+    /// The device path of the volume holding `handle`, as
+    /// `\\.\Volume{GUID}`.
+    fn volume_device(handle: BorrowedHandle) -> Option<Vec<u16>> {
+        // 32,768 UTF-16 units is the documented maximum extended path length.
+        let mut path = vec![0u16; 32_768];
+        // SAFETY: `path` is writable for its length and the handle is open.
+        let length = unsafe {
+            GetFinalPathNameByHandleW(
+                handle.as_raw_handle() as HANDLE,
+                path.as_mut_ptr(),
+                path.len() as u32,
+                VOLUME_NAME_GUID,
+            )
+        } as usize;
+        if length == 0 || length >= path.len() {
+            return None;
+        }
+        path.truncate(length);
+        // `VOLUME_NAME_GUID` returns `\\?\Volume{GUID}\...`.
+        let prefix: Vec<u16> = "\\\\?\\Volume{".encode_utf16().collect();
+        if !path.starts_with(&prefix) {
+            return None;
+        }
+        let end = path.iter().position(|&unit| unit == u16::from(b'}'))?;
+        let mut device: Vec<u16> = "\\\\.\\".encode_utf16().collect();
+        device.extend_from_slice(&path[4..=end]);
+        device.push(0);
+        Some(device)
+    }
+
+    /// The volume's device bus type and disk extent count. `None` when any
+    /// query fails.
+    fn volume_backing(file: &File) -> Option<(i32, u32)> {
+        let device = volume_device(file.as_handle())?;
+        use windows::Win32::Storage::FileSystem::{
+            CreateFileW, FILE_FLAGS_AND_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
+            FILE_SHARE_WRITE, OPEN_EXISTING,
+        };
+        // SAFETY: `device` is NUL-terminated; access 0 asks for device queries
+        // only, and sharing every mode lets other openers keep the volume.
+        let volume = match unsafe {
+            CreateFileW(
+                windows::core::PCWSTR(device.as_ptr()),
+                0,
+                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
+                None,
+                OPEN_EXISTING,
+                FILE_FLAGS_AND_ATTRIBUTES(0),
+                None,
+            )
+        } {
+            Ok(handle) => handle,
+            Err(_) => return None,
+        };
+        let raw: HANDLE = volume.0;
+        let result = device_bus_type(raw).zip(volume_disk_extents(raw));
+        // SAFETY: `volume` is an owned handle and is not used afterwards.
+        let _ = unsafe { windows::Win32::Foundation::CloseHandle(volume) };
+        result
+    }
+
+    fn device_bus_type(volume: HANDLE) -> Option<i32> {
+        let query = STORAGE_PROPERTY_QUERY {
+            PropertyId: StorageDeviceProperty,
+            QueryType: PropertyStandardQuery,
+            AdditionalParameters: [0],
+        };
+        // A storage descriptor is a few hundred bytes; a descriptor too large
+        // for this buffer fails the call and is reported as unknown.
+        let mut output = [0u64; 128];
+        let mut returned = 0u32;
+        // SAFETY: `query` is readable for its size, `output` is writable for
+        // its size and aligned, and the call is synchronous.
+        let ok = unsafe {
+            DeviceIoControl(
+                volume,
+                IOCTL_STORAGE_QUERY_PROPERTY,
+                (&query as *const STORAGE_PROPERTY_QUERY).cast(),
+                size_of::<STORAGE_PROPERTY_QUERY>() as u32,
+                output.as_mut_ptr().cast(),
+                size_of_val(&output) as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        let bus_offset = std::mem::offset_of!(STORAGE_DEVICE_DESCRIPTOR, BusType);
+        if ok == 0 || (returned as usize) < bus_offset + size_of::<i32>() {
+            return None;
+        }
+        // SAFETY: the call succeeded and reported at least through the bus
+        // type field; the read is unaligned on a byte buffer.
+        Some(unsafe {
+            std::ptr::read_unaligned((output.as_ptr() as *const u8).add(bus_offset) as *const i32)
+        })
+    }
+
+    fn volume_disk_extents(volume: HANDLE) -> Option<u32> {
+        // SAFETY: all-zero is a valid `VOLUME_DISK_EXTENTS` before the call.
+        let mut extents = unsafe { std::mem::zeroed::<VOLUME_DISK_EXTENTS>() };
+        let mut returned = 0u32;
+        // SAFETY: the output is writable and aligned for its size; the call
+        // takes no input and is synchronous.
+        let ok = unsafe {
+            DeviceIoControl(
+                volume,
+                IOCTL_VOLUME_GET_VOLUME_DISK_EXTENTS,
+                null(),
+                0,
+                (&mut extents as *mut VOLUME_DISK_EXTENTS).cast(),
+                size_of::<VOLUME_DISK_EXTENTS>() as u32,
+                &mut returned,
+                null_mut(),
+            )
+        };
+        (ok != 0 && (returned as usize) >= size_of::<VOLUME_DISK_EXTENTS>())
+            .then_some(extents.NumberOfDiskExtents)
     }
 
     /// Whether the volume says it has no named streams. A failed query is not
@@ -1124,6 +1532,20 @@ mod platform {
         }
 
         #[test]
+        fn only_single_extent_non_spaces_volumes_are_judged() {
+            use windows_sys::Win32::Storage::FileSystem::{
+                BusTypeFileBackedVirtual, BusTypeNvme, BusTypeSpaces, BusTypeVirtual,
+            };
+            assert!(backing_allows_in_place(Some((BusTypeNvme, 1))));
+            assert!(backing_allows_in_place(Some((BusTypeVirtual, 1))));
+            assert!(backing_allows_in_place(Some((BusTypeFileBackedVirtual, 1))));
+            assert!(!backing_allows_in_place(Some((BusTypeSpaces, 1))));
+            assert!(!backing_allows_in_place(Some((BusTypeNvme, 2))));
+            assert!(!backing_allows_in_place(Some((BusTypeNvme, 0))));
+            assert!(!backing_allows_in_place(None));
+        }
+
+        #[test]
         fn reads_runs_of_clusters_from_the_retrieval_pointers() {
             // Two extents from VCN 0: clusters 100..104, then a hole up to 10.
             let buffer = [2, 0, 4, 100, 10, u64::MAX];
@@ -1329,10 +1751,52 @@ mod tests {
         }
     }
 
-    /// `record` then `compare`, on an allowlisted volume.
+    /// `record` then `compare`, on an allowlisted volume that stays one.
     fn answer(before: Option<FileFacts>, after: Option<FileFacts>) -> OverwriteExpectation {
         let recorded = record(OverwriteExpectation::InPlace, Backing(None), || before);
-        compare(recorded, || after)
+        compare(recorded, OverwriteExpectation::InPlace, || after)
+    }
+
+    #[test]
+    fn a_backing_answer_is_kept_only_for_the_same_file() {
+        assert_eq!(backing_if_same(None, Some(true)).0, None);
+        assert_eq!(
+            backing_if_same(Some(Reason::Compressed), Some(true)).0,
+            Some(Reason::Compressed)
+        );
+        for same in [Some(false), None] {
+            assert_eq!(
+                backing_if_same(None, same).0,
+                Some(Reason::AllocationUnknown),
+                "{same:?}"
+            );
+            assert_eq!(
+                backing_if_same(Some(Reason::Compressed), same).0,
+                Some(Reason::AllocationUnknown),
+                "{same:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn a_volume_that_changes_during_the_run_is_never_in_place() {
+        let ranges = [run(0, 100, 8)];
+        let recorded = record(OverwriteExpectation::InPlace, Backing(None), || {
+            Some(facts_at(&ranges))
+        });
+        assert_eq!(
+            compare(recorded, not_in_place(Reason::FilesystemUnknown), || Some(
+                facts_at(&ranges)
+            )),
+            not_in_place(Reason::FilesystemUnknown)
+        );
+        let recorded = record(OverwriteExpectation::InPlace, Backing(None), || None);
+        assert_eq!(
+            compare(recorded, OverwriteExpectation::InPlace, || {
+                Some(facts_at(&ranges))
+            }),
+            not_in_place(Reason::AllocationUnknown)
+        );
     }
 
     #[test]
@@ -1400,7 +1864,9 @@ mod tests {
             || Some(plain_file()),
         );
         assert_eq!(
-            compare(externally_backed, || Some(plain_file())),
+            compare(externally_backed, OverwriteExpectation::InPlace, || Some(
+                plain_file()
+            )),
             not_in_place(Reason::Compressed)
         );
         // The volume's reason comes first.
@@ -1434,12 +1900,15 @@ mod real_disk_tests {
         File::options().read(true).write(true).open(path).unwrap()
     }
 
+    fn open_with_check(path: &Path) -> OpenedForWrite {
+        let read_only = File::open(path).unwrap();
+        open_for_overwrite(&read_only, || Ok::<_, std::io::Error>(open_rw(path))).unwrap()
+    }
+
     /// The whole call order: inspect without write access, open for writing,
     /// record, overwrite in place, sync, compare.
     fn overwrite_and_answer(path: &Path) -> OverwriteExpectation {
-        let backing = inspect_backing(&File::open(path).unwrap());
-        let mut file = open_rw(path);
-        let before = record_before_write(&file, backing);
+        let (mut file, before) = open_with_check(path).into_parts();
         let len = file.metadata().unwrap().len() as usize;
         file.seek(SeekFrom::Start(0)).unwrap();
         file.write_all(&vec![0xA5; len]).unwrap();
@@ -1466,6 +1935,100 @@ mod real_disk_tests {
         };
         assert_eq!(volume_expectation(&File::open(&path).unwrap()), expected);
         assert_eq!(overwrite_and_answer(&path), expected);
+    }
+
+    /// A backing answer belongs to the handle it was taken from; once the
+    /// opener returns another file it must not pass for that file.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn a_backing_from_another_file_is_not_used() {
+        crate::test_support::require_disposable();
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        create(&first, 1024 * 1024);
+        create(&second, 1024 * 1024);
+        let read_only = File::open(&first).unwrap();
+        let opened =
+            open_for_overwrite(&read_only, || Ok::<_, std::io::Error>(open_rw(&second))).unwrap();
+        assert_eq!(opened.before.0, Err(RecoverableReason::AllocationUnknown));
+    }
+
+    /// The volume is asked again after the sync: a volume that does not allow
+    /// in-place writes cannot pass on the answer taken before the write.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn after_sync_rechecks_the_volume() {
+        crate::test_support::require_disposable();
+        // tmpfs is not on the allowlist, while a recorded empty file has no
+        // extents to compare.
+        let dir = tempfile::tempdir_in("/dev/shm").unwrap();
+        let path = dir.path().join("target");
+        create(&path, 0);
+        let recorded = BeforeWrite(Ok(Vec::new()));
+        assert_eq!(
+            recorded.after_sync(&File::open(&path).unwrap()),
+            OverwriteExpectation::NotInPlace(RecoverableReason::FilesystemUnknown)
+        );
+    }
+
+    /// A file that was sparse before the overwrite keeps the Sparse reason,
+    /// including a gap at the end. Dense, odd-length, preallocated and empty
+    /// files stay in place.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn sparse_files_report_sparse_and_dense_ones_stay_in_place() {
+        crate::test_support::require_disposable();
+        let dir = tempfile::tempdir().unwrap();
+        let sparse_end = dir.path().join("sparse-end");
+        let sparse_middle = dir.path().join("sparse-middle");
+        let dense = dir.path().join("dense");
+        let odd = dir.path().join("odd");
+        let preallocated = dir.path().join("preallocated");
+        let empty = dir.path().join("empty");
+
+        create(&sparse_end, 4096);
+        File::options()
+            .write(true)
+            .open(&sparse_end)
+            .unwrap()
+            .set_len(12288)
+            .unwrap();
+        let mut middle = File::create_new(&sparse_middle).unwrap();
+        middle.write_all(&vec![0x5A; 4096]).unwrap();
+        middle.seek(SeekFrom::Start(8192)).unwrap();
+        middle.write_all(&vec![0x5A; 4096]).unwrap();
+        middle.sync_all().unwrap();
+        drop(middle);
+        create(&dense, 8192);
+        create(&odd, 5000);
+        let preallocated_file = File::create_new(&preallocated).unwrap();
+        rustix::fs::fallocate(
+            &preallocated_file,
+            rustix::fs::FallocateFlags::empty(),
+            0,
+            16384,
+        )
+        .unwrap();
+        preallocated_file.sync_all().unwrap();
+        drop(preallocated_file);
+        create(&empty, 0);
+
+        for path in [&sparse_end, &sparse_middle] {
+            assert_eq!(
+                overwrite_and_answer(path),
+                OverwriteExpectation::NotInPlace(RecoverableReason::Sparse),
+                "{}",
+                path.display()
+            );
+        }
+        for path in [&dense, &odd, &preallocated, &empty] {
+            assert_eq!(
+                overwrite_and_answer(path),
+                OverwriteExpectation::InPlace,
+                "{}",
+                path.display()
+            );
+        }
     }
 
     #[cfg(windows)]
@@ -1500,8 +2063,8 @@ mod real_disk_tests {
             OverwriteExpectation::NotInPlace(reason)
         }
 
-        fn backing_of(path: &Path) -> Backing {
-            inspect_backing(&File::open(path).unwrap())
+        fn before_of(path: &Path) -> BeforeWrite {
+            open_with_check(path).into_parts().1
         }
 
         #[test]
@@ -1544,25 +2107,25 @@ mod real_disk_tests {
                 .unwrap();
             assert!(compact.status.success(), "{compact:?}");
 
-            let backing = backing_of(&path);
-            assert_eq!(backing.0, Some(RecoverableReason::Compressed));
             assert_eq!(
                 overwrite_and_answer(&path),
                 not_in_place(RecoverableReason::Compressed)
             );
             // Why the check must come first: after the open for writing the
             // file no longer shows that it was compressed.
-            assert_eq!(backing_of(&path).0, None);
+            let (_, before) = open_with_check(&path).into_parts();
+            assert!(before.0.is_ok(), "{before:?}");
         }
 
         #[test]
         fn a_handle_with_write_access_cannot_answer_for_the_backing() {
             let (_dir, path) = plain(1024 * 1024);
-            assert_eq!(backing_of(&path).0, None);
-            assert_eq!(
-                inspect_backing(&open_rw(&path)).0,
-                Some(RecoverableReason::AllocationUnknown)
-            );
+            assert!(before_of(&path).0.is_ok());
+            let write_handle = open_rw(&path);
+            let opened =
+                open_for_overwrite(&write_handle, || Ok::<_, std::io::Error>(open_rw(&path)))
+                    .unwrap();
+            assert_eq!(opened.before.0, Err(RecoverableReason::AllocationUnknown));
         }
     }
 
@@ -1612,6 +2175,7 @@ mod real_disk_tests {
             file.seek(SeekFrom::Start(100)).unwrap();
             file.write_all(b"X").unwrap();
             file.sync_all().unwrap();
+            drop(file);
             std::fs::remove_file(&clone).unwrap();
             File::open(&dir).unwrap().sync_all().unwrap();
 
@@ -1619,17 +2183,25 @@ mod real_disk_tests {
             // in the background, so give it a moment: 30 s is a generous limit
             // for work that takes milliseconds.
             let mut attempts = 0;
-            let before = loop {
-                let backing = inspect_backing(&File::open(&original).unwrap());
-                let before = record_before_write(&file, backing);
-                if before.0.is_ok() || attempts == 300 {
-                    break before;
+            let opened = loop {
+                let read_only = File::open(&original).unwrap();
+                let opened =
+                    open_for_overwrite(&read_only, || Ok::<_, std::io::Error>(open_rw(&original)))
+                        .unwrap();
+                drop(read_only);
+                if opened.before.0.is_ok() || attempts == 300 {
+                    break opened;
                 }
                 attempts += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             };
-            assert!(before.0.is_ok(), "after {attempts} waits: {before:?}");
+            assert!(
+                opened.before.0.is_ok(),
+                "after {attempts} waits: {:?}",
+                opened.before
+            );
             println!("shared flag gone after {attempts} waits");
+            let (mut file, before) = opened.into_parts();
             file.seek(SeekFrom::Start(0)).unwrap();
             file.write_all(&vec![0xA5; 64 * 1024]).unwrap();
             file.sync_all().unwrap();
@@ -1651,7 +2223,7 @@ mod real_disk_tests {
         #[test]
         #[ignore = "needs scripts/storage-images.sh"]
         fn images_that_cannot_be_judged_are_unknown() {
-            for name in ["on-xfs", "deleted-image"] {
+            for name in ["on-xfs", "deleted-image", "xfs-rt"] {
                 assert_eq!(answer_on(name), UNKNOWN, "{name}");
             }
             assert_eq!(
@@ -1667,7 +2239,7 @@ mod real_disk_tests {
                 assert_eq!(answer_on(name), IN_PLACE, "{name}");
             }
             // lv-cache last: WSL cannot prepare it.
-            for name in ["lv-thin", "lv-origin", "md-raid5", "lv-cache"] {
+            for name in ["lv-thin", "lv-origin", "lv-raid1", "md-raid5", "lv-cache"] {
                 assert_eq!(answer_on(name), UNKNOWN, "{name}");
             }
         }

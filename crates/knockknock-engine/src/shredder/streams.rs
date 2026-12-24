@@ -36,9 +36,9 @@ const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// overwritten or fails its write check is an error; the other streams are
 /// still overwritten first. The main stream is not touched.
 ///
-/// The caller refuses network targets, and calls `storage::inspect_backing`
-/// on the file before this: opening a stream for writing may change how the
-/// file is stored.
+/// The caller refuses network targets, and inspects the main file through
+/// `storage::open_for_overwrite` before this: opening the file or a stream
+/// for writing may change how the file is stored.
 pub fn overwrite_named_streams(
     node: BorrowedHandle,
     policy: DeletionPolicy,
