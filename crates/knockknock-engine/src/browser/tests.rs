@@ -225,9 +225,9 @@ mod lock_state {
     }
 
     #[test]
-    fn chromium_lock_of_a_local_process_that_is_not_the_browser_is_stale() {
+    fn chromium_lock_of_a_living_process_that_is_not_recognized_is_unknown() {
         let target = format!("{}-{}", host(), std::process::id());
-        assert_eq!(chromium_with_lock("Default", &target), Closed);
+        assert_eq!(chromium_with_lock("Default", &target), Unknown);
     }
 
     #[test]

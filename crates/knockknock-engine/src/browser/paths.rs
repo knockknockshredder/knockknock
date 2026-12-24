@@ -342,8 +342,8 @@ fn host_name() -> Vec<u8> {
 }
 
 /// Chromium's `SingletonLock` links to `<host>-<pid>` and stays behind after a
-/// crash. It is stale only if it was written here and that process is gone or
-/// is no longer this browser.
+/// crash. It is stale only if it was written here and that process is
+/// gone. A living process that is not recognized may be a renamed browser.
 #[cfg(unix)]
 fn singleton_lock_state(browser_id: &str, lock: &Path) -> BrowserRunningStatus {
     let metadata = match std::fs::symlink_metadata(lock) {
@@ -388,7 +388,8 @@ fn singleton_lock_state(browser_id: &str, lock: &Path) -> BrowserRunningStatus {
             if name.is_some_and(|name| process::executable_names(browser_id).contains(&name)) {
                 BrowserRunningStatus::Running
             } else {
-                BrowserRunningStatus::Closed
+                // A reused PID or a renamed browser: nothing tells them apart.
+                BrowserRunningStatus::Unknown
             }
         }
     }
