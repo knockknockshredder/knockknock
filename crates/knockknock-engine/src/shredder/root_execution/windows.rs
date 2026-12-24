@@ -22,9 +22,9 @@ use windows_sys::Win32::Foundation::{
 use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FlushFileBuffers,
     GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
-    GetVolumeInformationByHandleW, ReOpenFile, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    GetVolumeInformationByHandleW, SetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
+    FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_DISPOSITION_INFO, FILE_INFO_BY_HANDLE_CLASS,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -47,8 +47,6 @@ const FILE_DELETE_CHILD: u32 = 0x0040;
 const DELETE: u32 = 0x0001_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
-const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
 const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
@@ -108,34 +106,32 @@ impl HandleTable {
     }
 
     /// Replace an attributes-only handle with a destructive one of the same
-    /// object. `ReOpenFile` resolves no name, so nothing can be swapped in.
+    /// object. `ReOpenFile` is denied write access on directories, so the name
+    /// is opened again under the held parent. The old handle stays open until
+    /// the identity has matched, so that identity cannot have been reused.
     fn upgrade(&mut self, id: u64) -> Result<(), ShredError> {
         let entry = self.verified(id)?;
         if entry.upgraded {
             return Ok(());
         }
-        // SAFETY: the source handle is owned by the table for the whole call.
-        let handle = unsafe {
-            ReOpenFile(
-                entry.handle.as_raw_handle() as HANDLE,
-                access(OpenRole::Destructive),
-                FILE_SHARE_READ_VALUE | FILE_SHARE_WRITE_VALUE | FILE_SHARE_DELETE_VALUE,
-                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
-            )
-        };
-        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
-            return Err(io_error(
-                "open verified object for writing",
-                std::io::Error::last_os_error(),
+        let parent_id = entry.parent_id.ok_or_else(|| {
+            ShredError::ValidationFailed("secure Windows handle has no parent".to_string())
+        })?;
+        let opened = open_relative(
+            self.directory(parent_id)?.handle.as_raw_handle(),
+            &entry.name,
+            OpenRole::Destructive,
+        )?;
+        if opened.identity != entry.identity {
+            return Err(ShredError::refused(
+                FailureReason::Changed,
+                "object changed before it was opened for writing",
             ));
         }
-        // SAFETY: ReOpenFile returned a new handle owned exactly once.
-        let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
-        verify_entry_identity(entry, handle.as_raw_handle())?;
         let entry = self.entries.get_mut(&id).ok_or_else(|| {
             ShredError::ValidationFailed("secure Windows handle disappeared".to_string())
         })?;
-        entry.handle = handle;
+        entry.handle = opened.handle;
         entry.upgraded = true;
         Ok(())
     }
