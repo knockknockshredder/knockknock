@@ -326,6 +326,29 @@ fn a_held_lock_without_a_recognised_process_is_unknown() {
     assert!(machine.is_running(holder), "it must not be ended");
 }
 
+/// The process that started a browser may not have collected its exit yet.
+#[cfg(unix)]
+#[test]
+fn a_lock_of_an_exited_process_that_is_not_reaped_is_stale() {
+    require_disposable();
+    let profile = tempfile::tempdir().expect("temporary directory");
+    let mut child = Command::new("true").spawn().expect("start process");
+    let target = format!(
+        "{}-{}",
+        rustix::system::uname().nodename().to_string_lossy(),
+        child.id()
+    );
+    std::os::unix::fs::symlink(target, profile.path().join("SingletonLock"))
+        .expect("create lock link");
+    let chrome = browser_by_id("chrome").expect("Chrome configuration");
+
+    wait_until("the exited process no longer holds the lock", || {
+        chrome.running_state(profile.path()) == BrowserRunningStatus::Closed
+    });
+
+    child.wait().expect("reap process");
+}
+
 /// Ends a browser the test started if the test fails.
 struct Launched(Child);
 
@@ -441,7 +464,9 @@ fn close_launched(id: &str, program: &Path, base: &Path, run: usize) {
     .expect("report");
     assert!(
         matches!(result, CloseResult::Closed | CloseResult::Forced),
-        "{id}: {result:?}"
+        "{id}: {result:?}, locks {:?}, SingletonLock {:?}",
+        browser.running_state(&profile),
+        std::fs::read_link(base.join("SingletonLock"))
     );
     assert_eq!(
         browser.running_state(&profile),

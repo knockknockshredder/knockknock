@@ -29,7 +29,8 @@ fn info(pid: i32) -> Option<libc::proc_bsdinfo> {
         libc::proc_pidinfo(
             pid,
             libc::PROC_PIDTBSDINFO,
-            0,
+            // Without this an exited, unreaped process is reported as missing.
+            1,
             std::ptr::from_mut(&mut info).cast(),
             size,
         )
