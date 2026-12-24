@@ -3,7 +3,14 @@ import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { DeletionMethodSelector } from "./DeletionMethodSelector";
-import type { DeletionMethod, DetectedBrowser, DriveInfo, ShredFile } from "@/types";
+import type {
+  DeletionMethod,
+  DetectedBrowser,
+  DriveInfo,
+  RootResultDto,
+  RootStatus,
+  ShredFile,
+} from "@/types";
 
 const { invokeMock, contextMock, browserState } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -49,6 +56,33 @@ function pendingFile(path: string, id = "1"): ShredFile {
     kind: "file",
     is_shortcut: false,
     shortcut_target: null,
+  };
+}
+
+function resultFile(path: string, id: string, status: RootStatus): ShredFile {
+  const root_result: RootResultDto = {
+    target_id: id,
+    requested_path: path,
+    kind: "file",
+    status,
+    root_removed: status === "overwritten" || status === "may_be_recoverable",
+    files_overwritten: 0,
+    files_may_be_recoverable: 0,
+    files_failed: 0,
+    files_not_started: 0,
+    directories_removed: 0,
+    links_removed: 0,
+    bytes_overwritten: 0,
+    write_check: "not_run",
+    recoverable_reasons: [],
+    failures: [],
+    on_ssd: false,
+  };
+  const finished = status === "overwritten" || status === "may_be_recoverable";
+  return {
+    ...pendingFile(path, id),
+    status: finished ? "done" : "error",
+    root_result,
   };
 }
 
@@ -283,5 +317,31 @@ describe("DeletionMethodSelector", () => {
 
     await user.click(screen.getByRole("button", { name: /Automatic/ }));
     expect(contextMock.setDeletionMethod).toHaveBeenCalledWith("automatic");
+  });
+
+  it("classifies failed and not started targets but not finished or blocked ones", async () => {
+    contextMock.files = [
+      pendingFile("C:\\pending.txt", "1"),
+      resultFile("C:\\failed.txt", "2", "failed"),
+      resultFile("C:\\not-started.txt", "3", "not_started"),
+      resultFile("C:\\done.txt", "4", "overwritten"),
+      {
+        ...pendingFile("C:\\blocked.txt", "5"),
+        status: "error",
+        error: "blocked",
+      },
+    ];
+
+    render(<DeletionMethodSelector />);
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("get_all_drive_info", {
+        paths: [
+          "C:\\pending.txt",
+          "C:\\failed.txt",
+          "C:\\not-started.txt",
+        ],
+      })
+    );
   });
 });

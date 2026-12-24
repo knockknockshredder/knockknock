@@ -183,7 +183,6 @@ describe("FileListItem", () => {
       <FileListItem
         file={resultFile("failed", { failures: [failure] }, {
           name: "a.txt",
-          error: "failed: permission_denied: open for writing: refused",
         })}
       />
     );
@@ -260,7 +259,7 @@ describe("FileListItem", () => {
             files_not_started: 3,
             directories_removed: 4,
             links_removed: 5,
-            bytes_overwritten: 4096,
+            bytes_overwritten: 2097152,
             write_check: "passed_cached",
             recoverable_reasons: [
               { reason: "filesystem_not_in_place", count: 1 },
@@ -288,7 +287,7 @@ describe("FileListItem", () => {
       "Files not started: 3",
       "Folders removed: 4",
       "Links removed: 5",
-      "Bytes overwritten: 4096",
+      "Bytes overwritten: 2.0 MB",
     ]) {
       expect(within(details).getByText(line)).toBeInTheDocument();
     }
@@ -466,23 +465,97 @@ describe("FileListItem", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("shows a save error in the details instead of the main row", async () => {
+  it("omits zero counts and formats bytes like the row", async () => {
     const user = userEvent.setup();
+    const size = 2684354560;
+    const { unmount } = render(
+      <FileListItem
+        file={resultFile(
+          "overwritten",
+          {
+            files_overwritten: 1,
+            files_may_be_recoverable: 0,
+            files_failed: 0,
+            files_not_started: 0,
+            directories_removed: 2,
+            links_removed: 0,
+            bytes_overwritten: size,
+          },
+          { size }
+        )}
+      />
+    );
+    expect(screen.getByText("2.50 GB")).toBeInTheDocument();
+    await user.click(detailsButton());
+    const details = screen.getByRole("region", {
+      name: "Details for a.txt",
+    });
+    expect(within(details).getByText("Files overwritten: 1")).toBeInTheDocument();
+    expect(within(details).getByText("Folders removed: 2")).toBeInTheDocument();
+    expect(
+      within(details).getByText("Bytes overwritten: 2.50 GB")
+    ).toBeInTheDocument();
+    for (const hidden of [
+      /Files may be recoverable/,
+      /Files failed:/,
+      /Files not started:/,
+      /Links removed/,
+    ]) {
+      expect(within(details).queryByText(hidden)).not.toBeInTheDocument();
+    }
+    unmount();
+
     render(
       <FileListItem
-        file={resultFile("may_be_recoverable", {}, {
-          status: "error",
-          error: "Deleted but vault save failed: boom",
+        file={resultFile("overwritten", {
+          files_overwritten: 0,
+          files_may_be_recoverable: 0,
+          files_failed: 0,
+          files_not_started: 0,
+          directories_removed: 0,
+          links_removed: 0,
+          bytes_overwritten: 0,
         })}
+      />
+    );
+    await user.click(detailsButton());
+    expect(
+      screen.queryByRole("list", { name: "Counts" })
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows a save error in the row without hiding the result icon and clears it when resolved", async () => {
+    const user = userEvent.setup();
+    const saveError = "Deleted but vault save failed: boom";
+    const { unmount } = render(
+      <FileListItem
+        file={resultFile("overwritten", {}, { status: "error", error: saveError })}
       />
     );
 
     expect(
-      screen.queryByText("Deleted but vault save failed: boom")
-    ).not.toBeInTheDocument();
-    await user.click(detailsButton("a.txt", "may_be_recoverable"));
+      screen.getByRole("img", { name: "Overwritten" })
+    ).toBeInTheDocument();
+    expect(screen.getByText("Saved list was not updated")).toBeInTheDocument();
+    expect(screen.queryByText(saveError)).not.toBeInTheDocument();
+    expect(screen.queryByRole("region", { name: "Details for a.txt" })).not.toBeInTheDocument();
+
+    await user.click(
+      screen.getByRole("button", {
+        name: "Overwritten details for a.txt, saved list was not updated",
+      })
+    );
+    expect(screen.getByText(saveError)).toBeInTheDocument();
+    unmount();
+
+    render(
+      <FileListItem
+        file={resultFile("overwritten", {}, { status: "done" })}
+      />
+    );
+    expect(screen.queryByText("Saved list was not updated")).not.toBeInTheDocument();
     expect(
-      screen.getByText("Deleted but vault save failed: boom")
+      screen.getByRole("img", { name: "Overwritten" })
     ).toBeInTheDocument();
   });
 

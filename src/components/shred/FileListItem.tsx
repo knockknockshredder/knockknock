@@ -17,6 +17,7 @@ import {
   ROOT_STATUS_COPY,
   WRITE_CHECK_OUTCOME_COPY,
 } from "@/lib/outcome-copy";
+import { isVaultSaveError } from "@/lib/vault-errors";
 import type { ShredFile } from "@/types";
 import { ElevationPrompt } from "@/components/settings/ElevationPrompt";
 
@@ -122,10 +123,59 @@ function StatusIcon({ file }: { file: ShredFile }) {
   }
 }
 
+function formatBytes(bytes: number): string {
+  return bytes > 1073741824
+    ? `${(bytes / 1073741824).toFixed(2)} GB`
+    : `${(bytes / 1048576).toFixed(1)} MB`;
+}
+
 function OutcomeDetails({ id, file }: { id: string; file: ShredFile }) {
   const result = file.root_result;
   if (!result) return null;
   const showSsdNote = result.status === "overwritten" && result.on_ssd;
+  const visibleCounts: Array<{ label: string; value: string }> = [];
+  if (result.files_overwritten > 0) {
+    visibleCounts.push({
+      label: "Files overwritten",
+      value: String(result.files_overwritten),
+    });
+  }
+  if (result.files_may_be_recoverable > 0) {
+    visibleCounts.push({
+      label: "Files may be recoverable",
+      value: String(result.files_may_be_recoverable),
+    });
+  }
+  if (result.files_failed > 0) {
+    visibleCounts.push({
+      label: "Files failed",
+      value: String(result.files_failed),
+    });
+  }
+  if (result.files_not_started > 0) {
+    visibleCounts.push({
+      label: "Files not started",
+      value: String(result.files_not_started),
+    });
+  }
+  if (result.directories_removed > 0) {
+    visibleCounts.push({
+      label: "Folders removed",
+      value: String(result.directories_removed),
+    });
+  }
+  if (result.links_removed > 0) {
+    visibleCounts.push({
+      label: "Links removed",
+      value: String(result.links_removed),
+    });
+  }
+  if (result.bytes_overwritten > 0) {
+    visibleCounts.push({
+      label: "Bytes overwritten",
+      value: formatBytes(result.bytes_overwritten),
+    });
+  }
   return (
     <div
       id={id}
@@ -140,15 +190,13 @@ function OutcomeDetails({ id, file }: { id: string; file: ShredFile }) {
       <p className="text-muted-foreground">
         {WRITE_CHECK_OUTCOME_COPY[result.write_check]}
       </p>
-      <ul aria-label="Counts" className="mt-1 text-muted-foreground">
-        <li>Files overwritten: {result.files_overwritten}</li>
-        <li>Files may be recoverable: {result.files_may_be_recoverable}</li>
-        <li>Files failed: {result.files_failed}</li>
-        <li>Files not started: {result.files_not_started}</li>
-        <li>Folders removed: {result.directories_removed}</li>
-        <li>Links removed: {result.links_removed}</li>
-        <li>Bytes overwritten: {result.bytes_overwritten}</li>
-      </ul>
+      {visibleCounts.length > 0 && (
+        <ul aria-label="Counts" className="mt-1 text-muted-foreground">
+          {visibleCounts.map((count) => (
+            <li key={count.label}>{`${count.label}: ${count.value}`}</li>
+          ))}
+        </ul>
+      )}
       {result.recoverable_reasons.length > 0 && (
         <ul aria-label="Reasons" className="mt-1 text-muted-foreground">
           {result.recoverable_reasons.map((entry) => (
@@ -205,6 +253,15 @@ export function FileListItem({ file }: { file: ShredFile }) {
   const showElevation =
     result?.status === "failed" && permissionDeniedFailure !== undefined;
   const canRemove = file.status !== "shredding";
+  const saveErrorLine =
+    result && isVaultSaveError(file.error)
+      ? "Saved list was not updated"
+      : null;
+  const detailsLabel = result
+    ? `${ROOT_STATUS_COPY[result.status]} details for ${file.name}${
+        saveErrorLine ? `, ${saveErrorLine.toLowerCase()}` : ""
+      }`
+    : undefined;
 
   const content = (
     <>
@@ -241,16 +298,17 @@ export function FileListItem({ file }: { file: ShredFile }) {
             </span>
           ) : (
             <span className="font-mono text-xs text-muted-foreground">
-              {file.size > 0
-                ? file.size > 1073741824
-                  ? `${(file.size / 1073741824).toFixed(2)} GB`
-                  : `${(file.size / 1048576).toFixed(1)} MB`
-                : "—"}
+              {file.size > 0 ? formatBytes(file.size) : "—"}
             </span>
           )}
           {file.status === "error" && !hasExecutionResult && file.error && (
             <span className="truncate text-xs font-medium text-red-500">
               {file.error}
+            </span>
+          )}
+          {saveErrorLine && (
+            <span className="truncate text-xs font-medium text-red-500">
+              {saveErrorLine}
             </span>
           )}
         </span>
@@ -267,7 +325,7 @@ export function FileListItem({ file }: { file: ShredFile }) {
             onClick={() => setDetailsOpen((open) => !open)}
             aria-expanded={detailsOpen}
             aria-controls={detailsId}
-            aria-label={`${ROOT_STATUS_COPY[result.status]} details for ${file.name}`}
+            aria-label={detailsLabel}
             className="flex min-w-0 flex-1 items-center gap-3 text-left"
           >
             {content}

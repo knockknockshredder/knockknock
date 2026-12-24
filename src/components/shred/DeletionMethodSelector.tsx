@@ -11,6 +11,7 @@ import {
 import { useShred } from "@/contexts/ShredContext";
 import { useBrowser } from "@/contexts/BrowserContext";
 import { cn } from "@/lib/utils";
+import { isNextRunTarget } from "@/lib/shred-targets";
 import type { DeletionMethod, DriveInfo } from "@/types";
 
 const METHOD_OPTIONS: ReadonlyArray<{
@@ -62,7 +63,7 @@ export function DeletionMethodSelector() {
   } | null>(null);
 
   const pendingFiles = useMemo(
-    () => files.filter((file) => file.status === "pending"),
+    () => files.filter(isNextRunTarget),
     [files]
   );
 

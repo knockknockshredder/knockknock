@@ -684,7 +684,233 @@ describe("typed execution results", () => {
       "C:\\d.txt",
       "C:\\e.txt",
     ]);
-    expect(latest.buildExecuteRootsRequest().roots).toEqual([]);
+    expect(
+      latest.buildExecuteRootsRequest().roots.map((root) => root.path)
+    ).toEqual(["C:\\c.txt", "C:\\d.txt", "C:\\e.txt"]);
+  });
+
+  it("builds the next run from pending, failed and not started targets only", async () => {
+    renderContext();
+    const paths = [
+      "C:\\pending.txt",
+      "C:\\failed.txt",
+      "C:\\not-started.txt",
+      "C:\\overwritten.txt",
+      "C:\\recoverable.txt",
+      "C:\\blocked.txt",
+    ];
+    configureLoadedVault(
+      "v2",
+      paths.map((path) =>
+        target(path, path === "C:\\failed.txt" ? "directory" : "file")
+      ),
+      [
+        metadata("C:\\pending.txt", "file", "ready"),
+        metadata("C:\\failed.txt", "directory", "ready"),
+        metadata("C:\\not-started.txt", "file", "ready"),
+        metadata("C:\\overwritten.txt", "file", "ready"),
+        metadata("C:\\recoverable.txt", "file", "ready"),
+        metadata("C:\\blocked.txt", "file", "blocked"),
+      ]
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const files = latest.files;
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(files, "C:\\failed.txt", "failed", false),
+        resultFor(files, "C:\\not-started.txt", "not_started", false),
+        resultFor(files, "C:\\overwritten.txt", "overwritten", true),
+        resultFor(files, "C:\\recoverable.txt", "may_be_recoverable", true),
+      ]);
+    });
+
+    const request = latest.buildExecuteRootsRequest();
+    expect(request.roots.map((root) => root.path)).toEqual([
+      "C:\\pending.txt",
+      "C:\\failed.txt",
+      "C:\\not-started.txt",
+    ]);
+    expect(
+      request.roots.find((root) => root.path === "C:\\failed.txt")?.kind
+    ).toBe("directory");
+    expect(
+      request.roots.find((root) => root.path === "C:\\pending.txt")?.target_id
+    ).toBe(files.find((file) => file.path === "C:\\pending.txt")?.id);
+  });
+
+  it("replaces items with a result when the same path is added again", async () => {
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    await act(async () => {
+      latest.addFiles([
+        readyFile("C:\\item.txt"),
+        readyFile("C:\\failed.txt"),
+      ]);
+    });
+    const files = latest.files;
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(files, "C:\\item.txt", "overwritten", true),
+        resultFor(files, "C:\\failed.txt", "failed", false),
+      ]);
+    });
+    const oldItem = latest.files.find((file) => file.path === "C:\\item.txt")!;
+    const oldFailed = latest.files.find(
+      (file) => file.path === "C:\\failed.txt"
+    )!;
+
+    await act(async () => {
+      latest.addFiles([
+        {
+          path: "C:\\item.txt",
+          name: "item.txt",
+          size: 2,
+          kind: "directory",
+          is_shortcut: false,
+          shortcut_target: null,
+        },
+        {
+          path: "C:\\failed.txt",
+          name: "failed.txt",
+          size: 3,
+          kind: "directory",
+          is_shortcut: false,
+          shortcut_target: null,
+        },
+      ]);
+    });
+
+    expect(latest.files).toHaveLength(2);
+    const newItem = latest.files.find((file) => file.path === "C:\\item.txt")!;
+    expect(newItem.id).not.toBe(oldItem.id);
+    expect(newItem.kind).toBe("directory");
+    expect(newItem.status).toBe("pending");
+    expect(newItem.root_result).toBeUndefined();
+    const newFailed = latest.files.find(
+      (file) => file.path === "C:\\failed.txt"
+    )!;
+    expect(newFailed.id).not.toBe(oldFailed.id);
+    expect(newFailed.kind).toBe("directory");
+    expect(newFailed.root_result).toBeUndefined();
+    expect(
+      latest.buildExecuteRootsRequest().roots.map((root) => [root.path, root.kind])
+    ).toEqual([
+      ["C:\\item.txt", "directory"],
+      ["C:\\failed.txt", "directory"],
+    ]);
+    await waitFor(() => {
+      const last = saveCalls()[saveCalls().length - 1];
+      expect(last?.targets).toEqual([
+        target("C:\\item.txt", "directory"),
+        target("C:\\failed.txt", "directory"),
+      ]);
+    });
+  });
+
+  it("skips duplicates for pending and blocked items", async () => {
+    renderContext();
+    configureLoadedVault(
+      "v2",
+      [target("C:\\pending.txt"), target("C:\\blocked.txt")],
+      [
+        metadata("C:\\pending.txt", "file", "ready"),
+        metadata("C:\\blocked.txt", "file", "blocked"),
+      ]
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const before = latest.files;
+    expect(before.map((file) => file.status)).toEqual(["pending", "error"]);
+
+    await act(async () => {
+      latest.addFiles([
+        {
+          path: "C:\\pending.txt",
+          name: "pending.txt",
+          size: 9,
+          kind: "directory",
+          is_shortcut: false,
+          shortcut_target: null,
+        },
+        {
+          path: "C:\\blocked.txt",
+          name: "blocked.txt",
+          size: 9,
+          kind: "directory",
+          is_shortcut: false,
+          shortcut_target: null,
+        },
+        readyFile("C:\\new.txt"),
+        readyFile("C:\\new.txt"),
+      ]);
+    });
+
+    expect(latest.files).toHaveLength(3);
+    expect(
+      latest.files.find((file) => file.path === "C:\\pending.txt")?.id
+    ).toBe(before[0].id);
+    expect(
+      latest.files.find((file) => file.path === "C:\\pending.txt")?.kind
+    ).toBe("file");
+    expect(
+      latest.files.find((file) => file.path === "C:\\blocked.txt")?.id
+    ).toBe(before[1].id);
+    expect(
+      latest.files.find((file) => file.path === "C:\\blocked.txt")?.kind
+    ).toBe("file");
+    expect(
+      latest.files.filter((file) => file.path === "C:\\new.txt")
+    ).toHaveLength(1);
+  });
+
+  it("clears a failed-save message after the next successful save", async () => {
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    await act(async () => {
+      latest.addFiles([readyFile("C:\\a.txt")]);
+    });
+    await waitFor(() => expect(saveCalls().length).toBeGreaterThanOrEqual(1));
+
+    let failSaves = true;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "save_vault") {
+        return failSaves
+          ? Promise.reject(new Error("disk full"))
+          : Promise.resolve(undefined);
+      }
+      return Promise.resolve(undefined);
+    });
+    const files = latest.files;
+    let rejected = false;
+    await act(async () => {
+      try {
+        await latest.applyRootResults([
+          resultFor(files, "C:\\a.txt", "overwritten", true),
+        ]);
+      } catch {
+        rejected = true;
+      }
+    });
+    expect(rejected).toBe(true);
+    expect(latest.files[0].status).toBe("error");
+    expect(latest.files[0].error).toContain("Deleted but vault save failed");
+
+    failSaves = false;
+    await act(async () => {
+      await latest.flushVault();
+    });
+    await waitFor(() => {
+      expect(latest.files[0].error).toBeUndefined();
+      expect(latest.files[0].status).toBe("done");
+    });
+    expect(latest.files[0].root_result?.status).toBe("overwritten");
   });
 
   it("stores the full typed result on the kept file", async () => {

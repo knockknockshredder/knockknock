@@ -9,6 +9,8 @@ import {
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { isNextRunTarget } from "@/lib/shred-targets";
+import { isVaultSaveError, VAULT_SAVE_ERROR_PREFIX } from "@/lib/vault-errors";
 import type {
   DeletionMethod,
   ExecuteRootsRequest,
@@ -75,6 +77,8 @@ interface ShredState {
   flushVault: () => Promise<void>;
   buildExecuteRootsRequest: () => ExecuteRootsRequest;
   applyRootResults: (results: RootResultDto[]) => Promise<void>;
+  markFilesRunning: (ids: string[]) => void;
+  resetRunningFiles: () => void;
 }
 
 const ShredContext = createContext<ShredState | null>(null);
@@ -94,6 +98,17 @@ function leavesSavedList(file: ShredFile): boolean {
     result.root_removed &&
     (result.status === "overwritten" || result.status === "may_be_recoverable")
   );
+}
+
+function fileStatusForResult(result: RootResultDto): ShredFile["status"] {
+  return result.status === "overwritten" ||
+    result.status === "may_be_recoverable"
+    ? "done"
+    : "error";
+}
+
+function hasVaultSaveError(file: ShredFile): boolean {
+  return isVaultSaveError(file.error);
 }
 
 function readQueuedSnapshot(ref: { current: VaultSnapshot | null }): VaultSnapshot | null {
@@ -130,13 +145,12 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
   const addFiles = useCallback((newEntries: FileMetadata[]) => {
     setFiles((previous) => {
-      const existingPaths = new Set(previous.map((file) => file.path));
-      const additions: ShredFile[] = [];
+      const next = [...previous];
+      const indexByPath = new Map(
+        next.map((file, index) => [file.path, index])
+      );
       for (const entry of newEntries) {
-        if (existingPaths.has(entry.path)) continue;
-        existingPaths.add(entry.path);
-        targetKindsRef.current.set(entry.path, entry.kind);
-        additions.push({
+        const newFile: ShredFile = {
           id: crypto.randomUUID(),
           path: entry.path,
           name: entry.name,
@@ -145,9 +159,19 @@ export function ShredProvider({ children }: { children: ReactNode }) {
           kind: entry.kind,
           is_shortcut: entry.is_shortcut,
           shortcut_target: entry.shortcut_target,
-        });
+        };
+        const existingIndex = indexByPath.get(entry.path);
+        if (existingIndex !== undefined) {
+          // A finished row is replaced by the new entry (with a new id and
+          // kind); every other duplicate is still skipped.
+          if (next[existingIndex].root_result === undefined) continue;
+          next[existingIndex] = newFile;
+        } else {
+          indexByPath.set(entry.path, next.length);
+          next.push(newFile);
+        }
+        targetKindsRef.current.set(entry.path, entry.kind);
       }
-      const next = [...previous, ...additions];
       filesRef.current = next;
       return next;
     });
@@ -191,6 +215,38 @@ export function ShredProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  const markFilesRunning = useCallback((ids: string[]) => {
+    const runningIds = new Set(ids);
+    const next = filesRef.current.map((file) =>
+      runningIds.has(file.id)
+        ? {
+            ...file,
+            status: "shredding" as const,
+            error: undefined,
+            root_result: undefined,
+          }
+        : file
+    );
+    filesRef.current = next;
+    setFiles(next);
+  }, []);
+
+  const resetRunningFiles = useCallback(() => {
+    if (!filesRef.current.some((file) => file.status === "shredding")) return;
+    const next = filesRef.current.map((file) =>
+      file.status === "shredding"
+        ? {
+            ...file,
+            status: "pending" as const,
+            error: undefined,
+            root_result: undefined,
+          }
+        : file
+    );
+    filesRef.current = next;
+    setFiles(next);
+  }, []);
+
   const createSnapshot = useCallback(
     (pin: string, pinEpoch: number, revision: number, source = filesRef.current) => {
       const targets = Object.freeze(
@@ -205,6 +261,23 @@ export function ShredProvider({ children }: { children: ReactNode }) {
     },
     []
   );
+
+  const clearVaultSaveErrors = useCallback(() => {
+    if (!filesRef.current.some(hasVaultSaveError)) return;
+    const next = filesRef.current.map((file) =>
+      hasVaultSaveError(file)
+        ? {
+            ...file,
+            status: file.root_result
+              ? fileStatusForResult(file.root_result)
+              : file.status,
+            error: undefined,
+          }
+        : file
+    );
+    filesRef.current = next;
+    setFiles(next);
+  }, []);
 
   const runWriter = useCallback(async () => {
     while (queuedSnapshotRef.current) {
@@ -246,6 +319,8 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
       if (snapshot.pinEpoch !== pinEpochRef.current) continue;
 
+      clearVaultSaveErrors();
+
       persistedRevisionRef.current = Math.max(
         persistedRevisionRef.current,
         snapshot.revision
@@ -264,7 +339,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         persistedRevisionRef.current >= revisionRef.current ? "clean" : "dirty"
       );
     }
-  }, []);
+  }, [clearVaultSaveErrors]);
 
   const startWriter = useCallback(
     (forceRetry = false): Promise<void> => {
@@ -611,7 +686,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
   const buildExecuteRootsRequest = useCallback((): ExecuteRootsRequest => {
     const roots = filesRef.current
-      .filter((file) => file.status === "pending")
+      .filter(isNextRunTarget)
       .map((file) => ({
         target_id: file.id,
         path: file.path,
@@ -636,12 +711,9 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         ) {
           removedIds.add(file.id);
         }
-        const finished =
-          result.status === "overwritten" ||
-          result.status === "may_be_recoverable";
         return {
           ...file,
-          status: finished ? ("done" as const) : ("error" as const),
+          status: fileStatusForResult(result),
           error: undefined,
           root_result: result,
         };
@@ -667,7 +739,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
             ? {
                 ...file,
                 status: "error" as const,
-                error: `Deleted but vault save failed: ${error.message}`,
+                error: `${VAULT_SAVE_ERROR_PREFIX}${error.message}`,
               }
             : file
         );
@@ -737,6 +809,8 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         flushVault,
         buildExecuteRootsRequest,
         applyRootResults,
+        markFilesRunning,
+        resetRunningFiles,
       }}
     >
       {children}

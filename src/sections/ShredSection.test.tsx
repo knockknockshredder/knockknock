@@ -5,6 +5,7 @@ import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { RootStatus } from "@/types";
 import { ShredProvider, useShred } from "@/contexts/ShredContext";
 import { ShredSection, computeProgressPercent } from "./ShredSection";
+import { FileListItem } from "@/components/shred/FileListItem";
 import type { ProgressEvent } from "@/types";
 
 const { invokeMock, listenMock, browserState, browsersForContext } = vi.hoisted(() => {
@@ -79,6 +80,17 @@ let latest: ReturnType<typeof useShred>;
 function Probe() {
   latest = useShred();
   return null;
+}
+
+function FileRows() {
+  const { files } = useShred();
+  return (
+    <>
+      {files.map((file) => (
+        <FileListItem key={file.id} file={file} />
+      ))}
+    </>
+  );
 }
 
 function target(path: string) {
@@ -1443,6 +1455,223 @@ describe("ShredSection policy wiring", () => {
         latest.logEntries.map((entry) => entry.message)
       ).toContain("Stopped: 1 removed, 1 failed, 1 not started")
     );
+  });
+
+  it("retries failed and not started targets with the normal confirmation and shows them running", async () => {
+    const secondRun = deferred<{ run_id: string; roots: ReturnType<typeof rootResult>[] }>();
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      void args;
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [
+            target("C:\\a.txt"),
+            target("C:\\b.txt"),
+            target("C:\\c.txt"),
+            target("C:\\d.txt"),
+          ],
+        });
+      }
+      if (command === "validate_targets") {
+        return Promise.resolve([
+          metadata("C:\\a.txt"),
+          metadata("C:\\b.txt"),
+          metadata("C:\\c.txt"),
+          {
+            path: "C:\\d.txt",
+            kind: "file" as const,
+            availability: "blocked" as const,
+            reason: "blocked",
+            name: "C:\\d.txt",
+            size: 1,
+          },
+        ]);
+      }
+      if (command === "is_pin_enabled") return Promise.resolve(false);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "check_browser_running_states") return Promise.resolve([]);
+      if (command === "is_shred_operation_cancelled") return Promise.resolve(false);
+      if (command === "execute_roots") return secondRun.promise;
+      return Promise.resolve(undefined);
+    });
+    render(
+      <ShredProvider>
+        <ShredSection />
+        <FileRows />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const files = latest.files;
+    const idFor = (path: string) =>
+      files.find((file) => file.path === path)!.id;
+    await act(async () => {
+      await latest.applyRootResults([
+        {
+          ...rootResult("failed"),
+          target_id: idFor("C:\\a.txt"),
+          requested_path: "C:\\a.txt",
+        },
+        {
+          ...rootResult("not_started"),
+          target_id: idFor("C:\\b.txt"),
+          requested_path: "C:\\b.txt",
+        },
+        {
+          ...rootResult("overwritten"),
+          target_id: idFor("C:\\c.txt"),
+          requested_path: "C:\\c.txt",
+        },
+      ]);
+    });
+
+    expect(
+      screen.getByRole("button", { name: "Delete Selected (2 files)" })
+    ).toBeInTheDocument();
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Delete Selected (2 files)" })
+    );
+    expect(await screen.findByText("2 files")).toBeInTheDocument();
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("execute_roots", expect.anything())
+    );
+    const executeCall = invokeMock.mock.calls.find(
+      ([command]) => command === "execute_roots"
+    ) as [string, { request: { roots: Array<{ target_id: string; path: string; kind: string }> } }];
+    expect(executeCall[1].request.roots).toEqual([
+      { target_id: idFor("C:\\a.txt"), path: "C:\\a.txt", kind: "file" },
+      { target_id: idFor("C:\\b.txt"), path: "C:\\b.txt", kind: "file" },
+    ]);
+
+    const during = latest.files;
+    for (const path of ["C:\\a.txt", "C:\\b.txt"]) {
+      const file = during.find((candidate) => candidate.path === path)!;
+      expect(file.status).toBe("shredding");
+      expect(file.root_result).toBeUndefined();
+    }
+    expect(screen.getAllByRole("img", { name: "Shredding" })).toHaveLength(2);
+    expect(screen.queryByRole("img", { name: "Failed" })).not.toBeInTheDocument();
+    expect(
+      screen.queryByRole("img", { name: "Not started" })
+    ).not.toBeInTheDocument();
+    expect(
+      screen.getByRole("img", { name: "Overwritten" })
+    ).toBeInTheDocument();
+
+    await act(async () => {
+      secondRun.resolve({
+        run_id: "run-2",
+        roots: [
+          {
+            ...rootResult("overwritten"),
+            target_id: idFor("C:\\a.txt"),
+            requested_path: "C:\\a.txt",
+          },
+          {
+            ...rootResult("may_be_recoverable"),
+            target_id: idFor("C:\\b.txt"),
+            requested_path: "C:\\b.txt",
+          },
+        ],
+      });
+    });
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    const after = latest.files;
+    expect(
+      after.find((file) => file.path === "C:\\a.txt")?.root_result?.status
+    ).toBe("overwritten");
+    expect(
+      after.find((file) => file.path === "C:\\b.txt")?.root_result?.status
+    ).toBe("may_be_recoverable");
+    expect(
+      after.find((file) => file.path === "C:\\a.txt")?.status
+    ).toBe("done");
+    expect(
+      after.find((file) => file.path === "C:\\b.txt")?.status
+    ).toBe("done");
+    expect(screen.queryByRole("img", { name: "Shredding" })).not.toBeInTheDocument();
+    expect(screen.getAllByRole("img", { name: "Overwritten" })).toHaveLength(2);
+    expect(
+      screen.getByRole("img", { name: "Deleted, may be recoverable" })
+    ).toBeInTheDocument();
+    await waitFor(() => {
+      const saves = invokeMock.mock.calls.filter(
+        ([command]) => command === "save_vault"
+      );
+      const last = saves[saves.length - 1];
+      expect(last?.[1]).toEqual({
+        targets: [{ path: "C:\\d.txt", kind: "file" }],
+        pin: "pin",
+      });
+    });
+  });
+
+  it("returns a retried row to pending without an old result when the run throws", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [target("C:\\a.txt")],
+        });
+      }
+      if (command === "validate_targets") {
+        return Promise.resolve([metadata("C:\\a.txt")]);
+      }
+      if (command === "is_pin_enabled") return Promise.resolve(false);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "check_browser_running_states") return Promise.resolve([]);
+      if (command === "execute_roots") {
+        return Promise.reject(new Error("backend unavailable"));
+      }
+      return Promise.resolve(undefined);
+    });
+    render(
+      <ShredProvider>
+        <ShredSection />
+        <FileRows />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const files = latest.files;
+    await act(async () => {
+      await latest.applyRootResults([
+        {
+          ...rootResult("failed"),
+          target_id: files[0].id,
+          requested_path: "C:\\a.txt",
+        },
+      ]);
+    });
+    expect(latest.files[0].root_result?.status).toBe("failed");
+
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: "Delete Selected (1 file)" })
+    );
+    await user.click(await screen.findByRole("button", { name: "DELETE" }));
+
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    expect(latest.files[0].status).toBe("pending");
+    expect(latest.files[0].root_result).toBeUndefined();
+    expect(latest.files[0].error).toBeUndefined();
+    expect(screen.getByRole("img", { name: "Pending" })).toBeInTheDocument();
+    expect(screen.queryByRole("img", { name: "Failed" })).not.toBeInTheDocument();
+    expect(
+      latest.logEntries.some((entry) =>
+        entry.message.includes("Deletion terminated unexpectedly")
+      )
+    ).toBe(true);
   });
 });
 

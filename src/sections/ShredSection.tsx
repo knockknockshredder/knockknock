@@ -9,6 +9,7 @@ import { ConfirmationDialog } from "@/components/shred/ConfirmationDialog";
 import { useShred } from "@/contexts/ShredContext";
 import { useBrowser } from "@/contexts/BrowserContext";
 import { useSettings } from "@/contexts/SettingsContext";
+import { isNextRunTarget } from "@/lib/shred-targets";
 import { PinVerify } from "@/components/settings/PinVerify";
 import type {
   BatchRootResult,
@@ -76,6 +77,8 @@ export function ShredSection() {
     flushVault,
     buildExecuteRootsRequest,
     applyRootResults,
+    markFilesRunning,
+    resetRunningFiles,
   } = useShred();
 
   const { getSelectedCount, browsers } = useBrowser();
@@ -100,7 +103,7 @@ export function ShredSection() {
       .catch(() => setPinNeeded(true));  // fail closed — assume PIN required
   }, []);
 
-  const pendingFiles = files.filter((f) => f.status === "pending");
+  const pendingFiles = files.filter(isNextRunTarget);
   const pendingFileCount = pendingFiles.filter(
     (f) => f.kind !== "directory"
   ).length;
@@ -386,6 +389,7 @@ export function ShredSection() {
       let canStartNextPhase = !stopRequestedRef.current;
 
       if (request.roots.length > 0 && canStartNextPhase) {
+        markFilesRunning(request.roots.map((root) => root.target_id));
         const report: BatchRootResult = await invoke<BatchRootResult>("execute_roots", {
           request,
           method: deletionMethod,
@@ -507,6 +511,7 @@ export function ShredSection() {
     } finally {
       unlisten?.();
       unlistenRef.current = null;
+      resetRunningFiles();
       setProgress(null);
       setIsShredding(false);
       isExecutingRef.current = false;
