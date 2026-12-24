@@ -87,7 +87,7 @@ esac
 
 backing_file() {
   local loop=$1
-  losetup -n -O BACK-FILE -- "$loop" 2>/dev/null | tr -d '\n' || true
+  losetup -n -O BACK-FILE "$loop" 2>/dev/null | tr -d '\n' || true
 }
 
 same_file() {
@@ -115,7 +115,7 @@ ensure_loop() {
     printf '%s\n' "$loop"
     return 0
   fi
-  loop=$(losetup --find --show -- "$image")
+  loop=$(losetup --find --show "$image")
   back=$(backing_file "$loop")
   if [ -z "$loop" ] || [ -z "$back" ] || ! same_file "$back" "$image"; then
     die "loop device $loop is not backed by $image"
@@ -162,7 +162,7 @@ detach_ours() {
   local loop
   while IFS= read -r loop; do
     [ -n "$loop" ] || continue
-    losetup -d -- "$loop"
+    losetup -d "$loop"
   done < <(loops_for_image)
 }
 
