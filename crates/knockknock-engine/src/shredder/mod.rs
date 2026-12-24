@@ -1,6 +1,7 @@
 // src-tauri/src/shredder/mod.rs
 
 pub mod cancel;
+pub mod direct_read;
 pub mod engine;
 pub mod errors;
 pub mod journal;
@@ -9,6 +10,7 @@ pub mod platform;
 pub mod policy;
 pub mod progress;
 pub mod root_execution;
+pub mod storage;
 pub mod traits;
 pub mod types;
 pub mod validation;
