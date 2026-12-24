@@ -62,6 +62,7 @@ struct FakeIo {
     fail_sync: bool,
     unstable_ids: bool,
     unconfirmed: bool,
+    unconfirmed_present: bool,
     expectation: Option<RecoverableReason>,
     media_by_path: HashMap<PathBuf, MediaType>,
     classify_error: bool,
@@ -110,6 +111,7 @@ impl FakeIo {
             passed: HashMap::new(),
             fail_reported_path: HashSet::new(),
             removed: Mutex::new(HashSet::new()),
+            unconfirmed_present: false,
         }
     }
 
@@ -223,8 +225,18 @@ impl FakeIo {
         self
     }
 
+    /// The removal is accepted but cannot be shown to be gone; the name is
+    /// actually gone.
     fn unconfirmed_removal(mut self) -> Self {
         self.unconfirmed = true;
+        self
+    }
+
+    /// The removal is accepted but cannot be shown to be gone; the entry is
+    /// still there when its folder is removed next.
+    fn unconfirmed_removal_keeps_name(mut self) -> Self {
+        self.unconfirmed = true;
+        self.unconfirmed_present = true;
         self
     }
 
@@ -434,12 +446,14 @@ impl SecureTreeIo for FakeIo {
                 "injected deletion failure".to_string(),
             ));
         }
-        if !self.unconfirmed {
+        if !self.unconfirmed_present {
             self.removed.lock().unwrap().insert(node.id());
-            Ok(Removal::Confirmed)
-        } else {
-            Ok(Removal::Unconfirmed)
         }
+        Ok(if self.unconfirmed {
+            Removal::Unconfirmed
+        } else {
+            Removal::Confirmed
+        })
     }
 
     fn remove_empty_dir(
@@ -448,6 +462,16 @@ impl SecureTreeIo for FakeIo {
         node: &NodeHandle,
     ) -> Result<Removal, ShredError> {
         self.record("remove_dir");
+        let children = self.get_node(node)?.children.clone();
+        let leftovers = children.iter().any(|(_, handle)| {
+            !self.vanished.contains(handle) && !self.removed.lock().unwrap().contains(handle)
+        });
+        if leftovers {
+            return Err(ShredError::refused(
+                FailureReason::FolderNotEmpty,
+                "injected folder not empty",
+            ));
+        }
         self.removed.lock().unwrap().insert(node.id());
         Ok(Removal::Confirmed)
     }
@@ -1803,6 +1827,29 @@ fn without_stable_ids_nothing_is_renamed_or_journaled() {
 }
 
 #[test]
+fn a_leftover_generated_name_is_deleted_without_renaming() {
+    let parent = home_child("walk-generated-name");
+    let name = format!(".knockknock-{:032x}", 2u128);
+    let root = parent.join(&name);
+    let io = FakeIo::new().root(root.clone(), 2, regular(2));
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let journal = JournalStore::at(directory.path().join("journal.json"));
+
+    let result = run_with_journal(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+        &journal,
+    );
+
+    assert_eq!(io.count("rename"), 0);
+    assert_eq!(io.count("unlink"), 1);
+    assert!(result.roots[0].root_removed);
+    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
+    assert!(journal.read().expect("journal read").is_empty());
+}
+
+#[test]
 fn a_name_that_may_still_exist_is_not_reported_removed() {
     let root = home_child("walk-unconfirmed");
     let io = FakeIo::new()
@@ -1818,11 +1865,41 @@ fn a_name_that_may_still_exist_is_not_reported_removed() {
     );
 
     let result = &result.roots[0];
-    assert!(!result.root_removed);
+    assert!(result.root_removed);
     assert_eq!(result.status, RootStatus::MayBeRecoverable);
     assert_eq!(result.files_may_be_recoverable, 1);
     assert!(result.failures.is_empty());
-    assert_eq!(io.count("remove_dir"), 0);
+    assert_eq!(io.count("remove_dir"), 1);
+}
+
+#[test]
+fn an_unconfirmed_child_that_keeps_its_folder_reports_folder_not_empty() {
+    let root = home_child("walk-unconfirmed-leftover");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
+        .add_node(2, regular(2))
+        .unstable_ids()
+        .unconfirmed_removal_keeps_name();
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    let result = &result.roots[0];
+    assert!(!result.root_removed);
+    assert_eq!(result.status, RootStatus::Failed);
+    assert_eq!(result.files_may_be_recoverable, 1);
+    assert_eq!(
+        failed(result),
+        vec![(root, FailureReason::FolderNotEmpty, false)]
+    );
+    assert_eq!(io.count("remove_dir"), 1);
+    assert_eq!(
+        reasons(result),
+        vec![(RecoverableReason::RemovalNotConfirmed, 1)]
+    );
 }
 
 #[test]
@@ -1912,29 +1989,6 @@ fn the_overwrite_result_decides_the_reason_and_the_write_check() {
             (RecoverableReason::WriteCheckFailed, 1),
         ]
     );
-}
-
-#[test]
-fn a_leftover_generated_name_is_deleted_without_renaming() {
-    let parent = home_child("walk-generated-name");
-    let name = format!(".knockknock-{:032x}", 2u128);
-    let root = parent.join(&name);
-    let io = FakeIo::new().root(root.clone(), 2, regular(2));
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-
-    let result = run_with_journal(
-        request(&[(&root, TargetKind::File)]),
-        &io,
-        &FakeShredder::new(),
-        &journal,
-    );
-
-    assert_eq!(io.count("rename"), 0);
-    assert_eq!(io.count("unlink"), 1);
-    assert!(result.roots[0].root_removed);
-    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
-    assert!(journal.read().expect("journal read").is_empty());
 }
 
 #[test]

@@ -461,6 +461,27 @@ struct RootOutcome {
     on_ssd: bool,
 }
 
+impl Removed {
+    fn presence(&self) -> Presence {
+        if self.gone {
+            Presence::Gone
+        } else {
+            Presence::Unconfirmed
+        }
+    }
+}
+
+/// What the walk established about an item's name after handling it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Presence {
+    /// The name is gone.
+    Gone,
+    /// The removal call accepted the item but did not confirm the name is gone.
+    Unconfirmed,
+    /// The item is still there.
+    Left,
+}
+
 impl RootOutcome {
     fn not_walked() -> Self {
         Self {
@@ -641,7 +662,7 @@ impl Run<'_> {
                         place,
                     },
                     tally,
-                );
+                ) == Presence::Gone;
                 RootOutcome {
                     root_removed: gone,
                     walked: true,
@@ -716,9 +737,9 @@ impl Run<'_> {
         Ok(media == MediaType::Ssd)
     }
 
-    /// Delete one inspected item. Returns false when its name may still be
-    /// there.
-    fn item(&self, item: &Item<'_>, tally: &mut Tally) -> bool {
+    /// Delete one inspected item. Returns what is known about its name
+    /// afterwards.
+    fn item(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
         match item.identity.kind() {
             NodeKind::RegularFile => self.file(item, tally),
             NodeKind::Directory => self.directory(item, tally),
@@ -732,35 +753,35 @@ impl Run<'_> {
                     ),
                     false,
                 );
-                false
+                Presence::Left
             }
         }
     }
 
-    fn link(&self, item: &Item<'_>, tally: &mut Tally) -> bool {
+    fn link(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
         match self.io.unlink_leaf(&item.parent, &item.node) {
             Ok(removal) => {
-                let gone = self.settle(item, removal, tally);
-                tally.links_removed += u64::from(gone);
-                gone
+                let presence = self.settle(item, removal, tally);
+                tally.links_removed += u64::from(presence == Presence::Gone);
+                presence
             }
             Err(error) => {
                 tally.fail(item.path, &error, false);
-                false
+                Presence::Left
             }
         }
     }
 
-    /// Note why a removed folder or link may be recoverable. Returns whether
-    /// its name is gone.
-    fn settle(&self, item: &Item<'_>, removal: Removal, tally: &mut Tally) -> bool {
+    /// Note why a removed folder or link may be recoverable. Returns what is
+    /// known about its name.
+    fn settle(&self, item: &Item<'_>, removal: Removal, tally: &mut Tally) -> Presence {
         let removed = self.confirm(&item.parent, removal);
         tally.recoverable(if removed.confirmed {
             item.volume
         } else {
             Some(RecoverableReason::RemovalNotConfirmed)
         });
-        removed.gone
+        removed.presence()
     }
 
     fn confirm(&self, parent: &DirHandle, removal: Removal) -> Removed {
@@ -772,7 +793,7 @@ impl Run<'_> {
         }
     }
 
-    fn directory(&self, item: &Item<'_>, tally: &mut Tally) -> bool {
+    fn directory(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
         if item.depth >= MAX_DEPTH {
             tally.fail(
                 item.path,
@@ -782,13 +803,13 @@ impl Run<'_> {
                 ),
                 false,
             );
-            return false;
+            return Presence::Left;
         }
         let (dir, names) = match self.list(&item.node) {
             Ok(listed) => listed,
             Err(error) => {
                 tally.fail(item.path, &error, false);
-                return false;
+                return Presence::Left;
             }
         };
 
@@ -807,26 +828,26 @@ impl Run<'_> {
                 leftovers = true;
                 continue;
             }
-            leftovers |= !self.child(item, dir, name, &path, tally);
+            leftovers |= self.child(item, dir, name, &path, tally) == Presence::Left;
         }
 
         // Its children already say why a folder stays; no extra line.
         if leftovers {
-            return false;
+            return Presence::Left;
         }
         if self.cancel.is_cancelled() {
             tally.stopped = true;
-            return false;
+            return Presence::Left;
         }
         match self.io.remove_empty_dir(&item.parent, &item.node) {
             Ok(removal) => {
-                let gone = self.settle(item, removal, tally);
-                tally.directories_removed += u64::from(gone);
-                gone
+                let presence = self.settle(item, removal, tally);
+                tally.directories_removed += u64::from(presence == Presence::Gone);
+                presence
             }
             Err(error) => {
                 tally.fail(item.path, &error, false);
-                false
+                Presence::Left
             }
         }
     }
@@ -836,8 +857,8 @@ impl Run<'_> {
         Ok((dir, self.io.enumerate(&dir)?))
     }
 
-    /// Inspect and delete one directory entry. Returns false when it may still
-    /// be there.
+    /// Inspect and delete one directory entry. Returns what is known about
+    /// its name afterwards.
     fn child(
         &self,
         directory: &Item<'_>,
@@ -845,16 +866,20 @@ impl Run<'_> {
         name: &OsStr,
         path: &Path,
         tally: &mut Tally,
-    ) -> bool {
+    ) -> Presence {
         let node = match validate_child_name(name).and_then(|()| self.io.inspect(&dir, name)) {
             Ok(node) => node,
             Err(error) => {
                 tally.fail(path, &error, false);
                 // A vanished entry does not keep its folder.
-                return error.failure_reason() == FailureReason::NotFound;
+                return if error.failure_reason() == FailureReason::NotFound {
+                    Presence::Gone
+                } else {
+                    Presence::Left
+                };
             }
         };
-        let gone = match self.io.identity(&node) {
+        let presence = match self.io.identity(&node) {
             Ok(identity) if identity.mount_id() == directory.identity.mount_id() => {
                 match self.check_protection(&node, identity, directory.place, directory.stable_ids)
                 {
@@ -877,7 +902,11 @@ impl Run<'_> {
                         } else {
                             tally.fail(path, &error, false);
                         }
-                        error.failure_reason() == FailureReason::NotFound
+                        if error.failure_reason() == FailureReason::NotFound {
+                            Presence::Gone
+                        } else {
+                            Presence::Left
+                        }
                     }
                 }
             }
@@ -887,15 +916,15 @@ impl Run<'_> {
                     &ShredError::refused(FailureReason::OtherMount, "mount crossing detected"),
                     false,
                 );
-                false
+                Presence::Left
             }
             Err(error) => {
                 tally.fail(path, &error, false);
-                false
+                Presence::Left
             }
         };
         self.io.close(&node);
-        gone
+        presence
     }
 
     /// Count the files under one entry without changing anything.
@@ -934,12 +963,12 @@ impl Run<'_> {
     }
 
     /// Overwrite and remove one file. Every way out reports its outcome.
-    fn file(&self, item: &Item<'_>, tally: &mut Tally) -> bool {
+    fn file(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
         let result = match self.overwrite(item) {
             Ok(result) => result,
             Err(error) => {
                 self.fail_file(tally, item.path, &error, false);
-                return false;
+                return Presence::Left;
             }
         };
         tally.bytes_overwritten += result.bytes_shredded;
@@ -948,7 +977,7 @@ impl Run<'_> {
                 ShredError::refused(FailureReason::Io, "the overwrite did not start")
             });
             self.fail_file(tally, item.path, &error, false);
-            return false;
+            return Presence::Left;
         }
         tally.write_check = tally.write_check.max(Some(result.write_check_status));
 
@@ -957,7 +986,7 @@ impl Run<'_> {
             Ok(removed) => removed,
             Err(failure) => {
                 self.fail_file(tally, &failure.path, &failure.error, overwritten);
-                return false;
+                return Presence::Left;
             }
         };
         let reason = if !removed.confirmed {
@@ -982,7 +1011,7 @@ impl Run<'_> {
         tally.recoverable(reason);
         self.progress
             .on_file_result(item.path, outcome, reason, None);
-        removed.gone
+        removed.presence()
     }
 
     /// Everything up to and including the overwrite. An error here leaves the
