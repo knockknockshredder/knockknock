@@ -207,6 +207,7 @@ pub(crate) fn execute_roots(
         skip: HashSet::new(),
     };
     let mut results: Vec<Option<RootResultDto>> = roots.iter().map(|_| None).collect();
+    let mut walked = vec![false; roots.len()];
     for &index in &order.run {
         let request = &roots[index];
         let mut tally = Tally::default();
@@ -219,18 +220,23 @@ pub(crate) fn execute_roots(
             results[index] = Some(tally.finish(request, false, false, None));
             continue;
         }
-        // Roots selected inside this one already ran: the walk leaves what is
-        // still there alone and takes over their worst status.
+        // Roots selected inside this one that really ran are left alone by the
+        // walk, which takes over their worst status.
         run.skip = order.nested[index]
             .iter()
+            .filter(|&&nested| walked[nested])
             .map(|&nested| order.keys[nested].clone())
             .collect();
         let inherited = order.nested[index]
             .iter()
             .filter_map(|&nested| results[nested].as_ref().map(|result| result.status))
             .max();
-        let (root_removed, on_ssd) = run.root(request, &mut tally);
-        results[index] = Some(tally.finish(request, root_removed, on_ssd, inherited));
+        let outcome = run.root(request, &mut tally);
+        if outcome.walked {
+            walked[index] = true;
+        }
+        results[index] =
+            Some(tally.finish(request, outcome.root_removed, outcome.on_ssd, inherited));
     }
     run.release_parent();
 
@@ -447,6 +453,24 @@ struct FailedRemoval {
     error: ShredError,
 }
 
+/// What one selected root's run established.
+struct RootOutcome {
+    root_removed: bool,
+    /// The root reached the walk that handles an item, not a refusal before it.
+    walked: bool,
+    on_ssd: bool,
+}
+
+impl RootOutcome {
+    fn not_walked() -> Self {
+        Self {
+            root_removed: false,
+            walked: false,
+            on_ssd: false,
+        }
+    }
+}
+
 struct Run<'a> {
     policy: DeletionPolicy,
     protection: &'a Protection,
@@ -557,9 +581,8 @@ impl Run<'_> {
         );
     }
 
-    /// Open, check and delete one selected root. Returns whether the root was
-    /// removed and whether it lives on an SSD.
-    fn root(&mut self, request: &ExecuteRootRequest, tally: &mut Tally) -> (bool, bool) {
+    /// Open, check and delete one selected root.
+    fn root(&mut self, request: &ExecuteRootRequest, tally: &mut Tally) -> RootOutcome {
         let path = PathBuf::from(&request.path);
         let checked = validate_root_path(&path, self.protection).and_then(|()| {
             match (path.parent(), path.file_name()) {
@@ -574,32 +597,32 @@ impl Run<'_> {
             Ok(parts) => parts,
             Err(error) => {
                 self.fail_root(tally, request, &error);
-                return (false, false);
+                return RootOutcome::not_walked();
             }
         };
         let (parent, parent_identity, place) = match self.open_parent(parent_path) {
             Ok(parent) => parent,
             Err(_) if self.cancel.is_cancelled() => {
                 tally.stopped = true;
-                return (false, false);
+                return RootOutcome::not_walked();
             }
             Err(error) => {
                 self.fail_root(tally, request, &error);
-                return (false, false);
+                return RootOutcome::not_walked();
             }
         };
         if self.cancel.is_cancelled() {
             tally.stopped = true;
             tally.files_not_started +=
                 self.count(parent, parent_identity.mount_id(), name, &path, 0);
-            return (false, false);
+            return RootOutcome::not_walked();
         }
 
         let node = match self.io.inspect(&parent, name) {
             Ok(node) => node,
             Err(error) => {
                 self.fail_root(tally, request, &error);
-                return (false, false);
+                return RootOutcome::not_walked();
             }
         };
         let checked = self.check_root(request, &path, &node, parent, parent_identity, place);
@@ -619,11 +642,15 @@ impl Run<'_> {
                     },
                     tally,
                 );
-                (gone, on_ssd)
+                RootOutcome {
+                    root_removed: gone,
+                    walked: true,
+                    on_ssd,
+                }
             }
             Err(error) => {
                 self.fail_root(tally, request, &error);
-                (false, false)
+                RootOutcome::not_walked()
             }
         };
         self.io.close(&node);

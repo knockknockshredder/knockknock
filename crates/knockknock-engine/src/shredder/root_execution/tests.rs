@@ -1290,6 +1290,103 @@ fn nested_roots_run_descendants_first_and_report_in_request_order() {
 }
 
 #[test]
+fn a_refused_nested_link_is_removed_by_its_folder_like_other_content() {
+    let outer = home_child("walk-nested-link");
+    let inner = outer.join("link");
+    let io = FakeIo::new()
+        .root(
+            outer.clone(),
+            1,
+            directory(1, vec![(2, "link"), (3, "file")]),
+        )
+        .root(inner.clone(), 2, link(2))
+        .add_node(3, regular(3));
+    let shredder = FakeShredder::new();
+
+    let result = run(
+        request(&[(&outer, TargetKind::Directory), (&inner, TargetKind::File)]),
+        &io,
+        &shredder,
+    );
+
+    assert_eq!(
+        failed(&result.roots[1]),
+        vec![(inner, FailureReason::Link, false)]
+    );
+    assert!(
+        result.roots[0].failures.is_empty(),
+        "{:?}",
+        result.roots[0].failures
+    );
+    assert!(result.roots[0].root_removed);
+    assert_eq!(result.roots[0].links_removed, 1);
+    assert_eq!(io.count("unlink"), 2);
+}
+
+#[test]
+fn a_refused_nested_kind_mismatch_is_handled_by_its_folder() {
+    let outer = home_child("walk-nested-mismatch");
+    let inner = outer.join("thing");
+    let io = FakeIo::new()
+        .root(outer.clone(), 1, directory(1, vec![(2, "thing")]))
+        .root(inner.clone(), 2, regular(2));
+    let shredder = FakeShredder::new();
+
+    let result = run(
+        request(&[
+            (&outer, TargetKind::Directory),
+            (&inner, TargetKind::Directory),
+        ]),
+        &io,
+        &shredder,
+    );
+
+    assert_eq!(
+        failed(&result.roots[1]),
+        vec![(inner, FailureReason::KindMismatch, false)]
+    );
+    assert!(
+        result.roots[0].failures.is_empty(),
+        "{:?}",
+        result.roots[0].failures
+    );
+    assert!(result.roots[0].root_removed);
+    assert_eq!(result.roots[0].files_overwritten, 1);
+    assert_eq!(io.count("unlink"), 1);
+}
+
+#[test]
+fn a_refused_nested_protected_item_is_refused_again_by_its_folder() {
+    let outer = home_child("walk-nested-protected");
+    let inner = outer.join("guarded");
+    let io = FakeIo::new()
+        .root(
+            outer.clone(),
+            1,
+            directory(1, vec![(2, "guarded"), (3, "mine")]),
+        )
+        .root(inner.clone(), 2, regular(70))
+        .add_node(3, regular(3));
+
+    let result = run_protected(
+        &io,
+        request(&[(&outer, TargetKind::Directory), (&inner, TargetKind::File)]),
+        system_identity(70),
+        true,
+    );
+
+    assert_eq!(
+        refusals(&result),
+        [
+            (inner.clone(), FailureReason::ProtectedSystem),
+            (inner, FailureReason::ProtectedSystem),
+        ]
+    );
+    assert_eq!(io.count("unlink"), 1, "only the unprotected sibling");
+    assert!(!result.roots[0].root_removed);
+}
+
+#[test]
 fn an_ancestor_takes_over_a_nested_root_that_is_gone() {
     let outer = home_child("walk-outer-gone");
     let inner = outer.join("inner");
