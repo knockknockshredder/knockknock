@@ -233,6 +233,8 @@ Virtual disks (VHD/VHDX and virtual machine disks) can report that data was over
 
 On Windows, only drives on a locally attached bus count as overwritten in place; iSCSI, Fibre Channel, Storage Spaces and unknown buses do not. A RAID bus is accepted although the controller's own layout cannot be seen. A network-backed disk that a driver reports as SCSI, SAS or RAID is not recognized.
 
+On Linux, iSCSI disks and network block devices that the kernel lists as virtual devices do not count as overwritten in place. Fibre Channel, FCoE, InfiniBand SRP and USB/IP disks are not recognized and can be reported as overwritten.
+
 Media-type detection describes what KnockKnock can determine from the operating system; it is not a hardware attestation.
 
 ## Write Check

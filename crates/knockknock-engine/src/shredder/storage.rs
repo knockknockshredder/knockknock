@@ -502,11 +502,18 @@ mod platform {
     /// A device without a mapper or an array on it must not sit on a
     /// synthetic kernel bus whose copies live elsewhere. `virtual` covers
     /// network block devices such as nbd, drbd and zvol; Ceph RBD devices are
-    /// bus devices under `/sys/devices/rbd`.
+    /// bus devices under `/sys/devices/rbd`; an iSCSI disk, from software or an
+    /// adapter, sits under its `session<digits>` device.
     fn synthetic_bus(device: &Path) -> bool {
         device
             .components()
-            .any(|part| matches!(part.as_os_str().to_str(), Some("virtual" | "rbd")))
+            .filter_map(|part| part.as_os_str().to_str())
+            .any(|part| matches!(part, "virtual" | "rbd") || iscsi_session(part))
+    }
+
+    fn iscsi_session(part: &str) -> bool {
+        part.strip_prefix("session")
+            .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
     }
 
     /// Whether everything under this block device is known to overwrite in
