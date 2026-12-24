@@ -113,7 +113,7 @@ export function ShredSection() {
   } = useShred();
 
   const { getSelectedCount, browsers } = useBrowser();
-  const { logObfuscation, autoClearLog, protectSystemFiles } = useSettings();
+  const { logObfuscation, autoClearLog, flushSettings } = useSettings();
 
   const [dialogOpen, setDialogOpen] = useState(false);
   const [reviewState, setReviewState] = useState<ConfirmationReviewState>({
@@ -189,6 +189,8 @@ export function ShredSection() {
     let nextReviewState: ConfirmationReviewState;
     let nextUnknownBrowsers: string[] = [];
     try {
+      await flushSettings();
+      if (token !== reviewTokenRef.current) return;
       const reviewPromise = invoke<DeletionReview>("review_deletion", {
         request: { targets, browsers: reviewBrowsers },
       });
@@ -229,7 +231,7 @@ export function ShredSection() {
     setReviewState(nextReviewState);
     setUnknownSelectedBrowsers(nextUnknownBrowsers);
     setDialogOpen(true);
-  }, [browsers, files]);
+  }, [browsers, files, flushSettings]);
 
   // Handle tray menu "Quick Shred" — triggers the same PIN→confirmation
   // flow as clicking the Shred button, using the existing executeShred
@@ -290,10 +292,18 @@ export function ShredSection() {
       freeSpaceCleanup &&
       reviewState.status === "ready" &&
       reviewState.review.cleanup.free_space;
-    setCleanupOutcome(null);
 
     isExecutingRef.current = true;
     stopRequestedRef.current = false;
+    try {
+      await flushSettings();
+    } catch {
+      isExecutingRef.current = false;
+      setReviewState({ status: "failed" });
+      setDialogOpen(true);
+      return;
+    }
+    setCleanupOutcome(null);
 
     const selectedProfiles = selectedBrowserProfiles(browsers);
 
@@ -696,7 +706,6 @@ export function ShredSection() {
         folderCount={pendingFolderCount}
         profileCount={selectedProfileCount}
         reviewState={reviewState}
-        protectSystemFiles={protectSystemFiles}
         unknownSelectedBrowsers={unknownSelectedBrowsers}
         cleanupSelected={freeSpaceCleanup}
         onCleanupSelectedChange={setFreeSpaceCleanup}

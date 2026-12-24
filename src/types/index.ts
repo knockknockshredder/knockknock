@@ -243,6 +243,7 @@ export interface DeletionReview {
   blocked: BlockedReviewItem[];
   browsers_to_close: ReviewBrowserToClose[];
   cleanup: CleanupOffer;
+  protect_system_files: boolean;
 }
 
 export type CleanupStatus =

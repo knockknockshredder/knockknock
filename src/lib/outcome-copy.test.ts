@@ -131,7 +131,7 @@ describe("outcome copy", () => {
       hard_link: "File has multiple hard links",
       link: "Links are not allowed as targets",
       network: "Network location is not supported",
-      protected_system: "System location is protected",
+      protected_system: "System or other user location is protected",
       protected_mount_root: "Mount root is protected",
       protected_home: "Home folder is protected",
       app_folder: "KnockKnock's own folder is protected",

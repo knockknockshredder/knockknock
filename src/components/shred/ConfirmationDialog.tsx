@@ -19,7 +19,7 @@ export type ConfirmationReviewState =
   | { status: "failed" };
 
 const BROWSER_CLOSE_COPY =
-  "If a selected browser is open, the whole browser will close, including its other profiles, even if it was started after this check.";
+  "Selected browsers will close completely, including other profiles.";
 
 interface ReviewDetailsProps {
   summary: string;
@@ -63,7 +63,6 @@ interface ConfirmationDialogProps {
   folderCount: number;
   profileCount: number;
   reviewState: ConfirmationReviewState;
-  protectSystemFiles: boolean;
   /** Selected browsers whose running state the backend reports as unknown. */
   unknownSelectedBrowsers: string[];
   cleanupSelected: boolean;
@@ -78,7 +77,6 @@ export function ConfirmationDialog({
   folderCount,
   profileCount,
   reviewState,
-  protectSystemFiles,
   unknownSelectedBrowsers,
   cleanupSelected,
   onCleanupSelectedChange,
@@ -208,7 +206,9 @@ export function ConfirmationDialog({
                 <ReviewDetails
                   summary={`${review.protected.length} protected item${
                     review.protected.length === 1 ? "" : "s"
-                  } will be ${protectSystemFiles ? "refused" : "deleted"}`}
+                  } will be ${
+                    review.protect_system_files ? "refused" : "deleted"
+                  }`}
                   listLabel="Protected items"
                   items={review.protected.map((item, index) => (
                     <li

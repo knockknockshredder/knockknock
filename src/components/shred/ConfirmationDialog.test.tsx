@@ -6,7 +6,7 @@ import { ConfirmationDialog } from "./ConfirmationDialog";
 import type { DeletionReview } from "@/types";
 
 const BROWSER_CLOSE_LINE =
-  "If a selected browser is open, the whole browser will close, including its other profiles, even if it was started after this check.";
+  "Selected browsers will close completely, including other profiles.";
 
 function emptyReview(overrides: Partial<DeletionReview> = {}): DeletionReview {
   return {
@@ -15,6 +15,7 @@ function emptyReview(overrides: Partial<DeletionReview> = {}): DeletionReview {
     blocked: [],
     browsers_to_close: [],
     cleanup: { free_space: false, restart_to_finish: false },
+    protect_system_files: true,
     ...overrides,
   };
 }
@@ -24,7 +25,6 @@ interface RenderOptions {
   folderCount?: number;
   profileCount?: number;
   review?: DeletionReview | null;
-  protectSystemFiles?: boolean;
   unknownSelectedBrowsers?: string[];
   cleanupSelected?: boolean;
   onCleanupSelectedChange?: (checked: boolean) => void;
@@ -35,7 +35,6 @@ function renderDialog({
   folderCount = 0,
   profileCount = 0,
   review = emptyReview(),
-  protectSystemFiles = true,
   unknownSelectedBrowsers = [],
   cleanupSelected = false,
   onCleanupSelectedChange = vi.fn(),
@@ -52,7 +51,6 @@ function renderDialog({
       folderCount={folderCount}
       profileCount={profileCount}
       reviewState={reviewState}
-      protectSystemFiles={protectSystemFiles}
       unknownSelectedBrowsers={unknownSelectedBrowsers}
       cleanupSelected={cleanupSelected}
       onCleanupSelectedChange={onCleanupSelectedChange}
@@ -153,7 +151,9 @@ describe("ConfirmationDialog deletion review", () => {
     const protectedList = screen.getByRole("list", { name: "Protected items" });
     expect(within(protectedList).getByText("/system/config")).toBeInTheDocument();
     expect(
-      within(protectedList).getByText("System location is protected")
+      within(protectedList).getByText(
+        "System or other user location is protected"
+      )
     ).toBeInTheDocument();
 
     await user.click(blockedButton);
@@ -169,8 +169,8 @@ describe("ConfirmationDialog deletion review", () => {
   it("says protected items will be refused while protection is on", () => {
     renderDialog({
       fileCount: 1,
-      protectSystemFiles: true,
       review: emptyReview({
+        protect_system_files: true,
         protected: [
           { path: "/system/config", reason: "protected_system" },
         ],
@@ -187,8 +187,8 @@ describe("ConfirmationDialog deletion review", () => {
     const user = userEvent.setup();
     renderDialog({
       fileCount: 1,
-      protectSystemFiles: false,
       review: emptyReview({
+        protect_system_files: false,
         protected: [
           { path: "/system/config", reason: "protected_system" },
         ],
@@ -221,7 +221,7 @@ describe("ConfirmationDialog deletion review", () => {
 });
 
 describe("ConfirmationDialog browser cleanup", () => {
-  it("always says an open selected browser will close, with all its profiles", () => {
+  it("always says selected browsers will close completely", () => {
     renderDialog({ profileCount: 1 });
     expect(screen.getByText(BROWSER_CLOSE_LINE)).toBeInTheDocument();
     expect(screen.queryByText(/Running now and will close/)).not.toBeInTheDocument();
@@ -281,7 +281,6 @@ describe("ConfirmationDialog free-space cleanup", () => {
             cleanup: { free_space: true, restart_to_finish: false },
           }),
         }}
-        protectSystemFiles
         unknownSelectedBrowsers={[]}
         cleanupSelected={false}
         onCleanupSelectedChange={onCleanupSelectedChange}
@@ -317,7 +316,6 @@ describe("ConfirmationDialog free-space cleanup", () => {
             cleanup: { free_space: true, restart_to_finish: false },
           }),
         }}
-        protectSystemFiles
         unknownSelectedBrowsers={[]}
         cleanupSelected
         onCleanupSelectedChange={onCleanupSelectedChange}

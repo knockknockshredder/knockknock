@@ -52,6 +52,8 @@ pub struct DeletionReview {
     pub blocked: Vec<BlockedItem>,
     pub browsers_to_close: Vec<BrowserToClose>,
     pub cleanup: CleanupOffer,
+    /// The stored protection value this review actually used.
+    pub protect_system_files: bool,
 }
 
 pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> DeletionReview {
@@ -64,6 +66,7 @@ pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> Dele
             free_space: false,
             restart_to_finish: false,
         },
+        protect_system_files: protection.protect_system_files,
     };
     let mut record = RunRecord::new(RunId(String::new()));
     for path in &request.targets {
@@ -316,6 +319,38 @@ mod tests {
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);
         std::fs::set_permissions(&protected_file, permissions).expect("restore permissions");
+    }
+
+    #[test]
+    fn review_reports_the_protection_mode_it_used() {
+        let with_protection = review_deletion(&request(Vec::new()), &protection(Vec::new(), true));
+        assert!(with_protection.protect_system_files);
+
+        let without_protection =
+            review_deletion(&request(Vec::new()), &protection(Vec::new(), false));
+        assert!(!without_protection.protect_system_files);
+    }
+
+    #[test]
+    fn the_app_folder_is_blocked_even_when_protection_is_off() {
+        let program = std::env::current_exe().expect("current executable");
+
+        let review = review_deletion(
+            &request(vec![path_string(&program)]),
+            &Protection {
+                locations: ProtectedLocations::detect().expect("protected locations"),
+                protect_system_files: false,
+            },
+        );
+
+        assert!(review.protected.is_empty(), "{:?}", review.protected);
+        assert_eq!(
+            review.blocked,
+            vec![BlockedItem {
+                path: path_string(&program),
+                reason: FailureReason::AppFolder,
+            }]
+        );
     }
 
     #[test]

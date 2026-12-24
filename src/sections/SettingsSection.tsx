@@ -80,7 +80,7 @@ export function SettingsSection() {
         </h2>
         <ToggleSetting
           label="Protect system files"
-          description="Refuse system locations, drive roots, and the home folder"
+          description="Refuse system files, other users' files, drive roots, and your home folder"
           checked={protectSystemFiles}
           onCheckedChange={(enabled) => {
             if (enabled) {
@@ -98,8 +98,8 @@ export function SettingsSection() {
             <AlertDialogHeader>
               <AlertDialogTitle>Turn off system file protection?</AlertDialogTitle>
               <AlertDialogDescription>
-                System locations, drive roots, and the home folder will no
-                longer be protected.
+                System files, other users' files, drive roots, and your home
+                folder will no longer be protected.
               </AlertDialogDescription>
             </AlertDialogHeader>
             <AlertDialogFooter>

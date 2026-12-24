@@ -31,6 +31,7 @@ interface SettingsState {
   setRightSidebarWidth: (v: number | ((prev: number) => number)) => void;
   protectSystemFiles: boolean;
   setProtectSystemFiles: (v: boolean) => void;
+  flushSettings: () => Promise<void>;
 }
 
 const SettingsContext = createContext<SettingsState | null>(null);
@@ -72,24 +73,68 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   // Debounce save — collapse rapid events (sidebar drag) into one IPC.
   const saveTimerRef = useRef<number | null>(null);
+  const saveInFlightRef = useRef<Promise<void> | null>(null);
+  const saveChainRef = useRef<Promise<void>>(Promise.resolve());
+  const revisionRef = useRef(0);
+  const savedRevisionRef = useRef(0);
+
+  const performSave = useCallback((): Promise<void> => {
+    const revision = revisionRef.current;
+    const settings: AppSettings = {
+      auto_clear_log: stateRef.current.autoClearLog,
+      log_obfuscation: stateRef.current.logObfuscation,
+      left_sidebar_width: stateRef.current.leftSidebarWidth,
+      right_sidebar_width: stateRef.current.rightSidebarWidth,
+      protect_system_files: stateRef.current.protectSystemFiles,
+    };
+    const save = saveChainRef.current
+      .then(() => invoke<void>("save_settings", { settings }))
+      .then(() => {
+        savedRevisionRef.current = Math.max(savedRevisionRef.current, revision);
+      });
+    saveChainRef.current = save.then(
+      () => undefined,
+      () => undefined,
+    );
+    saveInFlightRef.current = save;
+    const clearInFlight = () => {
+      if (saveInFlightRef.current === save) saveInFlightRef.current = null;
+    };
+    save.then(clearInFlight, clearInFlight);
+    return save;
+  }, []);
+
   const scheduleSave = useCallback(() => {
     if (!loaded) return;
+    revisionRef.current += 1;
     if (saveTimerRef.current !== null) {
       clearTimeout(saveTimerRef.current);
     }
-      saveTimerRef.current = window.setTimeout(() => {
-        const settings: AppSettings = {
-          auto_clear_log: stateRef.current.autoClearLog,
-          log_obfuscation: stateRef.current.logObfuscation,
-          left_sidebar_width: stateRef.current.leftSidebarWidth,
-          right_sidebar_width: stateRef.current.rightSidebarWidth,
-          protect_system_files: stateRef.current.protectSystemFiles,
-        };
-      invoke<void>("save_settings", { settings }).catch((e) => {
+    saveTimerRef.current = window.setTimeout(() => {
+      saveTimerRef.current = null;
+      void performSave().catch((e) => {
         console.error("[KnockKnock] Failed to save settings:", e);
       });
     }, 250);
-  }, [loaded]);
+  }, [loaded, performSave]);
+
+  const flushSettings = useCallback(async () => {
+    for (;;) {
+      if (saveTimerRef.current !== null) {
+        clearTimeout(saveTimerRef.current);
+        saveTimerRef.current = null;
+      }
+      if (saveInFlightRef.current !== null) {
+        await saveInFlightRef.current;
+        continue;
+      }
+      if (savedRevisionRef.current < revisionRef.current) {
+        await performSave();
+        continue;
+      }
+      return;
+    }
+  }, [performSave]);
 
   // Load settings from Rust on mount
   useEffect(() => {
@@ -117,23 +162,18 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     return () => {
       if (saveTimerRef.current !== null) {
         clearTimeout(saveTimerRef.current);
-        const settings: AppSettings = {
-          auto_clear_log: stateRef.current.autoClearLog,
-          log_obfuscation: stateRef.current.logObfuscation,
-          left_sidebar_width: stateRef.current.leftSidebarWidth,
-          right_sidebar_width: stateRef.current.rightSidebarWidth,
-          protect_system_files: stateRef.current.protectSystemFiles,
-        };
+        saveTimerRef.current = null;
         // Synchronous-style IPC at unmount — async fire-and-forget.
-        invoke<void>("save_settings", { settings }).catch((e) => {
+        void performSave().catch((e) => {
           console.error("[KnockKnock] Failed to flush settings on close:", e);
         });
       }
     };
-  }, []);
+  }, [performSave]);
 
   const setAutoClearLog = useCallback(
     (v: boolean) => {
+      stateRef.current = { ...stateRef.current, autoClearLog: v };
       setAutoClearLogState(v);
       scheduleSave();
     },
@@ -142,6 +182,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   const setLogObfuscation = useCallback(
     (v: LogObfuscation) => {
+      stateRef.current = { ...stateRef.current, logObfuscation: v };
       setLogObfuscationState(v);
       scheduleSave();
     },
@@ -150,10 +191,11 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   const setLeftSidebarWidth = useCallback(
     (v: number | ((prev: number) => number)) => {
-      setLeftSidebarWidthState((prev) => {
-        const next = typeof v === "function" ? v(prev) : v;
-        return clampSidebarWidth(next);
-      });
+      const next = clampSidebarWidth(
+        typeof v === "function" ? v(stateRef.current.leftSidebarWidth) : v,
+      );
+      stateRef.current = { ...stateRef.current, leftSidebarWidth: next };
+      setLeftSidebarWidthState(next);
       scheduleSave();
     },
     [scheduleSave],
@@ -161,10 +203,11 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   const setRightSidebarWidth = useCallback(
     (v: number | ((prev: number) => number)) => {
-      setRightSidebarWidthState((prev) => {
-        const next = typeof v === "function" ? v(prev) : v;
-        return clampSidebarWidth(next);
-      });
+      const next = clampSidebarWidth(
+        typeof v === "function" ? v(stateRef.current.rightSidebarWidth) : v,
+      );
+      stateRef.current = { ...stateRef.current, rightSidebarWidth: next };
+      setRightSidebarWidthState(next);
       scheduleSave();
     },
     [scheduleSave],
@@ -172,6 +215,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
 
   const setProtectSystemFiles = useCallback(
     (v: boolean) => {
+      stateRef.current = { ...stateRef.current, protectSystemFiles: v };
       setProtectSystemFilesState(v);
       scheduleSave();
     },
@@ -191,6 +235,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         setRightSidebarWidth,
         protectSystemFiles,
         setProtectSystemFiles,
+        flushSettings,
       }}
     >
       {children}

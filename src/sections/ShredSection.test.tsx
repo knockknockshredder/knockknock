@@ -8,7 +8,8 @@ import { ShredSection, computeProgressPercent } from "./ShredSection";
 import { FileListItem } from "@/components/shred/FileListItem";
 import type { ProgressEvent } from "@/types";
 
-const { invokeMock, listenMock, browserState, browsersForContext } = vi.hoisted(() => {
+const { invokeMock, listenMock, browserState, browsersForContext, flushSettingsMock } =
+  vi.hoisted(() => {
   const browserState = {
     browsers: [] as Array<{
       id: string;
@@ -37,7 +38,13 @@ const { invokeMock, listenMock, browserState, browsersForContext } = vi.hoisted(
     normalizedBrowserLists.set(browserState.browsers, normalized);
     return normalized;
   };
-  return { invokeMock: vi.fn(), listenMock: vi.fn(), browserState, browsersForContext };
+    return {
+      invokeMock: vi.fn(),
+      listenMock: vi.fn(),
+      browserState,
+      browsersForContext,
+      flushSettingsMock: vi.fn(),
+    };
 });
 
 vi.mock("@tauri-apps/api/core", () => ({
@@ -52,6 +59,7 @@ vi.mock("@tauri-apps/api/core", () => ({
         blocked: [],
         browsers_to_close: [],
         cleanup: { free_space: false, restart_to_finish: false },
+        protect_system_files: true,
       };
     }
     if (command !== "check_browser_running_states" || result.length > 0) {
@@ -84,7 +92,7 @@ vi.mock("@/contexts/SettingsContext", () => ({
   useSettings: () => ({
     logObfuscation: "none",
     autoClearLog: false,
-    protectSystemFiles: true,
+    flushSettings: () => flushSettingsMock(),
   }),
 }));
 
@@ -181,6 +189,8 @@ describe("ShredSection executeShred", () => {
   beforeEach(() => {
     invokeMock.mockReset();
     listenMock.mockReset();
+    flushSettingsMock.mockReset();
+    flushSettingsMock.mockResolvedValue(undefined);
     listenMock.mockResolvedValue(() => {});
     browserState.browsers = [];
     browserState.rescanBrowsers.mockReset();
@@ -318,6 +328,8 @@ describe("ShredSection policy wiring", () => {
   beforeEach(() => {
     invokeMock.mockReset();
     listenMock.mockReset();
+    flushSettingsMock.mockReset();
+    flushSettingsMock.mockResolvedValue(undefined);
     listenMock.mockResolvedValue(() => {});
     browserState.browsers = [];
     browserState.rescanBrowsers.mockReset();
@@ -560,6 +572,7 @@ describe("ShredSection policy wiring", () => {
         blocked: [],
         browsers_to_close: [],
         cleanup: { free_space: false, restart_to_finish: false },
+        protect_system_files: true,
       });
     });
     expect(
@@ -609,6 +622,28 @@ describe("ShredSection policy wiring", () => {
     expect(invokeMock).not.toHaveBeenCalledWith("execute_roots", expect.anything());
   });
 
+  it("blocks executing and shows the check failed state when the pre-execution settings save fails", async () => {
+    flushSettingsMock
+      .mockResolvedValueOnce(undefined)
+      .mockRejectedValueOnce(new Error("save failed"));
+    await renderWithOneFile();
+
+    const user = userEvent.setup();
+    await user.click(
+      screen.getByRole("button", { name: /Delete Selected/ })
+    );
+    const deleteButton = await screen.findByRole("button", { name: "DELETE" });
+    expect(deleteButton).toBeEnabled();
+    expect(flushSettingsMock).toHaveBeenCalledTimes(1);
+    await user.click(deleteButton);
+
+    expect(await screen.findByText("Deletion check failed.")).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "DELETE" })).toBeDisabled();
+    expect(flushSettingsMock).toHaveBeenCalledTimes(2);
+    expect(invokeMock).not.toHaveBeenCalledWith("begin_shred_operation");
+    expect(invokeMock).not.toHaveBeenCalledWith("execute_roots", expect.anything());
+  });
+
   it("allows the whole operation when a selected browser is running and names it as closing", async () => {
     browserState.browsers = [
       {
@@ -649,6 +684,7 @@ describe("ShredSection policy wiring", () => {
           blocked: [],
           browsers_to_close: [{ browser_id: "chrome", name: "Chrome" }],
           cleanup: { free_space: false, restart_to_finish: false },
+          protect_system_files: true,
         });
       }
       if (command === "check_browser_running_states") {
@@ -1930,6 +1966,7 @@ describe("ShredSection free-space cleanup", () => {
           blocked: [],
           browsers_to_close: [],
           cleanup: { free_space: true, restart_to_finish: false },
+          protect_system_files: true,
         });
       }
       if (command === "check_browser_running_states") return Promise.resolve([]);
@@ -1969,6 +2006,8 @@ describe("ShredSection free-space cleanup", () => {
     setPlatform(LINUX_UA);
     invokeMock.mockReset();
     listenMock.mockReset();
+    flushSettingsMock.mockReset();
+    flushSettingsMock.mockResolvedValue(undefined);
     listenMock.mockResolvedValue(() => {});
     browserState.browsers = [];
     browserState.rescanBrowsers.mockReset();

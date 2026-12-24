@@ -269,7 +269,7 @@ describe("FileDropZone", () => {
     await waitFor(() =>
       expect(addLogEntryMock).toHaveBeenCalledWith(
         "warning",
-        "/home/u/secret: System location is protected"
+        "/home/u/secret: System or other user location is protected"
       )
     );
     expect(addLogEntryMock).toHaveBeenCalledWith(
