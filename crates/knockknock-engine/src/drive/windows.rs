@@ -67,20 +67,10 @@ fn query_seek_penalty(drive_letter: &str) -> Option<bool> {
             None::<HANDLE>,
         ) {
             Ok(h) => h,
-            Err(_) => {
-                eprintln!(
-                    "[KnockKnock] Failed to open volume handle for {}: CreateFileW error",
-                    device_path
-                );
-                return None;
-            }
+            Err(_) => return None,
         };
 
         if handle == INVALID_HANDLE_VALUE {
-            eprintln!(
-                "[KnockKnock] Failed to open volume handle for {}: INVALID_HANDLE_VALUE",
-                device_path
-            );
             return None;
         }
 
@@ -112,10 +102,6 @@ fn query_seek_penalty(drive_letter: &str) -> Option<bool> {
             // IncursSeekPenalty == false ⟹ SSD (no seek penalty)
             Some(result.IncursSeekPenalty)
         } else {
-            eprintln!(
-                "[KnockKnock] IOCTL_STORAGE_QUERY_PROPERTY failed for {}: status={:?}, bytes_returned={}",
-                device_path, status, bytes_returned
-            );
             None
         }
     }

@@ -30,7 +30,6 @@ pub fn detect_browsers() -> Vec<DetectedBrowser> {
 
         for base_path in &base_paths {
             if base_path.exists() {
-                eprintln!("[detect_browsers] found base_path: {:?}", base_path);
                 // Find all profiles in this browser
                 let profile_paths = find_browser_profiles(base_path, browser_path);
                 let mut profiles = Vec::new();

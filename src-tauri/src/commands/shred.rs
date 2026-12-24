@@ -589,6 +589,12 @@ fn run_windows_picker(options: u32) -> Result<Vec<String>, String> {
         .map_err(|_| "File picker STA thread panicked".to_string())?
 }
 
+/// Keep what is picked out of the Windows recent-files list.
+#[cfg(windows)]
+fn unrecorded(options: u32) -> u32 {
+    options | windows::Win32::UI::Shell::FOS_DONTADDTORECENT.0
+}
+
 #[cfg(windows)]
 fn run_windows_picker_sta(options: u32) -> Result<Vec<String>, String> {
     use windows::Win32::System::Com::{
@@ -618,7 +624,7 @@ fn run_windows_picker_sta(options: u32) -> Result<Vec<String>, String> {
                     .map_err(|e| format!("Failed to create file dialog: {}", e))?;
 
             dialog
-                .SetOptions(FILEOPENDIALOGOPTIONS(options))
+                .SetOptions(FILEOPENDIALOGOPTIONS(unrecorded(options)))
                 .map_err(|e| format!("Failed to set dialog options: {}", e))?;
 
             // `None` here means no parent HWND â€” fine for a modeless top-level
@@ -706,6 +712,18 @@ mod tests {
     };
     use knockknock_engine::shredder::types::{FailureReason, RefusedPath};
     use std::path::{Path, PathBuf};
+
+    #[cfg(windows)]
+    #[test]
+    fn pickers_do_not_add_to_recent_files() {
+        use knockknock_engine::shredder::root_execution::windows::{
+            file_picker_options, folder_picker_options,
+        };
+        for options in [file_picker_options(), folder_picker_options()] {
+            let set = super::unrecorded(options);
+            assert_eq!(set, options | 0x0200_0000);
+        }
+    }
 
     /// Restores the test executable's `settings.json` when dropped, so a
     /// failing assertion cannot leave a stored setting behind.

@@ -30,11 +30,6 @@ pub async fn shred_browser_data(
     app: AppHandle,
     request: BrowserShredRequest,
 ) -> Result<knockknock_engine::shredder::root_execution::types::BatchRootResult, String> {
-    eprintln!(
-        "[shred_browser_data] called for browser={}, profile={}",
-        request.browser_name, request.profile_path
-    );
-
     let cancel = knockknock_engine::shredder::cancel::get_global_token().ok_or_else(|| {
         "No active shred operation; call begin_shred_operation before shredding browser data."
             .to_string()
