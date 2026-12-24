@@ -8,7 +8,7 @@ use crate::shredder::progress::NoopProgressReporter;
 use crate::shredder::storage::{
     lacks_named_streams, record_before_write, Backing, OverwriteExpectation,
 };
-use crate::shredder::types::{DeletionPolicy, RecoverableReason, WriteCheckOutcome};
+use crate::shredder::types::{DeletionPolicy, WriteCheckOutcome};
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
@@ -76,10 +76,14 @@ fn overwrite_stream(
     let label = PathBuf::from(OsString::from_wide(name));
     let io_error = |error| ShredError::from_io_error(label.clone(), error);
     let mut stream = open_stream(node, name).map_err(io_error)?;
-    let before = record_before_write(&stream, Backing::named_stream());
-    let size = stream.metadata().map_err(io_error)?.len();
-    let mut outcome =
-        engine::overwrite_file(&mut stream, size, policy, &NoopProgressReporter, &label)?;
+    let before = record_before_write(&stream, Backing::named_stream()).map_err(io_error)?;
+    let mut outcome = engine::overwrite_file(
+        &mut stream,
+        before.len(),
+        policy,
+        &NoopProgressReporter,
+        &label,
+    )?;
     if outcome.state != OverwriteState::Completed
         || outcome.write_check == WriteCheckOutcome::Failed
     {
@@ -87,11 +91,6 @@ fn overwrite_stream(
             .issues
             .pop()
             .unwrap_or(ShredError::WriteCheckFailed { path: label }));
-    }
-    if stream.metadata().map_err(io_error)?.len() != size {
-        return Ok(OverwriteExpectation::NotInPlace(
-            RecoverableReason::OverwriteIncomplete,
-        ));
     }
     Ok(before.after_sync(&stream))
 }
@@ -251,7 +250,7 @@ mod tests {
 #[cfg(all(test, feature = "disposable-tests"))]
 mod real_disk_tests {
     use super::*;
-    use crate::shredder::types::{DeletionMethod, WriteCheck};
+    use crate::shredder::types::{DeletionMethod, RecoverableReason, WriteCheck};
     use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsHandle;
     use std::path::Path;

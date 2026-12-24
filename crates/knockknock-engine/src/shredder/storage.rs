@@ -137,15 +137,21 @@ impl OpenedForWrite {
 /// `read_only` must have been opened without write access. On Windows, a
 /// handle that can write yields [`RecoverableReason::AllocationUnknown`].
 ///
+/// An error means that `open` failed or that the opened file's length could
+/// not be read; nothing was written either way.
+///
 /// The caller must refuse network targets first.
-pub fn open_for_overwrite<E>(
+pub fn open_for_overwrite<E: From<std::io::Error>>(
     read_only: &File,
     open: impl FnOnce() -> Result<File, E>,
 ) -> Result<OpenedForWrite, E> {
     let inspected = platform::external_backing(read_only);
     let file = open()?;
-    let backing = backing_if_same(inspected, same_file(read_only, &file));
-    let before = record_before_write(&file, backing);
+    let same = identity(read_only)
+        .zip(identity(&file))
+        .map(|(inspected, opened)| inspected == opened);
+    let backing = backing_if_same(inspected, same);
+    let before = record_before_write(&file, backing)?;
     Ok(OpenedForWrite { file, before })
 }
 
@@ -157,57 +163,45 @@ fn backing_if_same(inspected: Option<RecoverableReason>, same: Option<bool>) -> 
     }
 }
 
-/// Whether two open handles refer to the same file. `None` when the platform
-/// cannot tell.
+/// The volume and file numbers behind an open handle. `None` when the platform
+/// cannot tell. The streams of one file share them.
 #[cfg(unix)]
-fn same_file(a: &File, b: &File) -> Option<bool> {
-    use std::os::fd::AsRawFd;
-    let stat = |file: &File| -> Option<libc::stat> {
-        // SAFETY: all-zero is a valid `stat`; the call fills the whole
-        // structure on success.
-        let mut value = unsafe { std::mem::zeroed::<libc::stat>() };
-        // SAFETY: the descriptor is open and `value` is writable for its size.
-        if unsafe { libc::fstat(file.as_raw_fd(), &mut value) } != 0 {
-            return None;
-        }
-        Some(value)
-    };
-    let a = stat(a)?;
-    let b = stat(b)?;
-    Some(a.st_dev == b.st_dev && a.st_ino == b.st_ino)
+fn identity(file: &File) -> Option<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let metadata = file.metadata().ok()?;
+    Some((metadata.dev(), metadata.ino()))
 }
 
-/// Whether two open handles refer to the same file. `None` when the platform
-/// cannot tell.
+/// The volume and file numbers behind an open handle. `None` when the platform
+/// cannot tell. The streams of one file share them.
 #[cfg(windows)]
-fn same_file(a: &File, b: &File) -> Option<bool> {
+fn identity(file: &File) -> Option<(u64, u64)> {
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
     use windows_sys::Win32::Storage::FileSystem::{
         GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
     };
-    let information = |file: &File| -> Option<BY_HANDLE_FILE_INFORMATION> {
-        // SAFETY: all-zero is a valid output value for this call.
-        let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
-        // SAFETY: the handle is open and `information` is writable for its
-        // size.
-        let ok =
-            unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) };
-        (ok != 0).then_some(information)
-    };
-    let a = information(a)?;
-    let b = information(b)?;
-    Some(
-        a.dwVolumeSerialNumber == b.dwVolumeSerialNumber
-            && a.nFileIndexHigh == b.nFileIndexHigh
-            && a.nFileIndexLow == b.nFileIndexLow,
-    )
+    // SAFETY: all-zero is a valid output value for this call.
+    let mut information = unsafe { std::mem::zeroed::<BY_HANDLE_FILE_INFORMATION>() };
+    // SAFETY: the handle is open and `information` is writable for its size.
+    let ok =
+        unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut information) };
+    (ok != 0).then(|| {
+        (
+            u64::from(information.dwVolumeSerialNumber),
+            u64::from(information.nFileIndexHigh) << 32 | u64::from(information.nFileIndexLow),
+        )
+    })
 }
 
 /// What was recorded about one file before the first write.
 #[derive(Debug)]
 #[must_use]
-pub struct BeforeWrite(Result<Vec<Range>, RecoverableReason>);
+pub struct BeforeWrite {
+    identity: Option<(u64, u64)>,
+    len: u64,
+    ranges: Result<Vec<Range>, RecoverableReason>,
+}
 
 /// Record where the file's content is, on the handle that will overwrite it
 /// and before its first write.
@@ -217,24 +211,50 @@ pub struct BeforeWrite(Result<Vec<Range>, RecoverableReason>);
 /// [`Backing::named_stream`] directly.
 ///
 /// The caller must refuse network targets first.
-pub(crate) fn record_before_write(file: &File, backing: Backing) -> BeforeWrite {
-    BeforeWrite(record(volume_expectation(file), backing, || {
-        platform::file_facts(file)
-    }))
+pub(crate) fn record_before_write(file: &File, backing: Backing) -> std::io::Result<BeforeWrite> {
+    Ok(BeforeWrite {
+        identity: identity(file),
+        len: file.metadata()?.len(),
+        ranges: record(volume_expectation(file), backing, || {
+            platform::file_facts(file)
+        }),
+    })
 }
 
 impl BeforeWrite {
+    /// The length the passes have to cover.
+    pub fn len(&self) -> u64 {
+        self.len
+    }
+
+    /// Whether there is nothing to overwrite.
+    pub fn is_empty(&self) -> bool {
+        self.len == 0
+    }
+
     /// The answer for the file, after the last pass was synced. `InPlace` only
     /// if nothing was against it before, the volume still allows it, and the
     /// content did not move.
     ///
-    /// `file` is the handle that was recorded. Call this only after the last
-    /// pass was written and synced. A volume change made between this check
+    /// `file` is the handle that was recorded; another file gets
+    /// [`RecoverableReason::AllocationUnknown`], and a length other than
+    /// [`Self::len`] gets [`RecoverableReason::OverwriteIncomplete`]. Call this
+    /// only after every pass was written and the file was synced: nothing here
+    /// can tell. A volume change made between this check
     /// and the one before the write is caught here while it still shows in the
     /// volume's layers. A snapshot created and removed between the two checks
     /// cannot be seen.
     pub fn after_sync(self, file: &File) -> OverwriteExpectation {
-        compare(self.0, volume_expectation(file), || {
+        use OverwriteExpectation::NotInPlace;
+        if self.identity.is_none() || identity(file) != self.identity {
+            return NotInPlace(RecoverableReason::AllocationUnknown);
+        }
+        match file.metadata() {
+            Ok(metadata) if metadata.len() == self.len => {}
+            Ok(_) => return NotInPlace(RecoverableReason::OverwriteIncomplete),
+            Err(_) => return NotInPlace(RecoverableReason::AllocationUnknown),
+        }
+        compare(self.ranges, volume_expectation(file), || {
             platform::file_facts(file)
         })
     }
@@ -1817,6 +1837,42 @@ mod tests {
         compare(recorded, OverwriteExpectation::InPlace, || after)
     }
 
+    fn recorded(path: &std::path::Path) -> BeforeWrite {
+        record_before_write(&File::open(path).unwrap(), Backing(None)).unwrap()
+    }
+
+    #[test]
+    fn after_sync_refuses_another_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let (first, second) = (dir.path().join("first"), dir.path().join("second"));
+        std::fs::write(&first, [0x5A; 5000]).unwrap();
+        std::fs::write(&second, [0x5A; 5000]).unwrap();
+        let before = recorded(&first);
+        assert_eq!(before.len(), 5000);
+        assert_eq!(
+            before.after_sync(&File::open(&second).unwrap()),
+            not_in_place(Reason::AllocationUnknown)
+        );
+    }
+
+    /// Also within the last block, where no new block shows the change.
+    #[test]
+    fn after_sync_refuses_a_changed_length() {
+        let dir = tempfile::tempdir().unwrap();
+        for length in [5001, 4999] {
+            let path = dir.path().join(length.to_string());
+            std::fs::write(&path, [0x5A; 5000]).unwrap();
+            let before = recorded(&path);
+            let file = File::options().write(true).open(&path).unwrap();
+            file.set_len(length).unwrap();
+            assert_eq!(
+                before.after_sync(&File::open(&path).unwrap()),
+                not_in_place(Reason::OverwriteIncomplete),
+                "{length}"
+            );
+        }
+    }
+
     #[test]
     fn a_backing_answer_is_kept_only_for_the_same_file() {
         assert_eq!(backing_if_same(None, Some(true)).0, None);
@@ -2010,7 +2066,10 @@ mod real_disk_tests {
         let read_only = File::open(&first).unwrap();
         let opened =
             open_for_overwrite(&read_only, || Ok::<_, std::io::Error>(open_rw(&second))).unwrap();
-        assert_eq!(opened.before.0, Err(RecoverableReason::AllocationUnknown));
+        assert_eq!(
+            opened.before.ranges,
+            Err(RecoverableReason::AllocationUnknown)
+        );
     }
 
     /// The volume is asked again after the sync: a volume that does not allow
@@ -2024,9 +2083,11 @@ mod real_disk_tests {
         let dir = tempfile::tempdir_in("/dev/shm").unwrap();
         let path = dir.path().join("target");
         create(&path, 0);
-        let recorded = BeforeWrite(Ok(Vec::new()));
+        let file = File::open(&path).unwrap();
+        let mut recorded = record_before_write(&file, Backing(None)).unwrap();
+        recorded.ranges = Ok(Vec::new());
         assert_eq!(
-            recorded.after_sync(&File::open(&path).unwrap()),
+            recorded.after_sync(&file),
             OverwriteExpectation::NotInPlace(RecoverableReason::FilesystemUnknown)
         );
     }
@@ -2174,18 +2235,21 @@ mod real_disk_tests {
             // Why the check must come first: after the open for writing the
             // file no longer shows that it was compressed.
             let (_, before) = open_with_check(&path).into_parts();
-            assert!(before.0.is_ok(), "{before:?}");
+            assert!(before.ranges.is_ok(), "{before:?}");
         }
 
         #[test]
         fn a_handle_with_write_access_cannot_answer_for_the_backing() {
             let (_dir, path) = plain(1024 * 1024);
-            assert!(before_of(&path).0.is_ok());
+            assert!(before_of(&path).ranges.is_ok());
             let write_handle = open_rw(&path);
             let opened =
                 open_for_overwrite(&write_handle, || Ok::<_, std::io::Error>(open_rw(&path)))
                     .unwrap();
-            assert_eq!(opened.before.0, Err(RecoverableReason::AllocationUnknown));
+            assert_eq!(
+                opened.before.ranges,
+                Err(RecoverableReason::AllocationUnknown)
+            );
         }
     }
 
@@ -2249,14 +2313,14 @@ mod real_disk_tests {
                     open_for_overwrite(&read_only, || Ok::<_, std::io::Error>(open_rw(&original)))
                         .unwrap();
                 drop(read_only);
-                if opened.before.0.is_ok() || attempts == 300 {
+                if opened.before.ranges.is_ok() || attempts == 300 {
                     break opened;
                 }
                 attempts += 1;
                 std::thread::sleep(std::time::Duration::from_millis(100));
             };
             assert!(
-                opened.before.0.is_ok(),
+                opened.before.ranges.is_ok(),
                 "after {attempts} waits: {:?}",
                 opened.before
             );
