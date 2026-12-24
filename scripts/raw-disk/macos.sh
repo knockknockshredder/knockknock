@@ -67,11 +67,11 @@ esac
 case "$mount" in
   /|/dev/*|/proc/*|/sys/*|/Volumes) die "refusing mount path: $mount" ;;
 esac
-case "$(basename -- "$image")" in
+case "$(basename "$image")" in
   raw-disk*.dmg) ;;
   *) die "image name must match raw-disk*.dmg: $image" ;;
 esac
-case "$(basename -- "$mount")" in
+case "$(basename "$mount")" in
   raw-disk*) ;;
   *) die "mount name must start with raw-disk: $mount" ;;
 esac
@@ -79,7 +79,20 @@ esac
 [ ! -b "$mount" ] || die "refusing block device: $mount"
 
 image_attached() {
-  hdiutil info 2>/dev/null | grep -F "image-path      : $image" >/dev/null
+  hdiutil info 2>/dev/null | awk -v img="$image" '
+    $1 == "image-path" && index($0, img) > 0 { found = 1 }
+    END { exit(found ? 0 : 1) }
+  '
+}
+
+attached_device() {
+  hdiutil info 2>/dev/null | awk -v img="$image" '
+    $1 == "image-path" { in_image = index($0, img) > 0; next }
+    in_image && match($0, /\/dev\/disk[0-9]+/) {
+      print substr($0, RSTART, RLENGTH)
+      exit
+    }
+  '
 }
 
 is_mounted_at_target() {
@@ -88,13 +101,13 @@ is_mounted_at_target() {
 
 prepare_mount_dir() {
   if [ ! -d "$mount" ]; then
-    mkdir -p -- "$mount"
+    mkdir -p "$mount"
     if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
-      chown "$SUDO_UID:$SUDO_GID" -- "$mount"
+      chown "$SUDO_UID:$SUDO_GID" "$mount"
     fi
   fi
   [ -d "$mount" ] || die "mount path is not a directory: $mount"
-  if [ -n "$(ls -A -- "$mount" 2>/dev/null || true)" ]; then
+  if [ -n "$(ls -A "$mount" 2>/dev/null || true)" ]; then
     die "refusing to mount over a non-empty directory: $mount"
   fi
 }
@@ -102,19 +115,17 @@ prepare_mount_dir() {
 verify_our_mount() {
   image_attached || die "image is not attached: $image"
   is_mounted_at_target || die "nothing is mounted at $mount"
-  local fstype
-  fstype=$(diskutil info "$mount" 2>/dev/null | awk -F': *' '/Type \(Bundle\)/ {print $2; exit}')
-  case "$fstype" in
-    apfs|APFS) ;;
-    *) die "mounted filesystem is '$fstype', expected APFS" ;;
-  esac
+  if ! diskutil info "$mount" 2>/dev/null |
+    grep -Eiq 'File System Personality:.*APFS|Type \(Bundle\):.*apfs'; then
+    die "filesystem at $mount is not APFS"
+  fi
 }
 
 attach_ours() {
+  local owner=$1
   hdiutil attach -nobrowse -owners on -mountpoint "$mount" "$image" >/dev/null
   verify_our_mount
-  local owner=$1
-  chown "$owner" -- "$mount" || die "could not hand $mount to owner $owner"
+  chown "$owner" "$mount" || die "could not hand $mount to owner $owner"
 }
 
 detach_ours() {
@@ -124,7 +135,24 @@ detach_ours() {
   if is_mounted_at_target; then
     hdiutil detach "$mount" >/dev/null
   else
-    hdiutil detach "$image" >/dev/null
+    local device
+    device=$(attached_device)
+    [ -n "$device" ] || die "image is attached but its device is unknown: $image"
+    hdiutil detach "$device" >/dev/null
+  fi
+}
+
+detach_for_cleanup() {
+  if is_mounted_at_target; then
+    hdiutil detach "$mount" >/dev/null 2>&1 || hdiutil detach -force "$mount" >/dev/null 2>&1 || true
+    return 0
+  fi
+  local device
+  device=$(attached_device || true)
+  if [ -n "$device" ]; then
+    hdiutil detach "$device" >/dev/null 2>&1 || hdiutil detach -force "$device" >/dev/null 2>&1 || true
+  elif image_attached; then
+    hdiutil detach -force "$image" >/dev/null 2>&1 || true
   fi
 }
 
@@ -133,15 +161,9 @@ on_exit() {
   trap - EXIT
   if [ "$rc" -ne 0 ]; then
     echo "raw-disk: operation failed, cleaning up" >&2
-    if image_attached; then
-      if is_mounted_at_target; then
-        hdiutil detach "$mount" >/dev/null 2>&1 || hdiutil detach -force "$mount" >/dev/null 2>&1 || true
-      else
-        hdiutil detach "$image" >/dev/null 2>&1 || hdiutil detach -force "$image" >/dev/null 2>&1 || true
-      fi
-    fi
+    detach_for_cleanup
     if [ -f "$image" ] && [ ! -L "$image" ]; then
-      rm -f -- "$image" || true
+      rm -f "$image" || true
     fi
   fi
   exit "$rc"
@@ -151,10 +173,10 @@ prepare() {
   if [ -e "$image" ] || [ -L "$image" ]; then
     die "refusing to format existing path: $image"
   fi
-  mkdir -p -- "$(dirname -- "$image")"
+  mkdir -p "$(dirname "$image")"
   prepare_mount_dir
   local owner
-  owner=$(stat -f '%u:%g' -- "$mount")
+  owner=$(stat -f '%u:%g' "$mount")
   trap on_exit EXIT
   hdiutil create -size 128m -type UDRW -fs APFS -volname KnockKnockRaw "$image" >/dev/null
   [ -f "$image" ] && [ ! -L "$image" ] || die "hdiutil did not create $image"
@@ -167,7 +189,7 @@ remount() {
   [ -f "$image" ] && [ ! -L "$image" ] || die "image is not a regular file: $image"
   prepare_mount_dir
   local owner
-  owner=$(stat -f '%u:%g' -- "$mount")
+  owner=$(stat -f '%u:%g' "$mount")
   trap on_exit EXIT
   attach_ours "$owner"
   trap - EXIT
@@ -180,14 +202,14 @@ unmount() {
 
 cleanup() {
   if image_attached; then
-    detach_ours || true
+    detach_for_cleanup
   fi
   if [ -e "$image" ] || [ -L "$image" ]; then
     [ -f "$image" ] && [ ! -L "$image" ] || die "refusing to remove non-regular image: $image"
-    rm -f -- "$image"
+    rm -f "$image"
   fi
   if [ -d "$mount" ]; then
-    rmdir -- "$mount" 2>/dev/null || true
+    rmdir "$mount" 2>/dev/null || true
   fi
 }
 

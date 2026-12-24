@@ -61,7 +61,11 @@ function Test-DriveLetterInUse([string]$DriveLetter) {
 }
 
 function Get-OurDiskImage {
-    return Get-DiskImage -ImagePath $Image -ErrorAction SilentlyContinue
+    try {
+        return Get-DiskImage -ImagePath $Image -ErrorAction Stop
+    } catch {
+        return $null
+    }
 }
 
 function Assert-OurDisk([int]$DiskNumber) {
@@ -69,8 +73,8 @@ function Assert-OurDisk([int]$DiskNumber) {
     if ($disk.IsSystem -or $disk.IsBoot) {
         Fail "refusing to touch system or boot disk $DiskNumber"
     }
-    if ($disk.BusType -ne 'File Backed Virtual') {
-        Fail "refusing to touch disk $DiskNumber with bus type $($disk.BusType)"
+    if ($disk.Size -gt 256MB) {
+        Fail "refusing to touch disk $DiskNumber of unexpected size $($disk.Size)"
     }
     return $disk
 }
@@ -96,24 +100,24 @@ function Get-OurPartition([int]$DiskNumber) {
 
 function Ensure-PartitionLetter([int]$DiskNumber, [string]$DesiredLetter) {
     $dataPartition = Get-OurPartition $DiskNumber
-    $partition = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $dataPartition.PartitionNumber
+    $partition = Get-Partition -DiskNumber $DiskNumber -PartitionNumber ($dataPartition.PartitionNumber)
     if ($partition.DriveLetter -eq 0) {
         Add-PartitionAccessPath -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber -AssignDriveLetter -ErrorAction Stop
-        Start-Sleep -Milliseconds 500
-        $partition = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber
+        Start-Sleep -Milliseconds 1000
+        $partition = Get-Partition -DiskNumber $DiskNumber -PartitionNumber ($partition.PartitionNumber)
     }
     $current = $partition.DriveLetter
     if ($current -eq 0) {
         Fail "partition on VHDX disk $DiskNumber has no drive letter"
     }
     if ([string]$current -ne $DesiredLetter) {
-        $other = [string]$current
+        $other = [char][string]$current
         if (Test-DriveLetterInUse $DesiredLetter) {
             Fail "wanted drive letter $DesiredLetter but it is in use"
         }
-        Set-Partition -DriveLetter $other -NewDriveLetter $DesiredLetter -ErrorAction Stop
-        Start-Sleep -Milliseconds 500
-        $partition = Get-Partition -DiskNumber $DiskNumber -PartitionNumber $partition.PartitionNumber
+        Set-Partition -DriveLetter $other -NewDriveLetter ([char]$DesiredLetter) -ErrorAction Stop
+        Start-Sleep -Milliseconds 1000
+        $partition = Get-Partition -DiskNumber $DiskNumber -PartitionNumber ($partition.PartitionNumber)
     }
     if ([string]$partition.DriveLetter -ne $DesiredLetter) {
         Fail "could not assign drive letter $DesiredLetter to VHDX disk $DiskNumber"
@@ -153,13 +157,13 @@ function Prepare {
             Fail "refusing to use drive letter ${letter}: already in use"
         }
         Initialize-Disk -Number $disk.Number -PartitionStyle MBR -ErrorAction Stop | Out-Null
-        $null = New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter $letter -ErrorAction Stop
-        Format-Volume -DriveLetter $letter -FileSystem $fileSystem -NewFileSystemLabel 'KnockKnockRaw' -Confirm:$false -Force -ErrorAction Stop | Out-Null
-        Start-Sleep -Milliseconds 500
+        $null = New-Partition -DiskNumber $disk.Number -UseMaximumSize -DriveLetter ([char]$letter) -ErrorAction Stop
+        Format-Volume -DriveLetter ([char]$letter) -FileSystem $fileSystem -NewFileSystemLabel 'KnockKnockRaw' -Confirm:$false -Force -ErrorAction Stop | Out-Null
+        Start-Sleep -Milliseconds 1000
         if (-not (Test-Path -LiteralPath $mountRoot -PathType Container)) {
             Fail "formatted VHDX is not mounted at $mountRoot"
         }
-        $volume = Get-Volume -DriveLetter $letter -ErrorAction Stop
+        $volume = Get-Volume -DriveLetter ([char]$letter) -ErrorAction Stop
         if ($volume.FileSystem -ne $fileSystem) {
             Fail "volume at $mountRoot is $($volume.FileSystem), expected $fileSystem"
         }
@@ -189,7 +193,7 @@ function Remount {
         Mount-DiskImage -ImagePath $Image -ErrorAction Stop | Out-Null
         $disk = Get-OurAttachedDisk
         Ensure-PartitionLetter $disk.Number $letter
-        Start-Sleep -Milliseconds 500
+        Start-Sleep -Milliseconds 1000
         if (-not (Test-Path -LiteralPath $mountRoot -PathType Container)) {
             Fail "VHDX is not mounted at $mountRoot"
         }
