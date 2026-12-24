@@ -259,7 +259,7 @@ Each item is processed on its own. One failure does not stop the remaining items
 
 Cancelling an active operation does **not** undo work that has already occurred.
 
-KnockKnock stops at the next safe boundary: the file currently being processed completes its overwrite passes, optional final check, and destructive cleanup before Stop takes effect. No further file or target is started. On large files, cancellation can take until the active file completes.
+KnockKnock uses stop-after-current-file cancellation. The file currently being processed completes its overwrite passes, optional final check, journal, rename, and destructive cleanup before Stop takes effect. No further file or target is started. On large files, cancellation can take until the active file completes.
 
 > Do not use cancellation as a recovery mechanism.
 
@@ -271,7 +271,7 @@ SSDs do not behave like magnetic hard drives.
 
 Their controllers use wear leveling and logical-to-physical block remapping. As a result, rewriting a logical file does not guarantee that every physical flash cell previously associated with that file has been overwritten. Extra overwrite passes cannot fix this: the controller may place later writes in different physical locations.
 
-KnockKnock can optionally ask the operating system to trim free space on an affected volume after deletion. This Free-space cleanup is off by default, covers the whole drive, and does not remove snapshots, shadow copies, backups, or data in use. A successful trim request does not prove that physical flash cells were erased.
+KnockKnock can optionally ask the operating system to trim free space on an affected volume after deletion. Free-space cleanup is off by default, covers the whole drive, and does not remove snapshots, shadow copies, backups, or data in use. A successful trim request does not prove that physical flash cells were erased.
 
 Neither file-level overwrite nor operating-system deallocation provides a universal physical-erasure guarantee on SSD hardware.
 

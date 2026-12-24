@@ -420,7 +420,7 @@ network-storage check
    ↓
 hard-link block (preflight; rechecked on the open handle)
    ↓
-media classification (Legacy 3-pass only, per distinct volume)
+media classification (Legacy 3-pass only, per target volume)
    ↓
 open target
    ↓
@@ -447,7 +447,7 @@ clear cleanup journal entry
 
 Zero-length files skip the overwrite, sync, and write-check stages and proceed from the journal step directly through rename and deletion.
 
-The v2 lifecycle contains no truncate step and issues no TRIM/deallocation requests. Optional free-space cleanup is a separate step after deletion (see `cleanup`).
+The v2 lifecycle contains no truncate step and does not request TRIM or other deallocation. Optional free-space cleanup is a separate step after deletion (see `cleanup`).
 
 Exact platform behavior can differ.
 
@@ -506,7 +506,7 @@ Overwrite behavior is policy-driven. Each method fixes its pass sequence; no arb
 * **Automatic** — one pseudorandom logical overwrite pass before removal. No media classification is performed.
 * **Legacy 3-pass** — the fixed zeros → ones → random sequence, reflecting the historical DoD 5220.22-M three-pass practice. It is available only on confirmed magnetic HDD storage: each target's volume is classified before that target is changed, an unconfirmed volume fails only its own targets, and classifier errors fail closed. It is a compatibility option, not a certification.
 
-The deletion pipeline itself performs no mount-wide TRIM/fstrim. Optional free-space cleanup can ask the operating system to trim free space on affected volumes after deletion; it is off by default and never changes a deletion result.
+TRIM/fstrim is not part of the deletion pipeline. Optional free-space cleanup can ask the operating system to trim free space on affected volumes after deletion; it is off by default and never changes a deletion result.
 
 User-facing descriptions should follow [LIMITATIONS.md](LIMITATIONS.md).
 
@@ -676,7 +676,7 @@ The architecture should preserve these invariants:
 9. Elevation remains explicit and least-privilege by default.
 10. Destructive execution must not gain a hidden, remote, or unattended alternate path.
 11. Hard-linked targets are blocked: a target with a link count greater than one is refused at preflight and rechecked against the already-open handle before destructive writes; no override exists.
-12. The deletion pipeline performs no mount-wide TRIM/fstrim. Optional free-space cleanup is a separate, off-by-default step that never changes a deletion result.
+12. TRIM/fstrim is not part of the deletion pipeline. Optional free-space cleanup is a separate, off-by-default step that never changes a deletion result.
 13. One failed item does not stop the remaining items; every failure stays visible with its path and reason.
 14. Path protection is rechecked in the deletion path, and KnockKnock's own program and data folder are always refused.
 
