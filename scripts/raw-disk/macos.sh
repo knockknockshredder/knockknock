@@ -1,0 +1,199 @@
+#!/usr/bin/env bash
+# Creates, APFS-formats, mounts and removes a disposable disk image for the
+# raw-disk test on macOS. Run as root through sudo from the test; the test
+# itself stays a normal user.
+set -euo pipefail
+
+usage() {
+  echo "usage: $0 <prepare|remount|unmount|cleanup> --fs <apfs> --image <path> --mount <path>" >&2
+  exit 2
+}
+
+die() {
+  echo "raw-disk: $*" >&2
+  exit 1
+}
+
+[ "$#" -ge 1 ] || usage
+command=$1
+shift
+fs=
+image=
+mount=
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --fs)
+      [ "$#" -ge 2 ] || usage
+      fs=$2
+      shift 2
+      ;;
+    --image)
+      [ "$#" -ge 2 ] || usage
+      image=$2
+      shift 2
+      ;;
+    --mount)
+      [ "$#" -ge 2 ] || usage
+      mount=$2
+      shift 2
+      ;;
+    *)
+      usage
+      ;;
+  esac
+done
+
+case "$command" in
+  prepare|remount|unmount|cleanup) ;;
+  *) usage ;;
+esac
+[ "$fs" = apfs ] || die "unsupported filesystem: $fs"
+[ -n "$image" ] || usage
+[ -n "$mount" ] || usage
+
+[ "$(id -u)" -eq 0 ] || die "must run as root (use sudo)"
+
+case "$image" in
+  /*) ;;
+  *) die "image path must be absolute: $image" ;;
+esac
+case "$mount" in
+  /*) ;;
+  *) die "mount path must be absolute: $mount" ;;
+esac
+case "$image" in
+  /dev/*|/proc/*|/sys/*) die "refusing image path: $image" ;;
+esac
+case "$mount" in
+  /|/dev/*|/proc/*|/sys/*|/Volumes) die "refusing mount path: $mount" ;;
+esac
+case "$(basename -- "$image")" in
+  raw-disk*.dmg) ;;
+  *) die "image name must match raw-disk*.dmg: $image" ;;
+esac
+case "$(basename -- "$mount")" in
+  raw-disk*) ;;
+  *) die "mount name must start with raw-disk: $mount" ;;
+esac
+[ ! -b "$image" ] || die "refusing block device: $image"
+[ ! -b "$mount" ] || die "refusing block device: $mount"
+
+image_attached() {
+  hdiutil info 2>/dev/null | grep -F "image-path      : $image" >/dev/null
+}
+
+is_mounted_at_target() {
+  mount | grep -F " on $mount (" >/dev/null
+}
+
+prepare_mount_dir() {
+  if [ ! -d "$mount" ]; then
+    mkdir -p -- "$mount"
+    if [ -n "${SUDO_UID:-}" ] && [ -n "${SUDO_GID:-}" ]; then
+      chown "$SUDO_UID:$SUDO_GID" -- "$mount"
+    fi
+  fi
+  [ -d "$mount" ] || die "mount path is not a directory: $mount"
+  if [ -n "$(ls -A -- "$mount" 2>/dev/null || true)" ]; then
+    die "refusing to mount over a non-empty directory: $mount"
+  fi
+}
+
+verify_our_mount() {
+  image_attached || die "image is not attached: $image"
+  is_mounted_at_target || die "nothing is mounted at $mount"
+  local fstype
+  fstype=$(diskutil info "$mount" 2>/dev/null | awk -F': *' '/Type \(Bundle\)/ {print $2; exit}')
+  case "$fstype" in
+    apfs|APFS) ;;
+    *) die "mounted filesystem is '$fstype', expected APFS" ;;
+  esac
+}
+
+attach_ours() {
+  hdiutil attach -nobrowse -owners on -mountpoint "$mount" "$image" >/dev/null
+  verify_our_mount
+  local owner=$1
+  chown "$owner" -- "$mount" || die "could not hand $mount to owner $owner"
+}
+
+detach_ours() {
+  if ! image_attached; then
+    return 0
+  fi
+  if is_mounted_at_target; then
+    hdiutil detach "$mount" >/dev/null
+  else
+    hdiutil detach "$image" >/dev/null
+  fi
+}
+
+on_exit() {
+  local rc=$?
+  trap - EXIT
+  if [ "$rc" -ne 0 ]; then
+    echo "raw-disk: operation failed, cleaning up" >&2
+    if image_attached; then
+      if is_mounted_at_target; then
+        hdiutil detach "$mount" >/dev/null 2>&1 || hdiutil detach -force "$mount" >/dev/null 2>&1 || true
+      else
+        hdiutil detach "$image" >/dev/null 2>&1 || hdiutil detach -force "$image" >/dev/null 2>&1 || true
+      fi
+    fi
+    if [ -f "$image" ] && [ ! -L "$image" ]; then
+      rm -f -- "$image" || true
+    fi
+  fi
+  exit "$rc"
+}
+
+prepare() {
+  if [ -e "$image" ] || [ -L "$image" ]; then
+    die "refusing to format existing path: $image"
+  fi
+  mkdir -p -- "$(dirname -- "$image")"
+  prepare_mount_dir
+  local owner
+  owner=$(stat -f '%u:%g' -- "$mount")
+  trap on_exit EXIT
+  hdiutil create -size 128m -type UDRW -fs APFS -volname KnockKnockRaw "$image" >/dev/null
+  [ -f "$image" ] && [ ! -L "$image" ] || die "hdiutil did not create $image"
+  attach_ours "$owner"
+  trap - EXIT
+  echo "RAW_MOUNT=$mount"
+}
+
+remount() {
+  [ -f "$image" ] && [ ! -L "$image" ] || die "image is not a regular file: $image"
+  prepare_mount_dir
+  local owner
+  owner=$(stat -f '%u:%g' -- "$mount")
+  trap on_exit EXIT
+  attach_ours "$owner"
+  trap - EXIT
+  echo "RAW_MOUNT=$mount"
+}
+
+unmount() {
+  detach_ours
+}
+
+cleanup() {
+  if image_attached; then
+    detach_ours || true
+  fi
+  if [ -e "$image" ] || [ -L "$image" ]; then
+    [ -f "$image" ] && [ ! -L "$image" ] || die "refusing to remove non-regular image: $image"
+    rm -f -- "$image"
+  fi
+  if [ -d "$mount" ]; then
+    rmdir -- "$mount" 2>/dev/null || true
+  fi
+}
+
+case "$command" in
+  prepare) prepare ;;
+  remount) remount ;;
+  unmount) unmount ;;
+  cleanup) cleanup ;;
+esac
