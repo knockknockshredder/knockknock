@@ -99,15 +99,15 @@ KnockKnock cannot guarantee that every physical or historical copy of selected i
 
 ### Sanitize an entire storage device
 
-File-level deletion is different from device-level media sanitization.
+File-level deletion is different from device-level media sanitization. A file inside a virtual disk, disk image, or layered storage system is not a direct overwrite of the host drive.
 
 ### Control SSD firmware
 
 KnockKnock cannot directly control flash translation layers, wear leveling, spare blocks, over-provisioned cells, or storage-controller remapping.
 
-### Issue storage-deallocation requests
+### Guarantee physical erasure through free-space cleanup
 
-KnockKnock performs no mount-wide TRIM/fstrim. Storage deallocation is left to the operating system and is independent of KnockKnock.
+KnockKnock can optionally ask the operating system to trim free space on an affected volume after deletion. Free-space cleanup is off by default, covers all free space on that volume, and does not prove that data was physically erased or remove snapshots or other copies.
 
 ### Remove copies outside the selected local target
 
@@ -117,16 +117,18 @@ KnockKnock does not remove:
 * cloud copies;
 * synchronized copies on other devices;
 * remote browser-account data;
-* snapshots outside its control.
+* snapshots outside its control;
+* Windows Volume Shadow Copies or other previous versions.
 
 ### Remove every operating-system record
 
 Operating systems and filesystems may retain:
 
-* filesystem metadata;
+* filesystem metadata, including file names;
 * journal entries;
 * indexing records;
 * crash information;
+* extended attributes, resource forks, and similar attached metadata;
 * other system-managed records.
 
 ### Protect an already-compromised unlocked system
@@ -196,11 +198,11 @@ KnockKnock does not claim to defeat this adversary across all storage technologi
 The frontend presents:
 
 * target selection;
-* destructive confirmation;
+* the pre-deletion review and destructive confirmation;
 * overwrite settings;
 * browser selection;
 * PIN interactions;
-* status and errors.
+* per-item results, status, and errors.
 
 It is not the final authority for filesystem safety.
 
@@ -212,12 +214,13 @@ Security-sensitive validation must not rely only on frontend state.
 
 ### Rust backend
 
-The Rust backend is the authority for:
+The Rust engine crate and Tauri command layer are the authority for:
 
-* path validation;
-* destructive execution;
+* path validation and protection;
+* destructive execution and per-item results;
 * drive classification;
-* browser target operations;
+* browser closing and cleanup;
+* optional free-space cleanup;
 * PIN verification;
 * vault persistence;
 * journal operations;
@@ -239,10 +242,11 @@ This is particularly important for SSDs.
 
 | Threat                                                  | Current mitigation                                                |
 | ------------------------------------------------------- | ----------------------------------------------------------------- |
-| Path points to an unsafe or protected target            | Backend path validation and protected-path checks                 |
+| Path points to an unsafe or protected target            | Backend path validation; protection setting on by default; protection rechecked in the deletion path; app program and data folder always refused |
 | Link redirects deletion                                 | Link/reparse handling and no-follow execution safeguards          |
 | Directory traversal escapes selected root               | Root-scoped platform execution                                    |
 | Target changes between validation and deletion          | Identity checks and handle-relative execution in folder workflows |
+| Entry swapped between check and removal on Unix         | Identity verified immediately before rename/unlink; short window remains if another process can write to the parent directory |
 | Network filesystem behaves unpredictably                | Detected network filesystems are rejected                         |
 | Multiple hard links create ambiguous deletion semantics | Hard links are blocked at preflight and rechecked at execution  |
 | Process interruption during cleanup                     | Durable cleanup journal tracks unresolved operations              |
@@ -250,7 +254,7 @@ This is particularly important for SSDs.
 | Repeated interactive PIN guessing                       | Persistent lockout state                                          |
 | Persisted target list disclosure/tampering              | Authenticated encryption with PIN-derived keys                    |
 | Sensitive paths exposed in KnockKnock log UI            | User-selectable path masking                                      |
-| Browser modified while being cleaned                    | Running-browser detection and warning                             |
+| Browser modified while being cleaned                    | Selected browser is closed first and confirmed exited; cleanup refused while running or state unknown |
 | SSD overwrite interpreted as physical erasure           | SSD-specific warnings and documented limitations                  |
 
 ## PIN Model
