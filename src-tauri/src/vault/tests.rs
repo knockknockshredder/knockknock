@@ -1,8 +1,12 @@
 use super::crypto;
 #[cfg(windows)]
 use super::storage::ProductionVaultIo;
-use super::storage::{FaultInjectingVaultIo, VaultIo, VaultIoFailure, VaultPayloadV2, VaultStore};
+use super::storage::{
+    EraseWarning, FaultInjectingVaultIo, ProductionVaultIo as RealIo, VaultIo, VaultIoFailure,
+    VaultPayloadV2, VaultStore,
+};
 use crate::commands::shred::validate_targets;
+use knockknock_engine::erase::EraseSteps;
 use knockknock_engine::shredder::root_execution::types::{
     TargetAvailability, TargetKind, VaultError, VaultSchemaSource, VaultTarget,
 };
@@ -356,6 +360,7 @@ fn fault_injecting_vault_io_covers_atomic_write_operations() {
         VaultIoFailure::SyncParent,
         VaultIoFailure::CleanupTemp,
     ];
+    // Overwrite and RenameErase are erase steps, covered by their own tests.
 
     for operation in operations {
         let adapter = FaultInjectingVaultIo::failing_at(operation);
@@ -387,6 +392,7 @@ fn fault_injecting_vault_io_covers_atomic_write_operations() {
             VaultIoFailure::CleanupTemp => adapter
                 .cleanup_temp(&temporary_path)
                 .expect_err("cleanup fault should fail"),
+            VaultIoFailure::Overwrite | VaultIoFailure::RenameErase => unreachable!(),
         };
         assert!(matches!(error, VaultError::Io { .. }));
         let _ = fs::remove_file(&temporary_path);
@@ -589,4 +595,528 @@ fn replace_file_windows_invalid_source_preserves_ciphertext() {
     assert!(matches!(error, VaultError::Replace { .. }));
     assert_eq!(before, after);
     assert_no_temporary_files(&tempdir);
+}
+
+const PIN: &str = "123456";
+
+fn list(name: &str) -> Vec<VaultTarget> {
+    vec![v2_target(name, TargetKind::File)]
+}
+
+fn file_names(tempdir: &TempDir) -> Vec<String> {
+    let mut names = fs::read_dir(tempdir.path())
+        .expect("read vault directory")
+        .map(|entry| entry.unwrap().file_name().to_string_lossy().into_owned())
+        .collect::<Vec<_>>();
+    names.sort();
+    names
+}
+
+fn loaded(store: &VaultStore) -> Vec<VaultTarget> {
+    store
+        .load(PIN)
+        .expect("the vault must stay readable")
+        .targets
+}
+
+/// A second name for the vault's current content, so a test can see what
+/// happened to it after the vault name moved on.
+struct Witness {
+    _tempdir: TempDir,
+    path: std::path::PathBuf,
+    original: Vec<u8>,
+}
+
+impl Witness {
+    fn of(store: &VaultStore) -> Self {
+        let tempdir = tempfile::tempdir().expect("witness directory");
+        let path = tempdir.path().join("witness");
+        fs::hard_link(store.path(), &path).expect("hard link the vault");
+        let original = fs::read(&path).expect("read original content");
+        Self {
+            _tempdir: tempdir,
+            path,
+            original,
+        }
+    }
+
+    fn assert_overwritten(&self) {
+        let now = fs::read(&self.path).expect("read witness");
+        assert_eq!(now.len(), self.original.len(), "overwritten in place");
+        assert_ne!(now, self.original, "old content must be overwritten");
+    }
+
+    fn assert_untouched(&self) {
+        assert_eq!(fs::read(&self.path).expect("read witness"), self.original);
+    }
+}
+
+#[test]
+fn saving_an_empty_list_removes_the_vault_and_its_temporary_files() {
+    let (tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    fs::write(tempdir.path().join(".vault.json.1.2.tmp"), b"leftover").unwrap();
+    fs::write(tempdir.path().join("settings.json"), b"{}").unwrap();
+
+    assert_eq!(store.save_v2(&[], PIN).unwrap(), None);
+
+    assert_eq!(file_names(&tempdir), ["settings.json"]);
+    assert!(loaded(&store).is_empty());
+}
+
+#[test]
+fn saving_an_empty_list_without_a_vault_creates_nothing() {
+    let (tempdir, store) = store();
+
+    assert_eq!(store.save_v2(&[], PIN).unwrap(), None);
+
+    assert!(file_names(&tempdir).is_empty());
+}
+
+#[test]
+fn emptying_the_list_overwrites_the_old_content() {
+    let (_tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    let witness = Witness::of(&store);
+
+    store.save_v2(&[], PIN).unwrap();
+
+    witness.assert_overwritten();
+}
+
+#[test]
+fn replacing_the_list_overwrites_the_old_content() {
+    let (tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    let witness = Witness::of(&store);
+
+    assert_eq!(store.save_v2(&list("second"), PIN).unwrap(), None);
+
+    witness.assert_overwritten();
+    assert_eq!(loaded(&store), list("second"));
+    assert_no_temporary_files(&tempdir);
+}
+
+#[test]
+fn rekey_overwrites_the_content_under_the_old_pin() {
+    let (_tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    let witness = Witness::of(&store);
+
+    let outcome = store.rekey(PIN, "654321").unwrap();
+
+    assert_eq!(outcome.erase_warning, None);
+    witness.assert_overwritten();
+}
+
+#[test]
+fn clearing_overwrites_and_removes_the_vault() {
+    let (tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    let witness = Witness::of(&store);
+
+    assert_eq!(store.clear().unwrap(), None);
+
+    witness.assert_overwritten();
+    assert!(file_names(&tempdir).is_empty());
+}
+
+#[test]
+fn a_failed_erase_is_reported_and_retried_at_the_next_start() {
+    let (tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    let witness = Witness::of(&store);
+    let adapter = FaultInjectingVaultIo::failing_at(VaultIoFailure::Overwrite);
+
+    let warning = store.save_v2_with_io(&[], PIN, &adapter).unwrap();
+
+    assert_eq!(warning, Some(EraseWarning::SavedListEraseFailed));
+    assert!(!store.path().exists());
+    assert!(loaded(&store).is_empty());
+    witness.assert_untouched();
+    assert_eq!(file_names(&tempdir).len(), 1);
+    assert_eq!(
+        store.recover_with_io(&adapter),
+        Some(EraseWarning::SavedListEraseFailed)
+    );
+
+    assert_eq!(store.recover(), None);
+
+    witness.assert_overwritten();
+    assert!(file_names(&tempdir).is_empty());
+}
+
+#[test]
+fn a_failed_erase_of_the_replaced_list_keeps_the_new_list() {
+    let (_tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    let adapter = FaultInjectingVaultIo::failing_at(VaultIoFailure::Overwrite);
+
+    let warning = store
+        .save_v2_with_io(&list("second"), PIN, &adapter)
+        .unwrap();
+
+    assert_eq!(warning, Some(EraseWarning::SavedListEraseFailed));
+    assert_eq!(loaded(&store), list("second"));
+}
+
+#[test]
+fn a_vault_that_cannot_be_renamed_is_reported_and_stays_readable() {
+    let (_tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    let witness = Witness::of(&store);
+    let adapter = FaultInjectingVaultIo::failing_at(VaultIoFailure::RenameErase);
+
+    assert!(store.save_v2_with_io(&[], PIN, &adapter).is_err());
+    assert!(store.clear_with_io(&adapter).is_err());
+
+    witness.assert_untouched();
+    assert_eq!(loaded(&store), list("first"));
+}
+
+/// Overwriting before the new name is durable could leave an unreadable vault
+/// after a power loss.
+#[test]
+fn nothing_is_overwritten_until_the_rename_is_durable() {
+    for targets in [Vec::new(), list("second")] {
+        let (_tempdir, store) = store();
+        store.save_v2(&list("first"), PIN).unwrap();
+        let witness = Witness::of(&store);
+        let adapter = FaultInjectingVaultIo::failing_at(VaultIoFailure::SyncParent);
+
+        let result = store.save_v2_with_io(&targets, PIN, &adapter);
+
+        if targets.is_empty() {
+            assert_eq!(result.unwrap(), Some(EraseWarning::SavedListEraseFailed));
+        } else {
+            assert!(matches!(result, Err(VaultError::Committed { .. })));
+        }
+        witness.assert_untouched();
+    }
+}
+
+#[cfg(unix)]
+#[test]
+fn erasing_does_not_write_through_a_link() {
+    let (tempdir, store) = store();
+    let outside = tempdir.path().join("outside");
+    fs::write(&outside, b"not ours").unwrap();
+    std::os::unix::fs::symlink(&outside, store.path()).unwrap();
+
+    let warning = store.save_v2(&[], PIN).unwrap();
+
+    assert_eq!(warning, Some(EraseWarning::SavedListEraseFailed));
+    assert_eq!(fs::read(&outside).unwrap(), b"not ours");
+}
+
+#[test]
+fn start_up_restores_a_complete_list_when_the_vault_is_missing() {
+    let (tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    fs::rename(store.path(), tempdir.path().join(".vault.json.1.2.tmp")).unwrap();
+    fs::write(tempdir.path().join(".vault.json.1.3.tmp"), b"half").unwrap();
+
+    assert_eq!(store.recover(), None);
+
+    assert_eq!(loaded(&store), list("first"));
+    assert_no_temporary_files(&tempdir);
+}
+
+#[test]
+fn start_up_never_restores_a_list_that_was_being_erased() {
+    let (tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    fs::rename(
+        store.path(),
+        tempdir.path().join(".vault.json.erase-1-2.tmp"),
+    )
+    .unwrap();
+
+    assert_eq!(store.recover(), None);
+
+    assert!(file_names(&tempdir).is_empty());
+}
+
+/// Windows `ReplaceFileW` without a backup name can fail after the old file is
+/// gone, with the new one still under its temporary name.
+struct ReplaceLosesTheVault {
+    rename_works: bool,
+}
+
+impl EraseSteps for ReplaceLosesTheVault {}
+
+impl VaultIo for ReplaceLosesTheVault {
+    fn create_temp(&self, path: &std::path::Path) -> Result<fs::File, VaultError> {
+        RealIo.create_temp(path)
+    }
+    fn write_temp(
+        &self,
+        file: &mut fs::File,
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> Result<(), VaultError> {
+        RealIo.write_temp(file, path, bytes)
+    }
+    fn sync_temp(&self, file: &fs::File, path: &std::path::Path) -> Result<(), VaultError> {
+        RealIo.sync_temp(file, path)
+    }
+    fn replace(
+        &self,
+        temporary: &std::path::Path,
+        vault: &std::path::Path,
+    ) -> Result<(), VaultError> {
+        if self.rename_works {
+            RealIo.replace(temporary, vault)
+        } else {
+            Err(crashed())
+        }
+    }
+    fn replace_existing(
+        &self,
+        _temporary: &std::path::Path,
+        vault: &std::path::Path,
+    ) -> Result<(), VaultError> {
+        fs::remove_file(vault).unwrap();
+        Err(crashed())
+    }
+    fn sync_parent(&self, vault: &std::path::Path) -> Result<(), VaultError> {
+        RealIo.sync_parent(vault)
+    }
+    fn cleanup_temp(&self, temporary: &std::path::Path) -> Result<(), VaultError> {
+        RealIo.cleanup_temp(temporary)
+    }
+}
+
+#[test]
+fn a_replace_that_loses_the_old_file_still_publishes_the_new_one() {
+    let (tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+
+    store
+        .save_v2_with_io(
+            &list("second"),
+            PIN,
+            &ReplaceLosesTheVault { rename_works: true },
+        )
+        .unwrap();
+
+    assert_eq!(loaded(&store), list("second"));
+    assert_no_temporary_files(&tempdir);
+}
+
+#[test]
+fn a_replace_that_loses_the_old_file_keeps_the_temporary_copy() {
+    let (_tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    let io = ReplaceLosesTheVault {
+        rename_works: false,
+    };
+
+    assert!(store.save_v2_with_io(&list("second"), PIN, &io).is_err());
+    assert_eq!(store.recover(), None);
+
+    assert_eq!(loaded(&store), list("second"));
+}
+
+fn crashed() -> VaultError {
+    VaultError::Io {
+        action: "simulated interruption",
+        source: std::io::Error::other("interrupted"),
+    }
+}
+
+/// Stops like a killed process at IO step `stop_at`: that step is left half
+/// done and nothing after it runs.
+struct CrashingIo {
+    step: std::cell::Cell<usize>,
+    stop_at: usize,
+}
+
+#[derive(PartialEq)]
+enum Step {
+    Run,
+    Interrupted,
+    Dead,
+}
+
+impl CrashingIo {
+    fn at(stop_at: usize) -> Self {
+        Self {
+            step: std::cell::Cell::new(0),
+            stop_at,
+        }
+    }
+
+    fn next(&self) -> Step {
+        let step = self.step.get();
+        self.step.set(step + 1);
+        match step.cmp(&self.stop_at) {
+            std::cmp::Ordering::Less => Step::Run,
+            std::cmp::Ordering::Equal => Step::Interrupted,
+            std::cmp::Ordering::Greater => Step::Dead,
+        }
+    }
+
+    fn interrupted(&self) -> bool {
+        self.step.get() > self.stop_at
+    }
+
+    fn vault<T>(&self, run: impl FnOnce() -> Result<T, VaultError>) -> Result<T, VaultError> {
+        if self.next() == Step::Run {
+            run()
+        } else {
+            Err(crashed())
+        }
+    }
+
+    fn fs<T>(&self, run: impl FnOnce() -> std::io::Result<T>) -> std::io::Result<T> {
+        if self.next() == Step::Run {
+            run()
+        } else {
+            Err(std::io::Error::other("interrupted"))
+        }
+    }
+}
+
+impl EraseSteps for CrashingIo {
+    fn rename(&self, from: &std::path::Path, to: &std::path::Path) -> std::io::Result<()> {
+        self.fs(|| RealIo.rename(from, to))
+    }
+    fn sync_rename(&self, renamed: &std::path::Path) -> std::io::Result<()> {
+        self.fs(|| RealIo.sync_rename(renamed))
+    }
+    fn overwrite(&self, file: &mut fs::File, path: &std::path::Path) -> std::io::Result<()> {
+        match self.next() {
+            Step::Run => RealIo.overwrite(file, path),
+            step => {
+                if step == Step::Interrupted {
+                    use std::io::Write;
+                    let half = file.metadata()?.len() as usize / 2;
+                    file.write_all(&vec![0xAA; half])?;
+                }
+                Err(std::io::Error::other("interrupted"))
+            }
+        }
+    }
+    fn remove(&self, path: &std::path::Path) -> std::io::Result<()> {
+        self.fs(|| RealIo.remove(path))
+    }
+}
+
+impl VaultIo for CrashingIo {
+    fn create_temp(&self, path: &std::path::Path) -> Result<fs::File, VaultError> {
+        self.vault(|| RealIo.create_temp(path))
+    }
+    fn write_temp(
+        &self,
+        file: &mut fs::File,
+        path: &std::path::Path,
+        bytes: &[u8],
+    ) -> Result<(), VaultError> {
+        match self.next() {
+            Step::Run => RealIo.write_temp(file, path, bytes),
+            step => {
+                if step == Step::Interrupted {
+                    use std::io::Write;
+                    file.write_all(&bytes[..bytes.len() / 2]).unwrap();
+                }
+                Err(crashed())
+            }
+        }
+    }
+    fn sync_temp(&self, file: &fs::File, path: &std::path::Path) -> Result<(), VaultError> {
+        self.vault(|| RealIo.sync_temp(file, path))
+    }
+    fn replace(
+        &self,
+        temporary: &std::path::Path,
+        vault: &std::path::Path,
+    ) -> Result<(), VaultError> {
+        self.vault(|| RealIo.replace(temporary, vault))
+    }
+    fn replace_existing(
+        &self,
+        temporary: &std::path::Path,
+        vault: &std::path::Path,
+    ) -> Result<(), VaultError> {
+        self.vault(|| RealIo.replace_existing(temporary, vault))
+    }
+    fn sync_parent(&self, vault: &std::path::Path) -> Result<(), VaultError> {
+        self.vault(|| RealIo.sync_parent(vault))
+    }
+    fn cleanup_temp(&self, temporary: &std::path::Path) -> Result<(), VaultError> {
+        self.vault(|| RealIo.cleanup_temp(temporary))
+    }
+}
+
+/// Run `operation` once for every step it can be interrupted at, restart, and
+/// require the list to be one of `allowed` with no other file left behind.
+fn interrupt_everywhere(
+    setup: impl Fn(&TempDir, &VaultStore),
+    operation: impl Fn(&VaultStore, &CrashingIo),
+    allowed: &[Vec<VaultTarget>],
+) -> usize {
+    for stop_at in 0.. {
+        let (tempdir, store) = store();
+        setup(&tempdir, &store);
+        let io = CrashingIo::at(stop_at);
+
+        operation(&store, &io);
+
+        if !io.interrupted() {
+            return stop_at;
+        }
+        // Readable even before the next start has tidied up.
+        store
+            .load(PIN)
+            .expect("readable right after the interruption");
+        // Starting up can be interrupted too.
+        for restart_stop in 0..8 {
+            store.recover_with_io(&CrashingIo::at(restart_stop));
+            store
+                .load(PIN)
+                .expect("readable after an interrupted start");
+        }
+        store.recover();
+        let targets = loaded(&store);
+        assert!(allowed.contains(&targets), "step {stop_at}: {targets:?}");
+        assert!(
+            file_names(&tempdir).iter().all(|name| name == "vault.json"),
+            "step {stop_at}: {:?}",
+            file_names(&tempdir)
+        );
+    }
+    unreachable!()
+}
+
+#[test]
+fn an_interrupted_replace_keeps_the_old_or_the_new_list() {
+    let steps = interrupt_everywhere(
+        |_, store| {
+            store.save_v2(&list("first"), PIN).unwrap();
+        },
+        |store, io| {
+            let _ = store.save_v2_with_io(&list("second"), PIN, io);
+        },
+        &[list("first"), list("second")],
+    );
+    // create, write, sync, replace, sync the rename, overwrite
+    assert_eq!(steps, 6);
+}
+
+#[test]
+fn an_interrupted_erase_leaves_the_old_list_or_an_empty_one() {
+    let steps = interrupt_everywhere(
+        |tempdir, store| {
+            store.save_v2(&list("stale"), PIN).unwrap();
+            fs::copy(store.path(), tempdir.path().join(".vault.json.1.2.tmp")).unwrap();
+            store.save_v2(&list("first"), PIN).unwrap();
+        },
+        |store, io| {
+            let _ = store.save_v2_with_io(&[], PIN, io);
+        },
+        &[list("first"), Vec::new()],
+    );
+    // overwrite and remove the stale file; rename, sync, overwrite, remove
+    assert_eq!(steps, 6);
 }

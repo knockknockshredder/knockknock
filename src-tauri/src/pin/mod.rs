@@ -2,7 +2,7 @@
 
 pub mod config;
 
-use crate::vault::storage::RekeyOutcome;
+use crate::vault::storage::{EraseWarning, RekeyOutcome};
 use bcrypt::{hash, verify, DEFAULT_COST};
 use serde::Serialize;
 use std::sync::{LazyLock, Mutex};
@@ -45,6 +45,7 @@ impl PinState {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PinChangeOutcome {
     pub durability_warning: Option<String>,
+    pub erase_warning: Option<EraseWarning>,
 }
 
 static PIN_STATE: LazyLock<Mutex<PinState>> = LazyLock::new(|| Mutex::new(PinState::new()));
@@ -236,11 +237,12 @@ fn change_pin_with_rekey(
     };
     Ok(PinChangeOutcome {
         durability_warning: outcome.durability_warning,
+        erase_warning: outcome.erase_warning,
     })
 }
 
-fn clear_app_state() -> Result<(), String> {
-    crate::vault::storage::clear().map_err(|e| {
+fn clear_app_state() -> Result<Option<EraseWarning>, String> {
+    let erase_warning = crate::vault::storage::clear().map_err(|e| {
         format!(
             "Vault cleanup failed: reset failed before PIN metadata was cleared: {}",
             e
@@ -274,14 +276,14 @@ fn clear_app_state() -> Result<(), String> {
             )
         })?;
     *guard = PinState::new();
-    Ok(())
+    Ok(erase_warning)
 }
 
 /// Wipe ALL app state (PIN, lockout counter, config, encrypted vault).
 /// Requires the current PIN to be valid as a safety check before destruction.
 /// The vault is also cleared so no encrypted blob keyed by the now-deleted
 /// PIN can linger on disk and fail to decrypt on a future setup.
-pub fn reset_app(current_pin: &str) -> Result<(), String> {
+pub fn reset_app(current_pin: &str) -> Result<Option<EraseWarning>, String> {
     if !verify_pin(current_pin)? {
         return Err("Current PIN is incorrect".to_string());
     }
@@ -292,7 +294,7 @@ pub fn reset_app(current_pin: &str) -> Result<(), String> {
 /// Reset protected app metadata for a user who cannot provide the PIN.
 /// This intentionally destroys the encrypted shred-list vault rather than
 /// unlocking it. User files are never touched.
-pub fn reset_app_without_pin() -> Result<(), String> {
+pub fn reset_app_without_pin() -> Result<Option<EraseWarning>, String> {
     clear_app_state()
 }
 
@@ -333,11 +335,11 @@ pub fn has_pin() -> bool {
 /// Delete the PIN hash and clear the enabled flag. Requires the current
 /// PIN. Also wipes the encrypted vault so a vault keyed by the now-
 /// deleted PIN cannot linger on disk and fail to decrypt on next setup.
-pub fn disable_pin(current_pin: &str) -> Result<(), String> {
+pub fn disable_pin(current_pin: &str) -> Result<Option<EraseWarning>, String> {
     if !verify_pin(current_pin)? {
         return Err("Current PIN is incorrect".to_string());
     }
-    crate::vault::storage::clear()?;
+    let erase_warning = crate::vault::storage::clear()?;
     config::remove_pin_hash()?;
     config::save_pin_enabled(false)?;
     config::clear_lockout_state()?;
@@ -345,7 +347,7 @@ pub fn disable_pin(current_pin: &str) -> Result<(), String> {
         .lock()
         .map_err(|e| format!("Lock poisoned: {}", e))?;
     *guard = PinState::new();
-    Ok(())
+    Ok(erase_warning)
 }
 
 #[cfg(test)]
@@ -612,6 +614,7 @@ mod tests {
         let outcome = change_pin_with_rekey("111111".to_string(), "222222".to_string(), |_, _| {
             Ok(RekeyOutcome {
                 durability_warning: Some("durability sync failed after commit".to_string()),
+                ..Default::default()
             })
         })
         .expect("committed rekey warning must not roll back the PIN");
@@ -699,6 +702,37 @@ mod tests {
             remaining
         );
 
+        reset_state();
+    }
+
+    #[test]
+    fn a_vault_deleted_by_hand_loads_empty_and_keeps_pin_and_settings() {
+        reset_state();
+        setup_pin(None, "123456").unwrap();
+        set_pin_enabled("123456", true).unwrap();
+        let settings = knockknock_engine::paths::portable_data_dir()
+            .unwrap()
+            .join("settings.json");
+        std::fs::write(&settings, b"{\"protect_system_files\":false}").unwrap();
+        let store = crate::vault::storage::VaultStore::production().unwrap();
+        let targets = [VaultTarget {
+            path: "pending.txt".to_string(),
+            kind: TargetKind::File,
+        }];
+        store.save_v2(&targets, "123456").unwrap();
+
+        std::fs::remove_file(store.path()).unwrap();
+
+        assert!(store.load("123456").unwrap().targets.is_empty());
+        assert!(!crate::vault::storage::exists());
+        assert!(is_pin_enabled());
+        assert!(verify_pin("123456").unwrap());
+        assert_eq!(
+            std::fs::read(&settings).unwrap(),
+            b"{\"protect_system_files\":false}"
+        );
+
+        std::fs::remove_file(&settings).unwrap();
         reset_state();
     }
 }

@@ -1,6 +1,7 @@
 // src-tauri/src/commands/pin.rs
 
 use crate::pin;
+use crate::vault::storage::EraseWarning;
 
 #[tauri::command]
 pub async fn setup_pin(old_pin: Option<String>, new_pin: String) -> Result<(), String> {
@@ -58,21 +59,21 @@ pub async fn change_pin(
 /// Wipe the entire app state (PIN + lockout + vault callers). Requires
 /// the current PIN to be valid as a safety check.
 #[tauri::command]
-pub async fn reset_app(current_pin: String) -> Result<(), String> {
+pub async fn reset_app(current_pin: String) -> Result<Option<EraseWarning>, String> {
     tokio::task::spawn_blocking(move || pin::reset_app(&current_pin))
         .await
         .map_err(|e| format!("Task panicked: {:?}", e))?
 }
 
 #[tauri::command]
-pub async fn reset_app_without_pin() -> Result<(), String> {
+pub async fn reset_app_without_pin() -> Result<Option<EraseWarning>, String> {
     tokio::task::spawn_blocking(pin::reset_app_without_pin)
         .await
         .map_err(|e| format!("Task panicked: {:?}", e))?
 }
 
 #[tauri::command]
-pub async fn disable_pin(current_pin: String) -> Result<(), String> {
+pub async fn disable_pin(current_pin: String) -> Result<Option<EraseWarning>, String> {
     tokio::task::spawn_blocking(move || pin::disable_pin(&current_pin))
         .await
         .map_err(|e| format!("Task panicked: {:?}", e))?

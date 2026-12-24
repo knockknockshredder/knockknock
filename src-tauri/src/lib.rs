@@ -109,6 +109,7 @@ pub fn run() {
             commands::vault::load_vault,
             commands::vault::clear_vault,
             commands::vault::vault_exists,
+            commands::vault::recover_vault,
             commands::settings::get_settings,
             commands::settings::save_settings,
         ])
