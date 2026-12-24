@@ -75,3 +75,15 @@ debug = "line-tables-only"
 
 [profile.dev.package."*"]
 debug = false
+
+# PIN hashing and vault key derivation are slow by design. Unoptimized, they
+# take most of the test time. The app itself is listed because generic hashing
+# code is compiled into it. Debug assertions and overflow checks stay on.
+[profile.test.package.knockknock]
+opt-level = 3
+
+[profile.test.package.blowfish]
+opt-level = 3
+
+[profile.test.package.sha2]
+opt-level = 3
