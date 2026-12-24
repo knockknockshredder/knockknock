@@ -9,6 +9,7 @@ pub mod logging;
 pub mod platform;
 pub mod policy;
 pub mod progress;
+pub mod review;
 pub mod root_execution;
 pub mod storage;
 #[cfg(windows)]
@@ -267,6 +268,27 @@ pub fn execute_roots_core(
         cancel,
         &classify,
     )
+}
+
+/// The cleanup record for a finished run. Only roots that removed something
+/// enter it, and only their volumes can be offered for a trim.
+pub fn cleanup_run(result: &BatchRootResult) -> crate::cleanup::RunRecord {
+    let mut record = crate::cleanup::RunRecord::new(crate::cleanup::RunId(result.run_id.clone()));
+    for root in &result.roots {
+        let removed_something = root.root_removed
+            || root.files_overwritten > 0
+            || root.files_may_be_recoverable > 0
+            || root.directories_removed > 0
+            || root.links_removed > 0;
+        if removed_something {
+            record.add_removed(
+                std::path::Path::new(&root.requested_path),
+                root.files_may_be_recoverable > 0,
+                root.on_ssd,
+            );
+        }
+    }
+    record
 }
 
 #[cfg(all(test, feature = "disposable-tests"))]

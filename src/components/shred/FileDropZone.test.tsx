@@ -237,6 +237,36 @@ describe("FileDropZone", () => {
     );
   });
 
+  it("logs each refused path with its stable reason code", async () => {
+    openMock.mockResolvedValue(["/home/u/a.txt", "/home/u/secret"]);
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "validate_paths") {
+        return Promise.resolve([
+          [metadata("/home/u/a.txt", "file")],
+          [
+            {
+              path: "/home/u/secret",
+              reason: "protected_system",
+            },
+          ],
+        ]);
+      }
+      return Promise.resolve(undefined);
+    });
+
+    const user = userEvent.setup();
+    render(<FileDropZone />);
+    await user.click(screen.getByRole("button", { name: FILE_ACTION_LABEL }));
+
+    await waitFor(() =>
+      expect(addLogEntryMock).toHaveBeenCalledWith(
+        "warning",
+        "/home/u/secret: protected_system"
+      )
+    );
+    expect(addFilesMock).toHaveBeenCalledTimes(1);
+  });
+
   it("renders compact controls with the exact accessible names and titles", () => {
     render(<FileDropZone compact />);
 

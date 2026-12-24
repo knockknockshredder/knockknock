@@ -34,6 +34,12 @@ export interface FileMetadata {
   shortcut_target: string | null;
 }
 
+/** A selected path refused by `validate_paths`, with its stable reason code. */
+export interface RefusedPath {
+  path: string;
+  reason: FailureReason;
+}
+
 export type LogLevel = "info" | "success" | "warning" | "error" | "command";
 
 export interface LogEntry {

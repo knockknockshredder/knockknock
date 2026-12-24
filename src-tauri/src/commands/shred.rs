@@ -1,11 +1,13 @@
 // src-tauri/src/commands/shred.rs
 
 use crate::progress::TauriProgressReporter;
+use knockknock_engine::cleanup::{CleanupRequest, CleanupStepDto};
 use knockknock_engine::drive::{self, DriveInfo};
 use knockknock_engine::shredder::errors::ShredError;
 use knockknock_engine::shredder::journal::JournalStore;
 use knockknock_engine::shredder::logging::LogObfuscation;
 use knockknock_engine::shredder::policy::{check_target, ProtectedLocations, Protection};
+use knockknock_engine::shredder::review::{DeletionReview, ReviewRequest};
 use knockknock_engine::shredder::root_execution::types::{
     BatchRootResult, ExecuteRootsRequest, TargetKind,
 };
@@ -29,6 +31,10 @@ pub async fn execute_roots(
         "No active shred operation; call begin_shred_operation before executing roots.".to_string()
     })?;
 
+    // A new run starts here, so any cleanup record from an older run is gone
+    // before this run can fail or finish.
+    knockknock_engine::cleanup::discard_run();
+
     let obfuscation = match log_obfuscation.as_str() {
         "numbered" => LogObfuscation::Numbered,
         "partial_mask" => LogObfuscation::PartialMask,
@@ -44,21 +50,25 @@ pub async fn execute_roots(
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
 
     tokio::task::spawn_blocking(move || {
-        Ok(knockknock_engine::shredder::execute_roots_core(
+        let protection = protection()?;
+        let result = knockknock_engine::shredder::execute_roots_core(
             request,
             policy,
-            &protection()?,
+            &protection,
             progress,
             &cancel,
             &journal,
-        ))
+        );
+        knockknock_engine::cleanup::store_run(knockknock_engine::shredder::cleanup_run(&result));
+        Ok(result)
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))?
 }
 
-/// What a run may not delete. Protection stays on until the setting that can
-/// lift it exists; no request can turn it off.
+/// What a run may not delete. The stored setting decides whether system
+/// locations, mount roots and the home stay protected; no request value is
+/// accepted here.
 pub(crate) fn protection() -> Result<Protection, String> {
     protection_from(ProtectedLocations::detect)
 }
@@ -68,8 +78,31 @@ fn protection_from(
 ) -> Result<Protection, String> {
     Ok(Protection {
         locations: detect().map_err(|error| error.to_string())?,
-        protect_system_files: true,
+        protect_system_files: crate::commands::settings::protect_system_files(),
     })
+}
+
+/// What a deletion would do before anything on disk changes.
+#[tauri::command]
+pub async fn review_deletion(request: ReviewRequest) -> Result<DeletionReview, String> {
+    tokio::task::spawn_blocking(move || {
+        let protection = protection()?;
+        Ok(knockknock_engine::shredder::review::review_deletion(
+            &request,
+            &protection,
+        ))
+    })
+    .await
+    .map_err(|e| format!("Task failed: {}", e))?
+}
+
+/// Runs the optional free-space cleanup the user explicitly asked for. Volumes
+/// come from the in-memory run record, never from caller paths.
+#[tauri::command]
+pub async fn run_cleanup(request: CleanupRequest) -> Result<Vec<CleanupStepDto>, String> {
+    tokio::task::spawn_blocking(move || knockknock_engine::cleanup::run_cleanup(request))
+        .await
+        .map_err(|e| format!("Task failed: {}", e))
 }
 
 #[tauri::command]
@@ -192,30 +225,53 @@ fn collect_file_metadata(
 }
 
 #[tauri::command]
-pub fn validate_paths(paths: Vec<String>) -> Result<(Vec<FileMetadata>, Vec<String>), String> {
+pub fn validate_paths(paths: Vec<String>) -> Result<(Vec<FileMetadata>, Vec<RefusedPath>), String> {
     validate_paths_with(paths, protection())
 }
 
 fn validate_paths_with(
     paths: Vec<String>,
     protection: Result<Protection, String>,
-) -> Result<(Vec<FileMetadata>, Vec<String>), String> {
+) -> Result<(Vec<FileMetadata>, Vec<RefusedPath>), String> {
     let mut valid = Vec::new();
-    let errors = Vec::new();
+    let mut refused = Vec::new();
     let protection = protection?;
+    let mut refuse = |path: &str, reason: FailureReason| {
+        refused.push(RefusedPath {
+            path: path.to_string(),
+            reason,
+        });
+    };
     for path_str in paths {
         let path = std::path::Path::new(&path_str);
+        if path.as_os_str().is_empty()
+            || !path.is_absolute()
+            || path
+                .components()
+                .any(|part| part == std::path::Component::ParentDir)
+        {
+            refuse(&path_str, FailureReason::InvalidPath);
+            continue;
+        }
+        if is_network_drive(path) {
+            refuse(&path_str, FailureReason::Network);
+            continue;
+        }
 
         // Classify via the same logic the shredder uses, so the metadata
-        // surfaced to the UI matches what the shredder will see. A
-        // classification error (e.g. file disappeared between selection and
-        // validation) is silently skipped — `validate_path` already reports
-        // hard failures during shred.
+        // surfaced to the UI matches what the shredder will see. Every
+        // refusal is returned with its path and stable reason code.
         let classification = match classify_path(path) {
             Ok(c) => c,
-            Err(_) => continue,
+            Err(error) => {
+                refuse(&path_str, error.failure_reason());
+                continue;
+            }
         };
-        if check_target(path, &protection.locations, protection.protect_system_files).is_err() {
+        if let Err(reason) =
+            check_target(path, &protection.locations, protection.protect_system_files)
+        {
+            refuse(&path_str, reason);
             continue;
         }
 
@@ -229,8 +285,19 @@ fn validate_paths_with(
                 // `shortcut_target` for the tooltip.
                 let kind = match std::fs::symlink_metadata(path) {
                     Ok(meta) if meta.file_type().is_symlink() => TargetKind::Link,
-                    _ => TargetKind::File,
+                    Ok(_) => TargetKind::File,
+                    Err(error) => {
+                        refuse(
+                            &path_str,
+                            ShredError::from_io_error(path.to_path_buf(), error).failure_reason(),
+                        );
+                        continue;
+                    }
                 };
+                if kind == TargetKind::Link {
+                    refuse(&path_str, FailureReason::Link);
+                    continue;
+                }
                 if let Some(meta) = collect_file_metadata(
                     path,
                     &path_str,
@@ -239,6 +306,8 @@ fn validate_paths_with(
                     Some(target.to_string_lossy().to_string()),
                 ) {
                     valid.push(meta);
+                } else {
+                    refuse(&path_str, FailureReason::NotFound);
                 }
             }
             PathClassification::Normal => {
@@ -249,7 +318,13 @@ fn validate_paths_with(
                 // the trusted adapters.
                 let sym_meta = match std::fs::symlink_metadata(path) {
                     Ok(m) => m,
-                    Err(_) => continue,
+                    Err(error) => {
+                        refuse(
+                            &path_str,
+                            ShredError::from_io_error(path.to_path_buf(), error).failure_reason(),
+                        );
+                        continue;
+                    }
                 };
 
                 if sym_meta.file_type().is_file() {
@@ -257,6 +332,8 @@ fn validate_paths_with(
                         collect_file_metadata(path, &path_str, TargetKind::File, false, None)
                     {
                         valid.push(meta);
+                    } else {
+                        refuse(&path_str, FailureReason::NotFound);
                     }
                 } else if sym_meta.file_type().is_dir() {
                     let name = path
@@ -271,11 +348,13 @@ fn validate_paths_with(
                         is_shortcut: false,
                         shortcut_target: None,
                     });
+                } else {
+                    refuse(&path_str, FailureReason::SpecialFile);
                 }
             }
         }
     }
-    Ok((valid, errors))
+    Ok((valid, refused))
 }
 
 fn target_name(path: &std::path::Path) -> String {
@@ -626,7 +705,110 @@ mod tests {
     use knockknock_engine::shredder::root_execution::types::{
         TargetAvailability, TargetKind, VaultTarget,
     };
-    use knockknock_engine::shredder::types::FailureReason;
+    use knockknock_engine::shredder::types::{FailureReason, RefusedPath};
+    use std::path::{Path, PathBuf};
+
+    /// Restores the test executable's `settings.json` when dropped, so a
+    /// failing assertion cannot leave a stored setting behind.
+    struct SettingsFile {
+        path: PathBuf,
+        previous: Option<Vec<u8>>,
+    }
+
+    impl SettingsFile {
+        fn replace(path: &Path, content: Option<&[u8]>) -> Self {
+            let previous = std::fs::read(path).ok();
+            match content {
+                Some(bytes) => std::fs::write(path, bytes).expect("write test settings"),
+                None => {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
+            Self {
+                path: path.to_path_buf(),
+                previous,
+            }
+        }
+    }
+
+    impl Drop for SettingsFile {
+        fn drop(&mut self) {
+            match &self.previous {
+                Some(bytes) => {
+                    let _ = std::fs::write(&self.path, bytes);
+                }
+                None => {
+                    let _ = std::fs::remove_file(&self.path);
+                }
+            }
+        }
+    }
+
+    fn settings_file() -> PathBuf {
+        knockknock_engine::paths::portable_data_dir()
+            .expect("portable data directory")
+            .join("settings.json")
+    }
+
+    #[test]
+    fn protection_reads_the_stored_setting() {
+        let path = settings_file();
+        assert!(
+            std::env::var_os("APPIMAGE").is_none(),
+            "unset APPIMAGE before running this test"
+        );
+
+        {
+            let _guard = SettingsFile::replace(&path, Some(br#"{"protect_system_files":false}"#));
+            assert!(
+                !super::protection()
+                    .expect("protection")
+                    .protect_system_files
+            );
+        }
+        {
+            let _guard = SettingsFile::replace(&path, Some(&[0xff, 0xfe]));
+            assert!(
+                super::protection()
+                    .expect("protection")
+                    .protect_system_files,
+                "an unreadable settings file keeps protection on"
+            );
+        }
+    }
+
+    #[test]
+    fn validate_paths_returns_refused_targets_with_reason_codes() {
+        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory");
+        let missing = temp.path().join("missing.txt");
+        let program = std::env::current_exe().expect("current executable");
+
+        let (valid, refused) = validate_paths(vec![
+            "relative.txt".to_string(),
+            missing.to_string_lossy().into_owned(),
+            program.to_string_lossy().into_owned(),
+        ])
+        .expect("validate paths command");
+
+        assert!(valid.is_empty(), "{valid:?}");
+        assert_eq!(
+            refused,
+            vec![
+                RefusedPath {
+                    path: "relative.txt".to_string(),
+                    reason: FailureReason::InvalidPath,
+                },
+                RefusedPath {
+                    path: missing.to_string_lossy().into_owned(),
+                    reason: FailureReason::NotFound,
+                },
+                RefusedPath {
+                    path: program.to_string_lossy().into_owned(),
+                    reason: FailureReason::AppFolder,
+                },
+            ]
+        );
+    }
 
     #[test]
     fn a_failed_detection_refuses_protection() {
@@ -693,7 +875,7 @@ mod tests {
             protect_system_files: true,
         };
 
-        let (valid, errors) = validate_paths_with(
+        let (valid, refusals) = validate_paths_with(
             vec![
                 refused.to_string_lossy().into_owned(),
                 allowed.to_string_lossy().into_owned(),
@@ -702,9 +884,12 @@ mod tests {
         )
         .expect("validate paths");
 
-        assert!(
-            errors.is_empty(),
-            "unexpected validation errors: {errors:?}"
+        assert_eq!(
+            refusals,
+            vec![RefusedPath {
+                path: refused.to_string_lossy().into_owned(),
+                reason: FailureReason::ProtectedSystem,
+            }]
         );
         let paths: Vec<&str> = valid.iter().map(|entry| entry.path.as_str()).collect();
         assert_eq!(paths, vec![allowed.to_string_lossy().as_ref()]);

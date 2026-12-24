@@ -6,7 +6,7 @@ import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useShred } from "@/contexts/ShredContext";
 import { cn, isWindows } from "@/lib/utils";
-import type { FileMetadata } from "@/types";
+import type { FileMetadata, RefusedPath } from "@/types";
 
 const FILE_ACTION_LABEL = "Add files — opens the file picker";
 const FOLDER_ACTION_LABEL = "Add folders — opens the folder picker";
@@ -22,7 +22,7 @@ export function FileDropZone({ compact = false }: FileDropZoneProps) {
   const validateAndAdd = useCallback(
     async (paths: string[]) => {
       try {
-        const [validFiles, validationErrors]: [FileMetadata[], string[]] = await invoke(
+        const [validFiles, refused]: [FileMetadata[], RefusedPath[]] = await invoke(
           "validate_paths",
           { paths }
         );
@@ -30,8 +30,8 @@ export function FileDropZone({ compact = false }: FileDropZoneProps) {
           addFiles(validFiles);
           addLogEntry("info", `Added ${validFiles.length} target(s)`);
         }
-        for (const err of validationErrors) {
-          addLogEntry("warning", err);
+        for (const item of refused) {
+          addLogEntry("warning", `${item.path}: ${item.reason}`);
         }
         if (validFiles.length < paths.length) {
           addLogEntry(

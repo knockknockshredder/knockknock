@@ -1,0 +1,473 @@
+//! What a deletion would do before anything is changed.
+
+use crate::browser::paths::{browser_by_id, is_link_metadata};
+use crate::cleanup::{cleanup_offer, CleanupOffer, RunId, RunRecord};
+use crate::shredder::errors::ShredError;
+use crate::shredder::policy::{
+    check_target, classify_target, ProtectedKind, Protection, TargetDecision,
+};
+use crate::shredder::types::FailureReason;
+use crate::shredder::validation::{classify_path, is_network_drive, PathClassification};
+use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ReviewRequest {
+    #[serde(default)]
+    pub targets: Vec<String>,
+    #[serde(default)]
+    pub browsers: Vec<ReviewBrowser>,
+    /// A request cannot turn protection off; the stored setting decides.
+    #[serde(default)]
+    pub protect_system_files: bool,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ReviewBrowser {
+    pub browser_id: String,
+    #[serde(default)]
+    pub profile_paths: Vec<String>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ProtectedItem {
+    pub path: String,
+    pub reason: FailureReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BlockedItem {
+    pub path: String,
+    pub reason: FailureReason,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct BrowserToClose {
+    pub browser_id: String,
+    pub name: String,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct DeletionReview {
+    pub read_only: Vec<String>,
+    pub protected: Vec<ProtectedItem>,
+    pub blocked: Vec<BlockedItem>,
+    pub browsers_to_close: Vec<BrowserToClose>,
+    pub cleanup: CleanupOffer,
+}
+
+pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> DeletionReview {
+    let mut review = DeletionReview {
+        read_only: Vec::new(),
+        protected: Vec::new(),
+        blocked: Vec::new(),
+        browsers_to_close: Vec::new(),
+        cleanup: CleanupOffer {
+            free_space: false,
+            restart_to_finish: false,
+        },
+    };
+    let mut record = RunRecord::new(RunId(String::new()));
+    for path in &request.targets {
+        review_target(path, protection, &mut review, &mut record);
+    }
+    let mut listed = HashSet::new();
+    for browser in &request.browsers {
+        if !listed.insert(browser.browser_id.as_str()) {
+            continue;
+        }
+        let Some(known) = browser_by_id(&browser.browser_id) else {
+            continue;
+        };
+        let profiles: Vec<PathBuf> = browser.profile_paths.iter().map(PathBuf::from).collect();
+        if crate::browser::process::has_running_processes(known.id, &profiles) {
+            review.browsers_to_close.push(BrowserToClose {
+                browser_id: known.id.to_string(),
+                name: known.name.to_string(),
+            });
+        }
+    }
+    review.cleanup = cleanup_offer(&record);
+    review
+}
+
+fn is_protected_reason(reason: FailureReason) -> bool {
+    matches!(
+        reason,
+        FailureReason::ProtectedSystem
+            | FailureReason::ProtectedMountRoot
+            | FailureReason::ProtectedHome
+    )
+}
+
+fn protected_reason(kind: ProtectedKind) -> FailureReason {
+    match kind {
+        ProtectedKind::System => FailureReason::ProtectedSystem,
+        ProtectedKind::MountRoot => FailureReason::ProtectedMountRoot,
+        ProtectedKind::Home => FailureReason::ProtectedHome,
+    }
+}
+
+fn review_target(
+    path_str: &str,
+    protection: &Protection,
+    review: &mut DeletionReview,
+    record: &mut RunRecord,
+) {
+    let path = Path::new(path_str);
+    let blocked = |reason| BlockedItem {
+        path: path_str.to_string(),
+        reason,
+    };
+    if path.as_os_str().is_empty()
+        || !path.is_absolute()
+        || path.components().any(|c| c == Component::ParentDir)
+    {
+        review.blocked.push(blocked(FailureReason::InvalidPath));
+        return;
+    }
+    if is_network_drive(path) {
+        review.blocked.push(blocked(FailureReason::Network));
+        return;
+    }
+    let classification = match classify_path(path) {
+        Ok(classification) => classification,
+        Err(error) => {
+            review.blocked.push(blocked(error.failure_reason()));
+            return;
+        }
+    };
+    let metadata = match std::fs::symlink_metadata(path) {
+        Ok(metadata) => metadata,
+        Err(error) => {
+            review.blocked.push(blocked(
+                ShredError::from_io_error(path.to_path_buf(), error).failure_reason(),
+            ));
+            return;
+        }
+    };
+    if is_link_metadata(&metadata) {
+        review.blocked.push(blocked(FailureReason::Link));
+        return;
+    }
+    // A `.lnk` shortcut is ordinary file data. Only real filesystem links
+    // are refused above.
+    if matches!(classification, PathClassification::Shortcut { .. }) && !metadata.is_file() {
+        review.blocked.push(blocked(FailureReason::Link));
+        return;
+    }
+    if !metadata.is_file() && !metadata.is_dir() {
+        review.blocked.push(blocked(FailureReason::SpecialFile));
+        return;
+    }
+
+    match check_target(path, &protection.locations, protection.protect_system_files) {
+        Err(reason) if is_protected_reason(reason) => {
+            review.protected.push(ProtectedItem {
+                path: path_str.to_string(),
+                reason,
+            });
+            return;
+        }
+        Err(reason) => {
+            review.blocked.push(blocked(reason));
+            return;
+        }
+        Ok(()) => {}
+    }
+    if let TargetDecision::Protected(kind) = classify_target(path, &protection.locations) {
+        // Protection is off, so the location will be deleted; the confirmation
+        // still has to name it.
+        review.protected.push(ProtectedItem {
+            path: path_str.to_string(),
+            reason: protected_reason(kind),
+        });
+    }
+
+    record.add_removed(path, true, false);
+    if metadata.is_file() {
+        if is_read_only(&metadata) {
+            review.read_only.push(path_str.to_string());
+        }
+    } else {
+        collect_read_only(path, &mut review.read_only);
+    }
+}
+
+fn is_read_only(metadata: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        metadata.permissions().readonly()
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        metadata.uid() == rustix::process::geteuid().as_raw() && metadata.mode() & 0o200 == 0
+    }
+}
+
+fn collect_read_only(directory: &Path, read_only: &mut Vec<String>) {
+    let mut stack = vec![directory.to_path_buf()];
+    while let Some(directory) = stack.pop() {
+        let Ok(entries) = std::fs::read_dir(&directory) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Ok(metadata) = std::fs::symlink_metadata(&path) else {
+                continue;
+            };
+            if is_link_metadata(&metadata) {
+                continue;
+            }
+            if metadata.is_file() {
+                if is_read_only(&metadata) {
+                    read_only.push(path.to_string_lossy().into_owned());
+                }
+            } else if metadata.is_dir() {
+                stack.push(path);
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::cleanup::{cleanup_offer, RunId, RunRecord};
+    use crate::shredder::policy::ProtectedLocations;
+    use std::collections::BTreeMap;
+    use std::path::{Path, PathBuf};
+
+    fn locations(system: Vec<PathBuf>) -> ProtectedLocations {
+        ProtectedLocations {
+            system,
+            ..ProtectedLocations::default()
+        }
+        .recorded()
+        .expect("record the fake protected locations")
+    }
+
+    fn protection(system: Vec<PathBuf>, protect_system_files: bool) -> Protection {
+        Protection {
+            locations: locations(system),
+            protect_system_files,
+        }
+    }
+
+    fn request(targets: Vec<String>) -> ReviewRequest {
+        ReviewRequest {
+            targets,
+            browsers: Vec::new(),
+            protect_system_files: false,
+        }
+    }
+
+    fn path_string(path: &Path) -> String {
+        path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn protected_items_use_the_shared_check_and_are_named_even_when_protection_is_off() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let guarded = temp.path().join("guarded");
+        std::fs::create_dir_all(&guarded).expect("create guarded folder");
+        let protected_file = guarded.join("inside.txt");
+        std::fs::write(&protected_file, b"keep").expect("write protected file");
+        let mut permissions = std::fs::metadata(&protected_file)
+            .expect("protected metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&protected_file, permissions.clone()).expect("set read-only");
+        let mine = temp.path().join("mine.txt");
+        std::fs::write(&mine, b"mine").expect("write normal file");
+
+        let request = request(vec![path_string(&protected_file), path_string(&mine)]);
+
+        // Protection on: the request's claim that protection is off is ignored.
+        let review = review_deletion(&request, &protection(vec![guarded.clone()], true));
+        assert_eq!(
+            review.protected,
+            vec![ProtectedItem {
+                path: path_string(&protected_file),
+                reason: FailureReason::ProtectedSystem,
+            }]
+        );
+        assert!(review.blocked.is_empty(), "{:?}", review.blocked);
+        assert!(
+            !review.read_only.contains(&path_string(&protected_file)),
+            "a refused item is not reviewed for deletion: {:?}",
+            review.read_only
+        );
+
+        // Stored protection off: the item will be deleted and is still named.
+        let review = review_deletion(&request, &protection(vec![guarded], false));
+        assert_eq!(
+            review.protected,
+            vec![ProtectedItem {
+                path: path_string(&protected_file),
+                reason: FailureReason::ProtectedSystem,
+            }]
+        );
+        assert!(review.blocked.is_empty(), "{:?}", review.blocked);
+        assert!(
+            review.read_only.contains(&path_string(&protected_file)),
+            "an allowed protected item is reviewed like any other: {:?}",
+            review.read_only
+        );
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&protected_file, permissions).expect("restore permissions");
+    }
+
+    #[test]
+    fn blocks_paths_with_stable_reasons() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let missing = temp.path().join("missing.txt");
+        let program = std::env::current_exe().expect("current executable");
+
+        let review = review_deletion(
+            &request(vec![
+                "relative.txt".to_string(),
+                path_string(&missing),
+                path_string(&program),
+            ]),
+            &Protection {
+                locations: ProtectedLocations::detect().expect("protected locations"),
+                protect_system_files: true,
+            },
+        );
+
+        assert_eq!(
+            review.blocked,
+            vec![
+                BlockedItem {
+                    path: "relative.txt".to_string(),
+                    reason: FailureReason::InvalidPath,
+                },
+                BlockedItem {
+                    path: path_string(&missing),
+                    reason: FailureReason::NotFound,
+                },
+                BlockedItem {
+                    path: path_string(&program),
+                    reason: FailureReason::AppFolder,
+                },
+            ]
+        );
+    }
+
+    fn snapshot(root: &Path) -> BTreeMap<PathBuf, Vec<u8>> {
+        let mut files = BTreeMap::new();
+        let mut stack = vec![root.to_path_buf()];
+        while let Some(directory) = stack.pop() {
+            let entries = std::fs::read_dir(&directory).expect("read directory");
+            for entry in entries {
+                let path = entry.expect("directory entry").path();
+                let metadata = std::fs::symlink_metadata(&path).expect("metadata");
+                if metadata.is_dir() {
+                    stack.push(path);
+                } else if metadata.is_file() {
+                    let content = std::fs::read(&path).expect("read file");
+                    files.insert(path, content);
+                }
+            }
+        }
+        files
+    }
+
+    #[test]
+    fn review_leaves_the_selected_tree_byte_identical_and_lists_read_only_files() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let folder = temp.path().join("selected");
+        let nested = folder.join("nested");
+        std::fs::create_dir_all(&nested).expect("create folders");
+        let normal = folder.join("normal.txt");
+        let read_only = nested.join("read-only.txt");
+        std::fs::write(&normal, b"normal content").expect("write normal file");
+        std::fs::write(&read_only, b"read only content").expect("write read-only file");
+        let mut permissions = std::fs::metadata(&read_only)
+            .expect("read-only metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&read_only, permissions.clone()).expect("set read-only");
+
+        let before = snapshot(&folder);
+        let review = review_deletion(
+            &request(vec![path_string(&folder)]),
+            &protection(Vec::new(), true),
+        );
+        let after = snapshot(&folder);
+
+        assert_eq!(after, before, "review must not change the selected tree");
+        assert!(
+            review.read_only.contains(&path_string(&read_only)),
+            "{:?}",
+            review.read_only
+        );
+        assert!(!review.read_only.contains(&path_string(&normal)));
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&read_only, permissions).expect("restore permissions");
+    }
+
+    #[test]
+    fn cleanup_is_offered_from_the_allowed_targets_only() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let allowed = temp.path().join("allowed.txt");
+        std::fs::write(&allowed, b"data").expect("write allowed file");
+        let guarded = temp.path().join("guarded");
+        std::fs::create_dir_all(&guarded).expect("create guarded folder");
+        let protected_file = guarded.join("protected.txt");
+        std::fs::write(&protected_file, b"keep").expect("write protected file");
+
+        let review = review_deletion(
+            &request(vec![path_string(&allowed), path_string(&protected_file)]),
+            &protection(vec![guarded.clone()], true),
+        );
+        let mut record = RunRecord::new(RunId(String::new()));
+        record.add_removed(&allowed, true, false);
+        assert_eq!(review.cleanup, cleanup_offer(&record));
+
+        let review = review_deletion(
+            &request(vec![path_string(&protected_file)]),
+            &protection(vec![guarded], true),
+        );
+        assert_eq!(
+            review.cleanup,
+            CleanupOffer {
+                free_space: false,
+                restart_to_finish: false,
+            }
+        );
+    }
+
+    #[test]
+    fn no_browser_process_is_listed_for_closing() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let profile = temp.path().join("Default");
+        std::fs::create_dir_all(&profile).expect("create profile folder");
+        let mut request = request(Vec::new());
+        request.browsers = vec![
+            ReviewBrowser {
+                browser_id: "chrome".to_string(),
+                profile_paths: vec![path_string(&profile)],
+            },
+            ReviewBrowser {
+                browser_id: "not a browser".to_string(),
+                profile_paths: vec![path_string(&profile)],
+            },
+        ];
+
+        let review = review_deletion(&request, &protection(Vec::new(), true));
+
+        assert!(
+            review.browsers_to_close.is_empty(),
+            "{:?}",
+            review.browsers_to_close
+        );
+    }
+}

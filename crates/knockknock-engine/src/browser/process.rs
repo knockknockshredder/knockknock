@@ -67,6 +67,23 @@ fn close_installations(
     close(&mut system, wait)
 }
 
+/// Whether `close_browser` would find processes to end. Uses the same
+/// installation and current-user rules. Nothing is signalled or changed.
+pub fn has_running_processes(browser_id: &str, profiles: &[PathBuf]) -> bool {
+    let Some(browser) = browser_by_id(browser_id) else {
+        return false;
+    };
+    if profiles.is_empty() {
+        return false;
+    }
+    let mut system = Installed::new(&installations(browser, profiles), browser, profiles);
+    has_processes(&mut system)
+}
+
+fn has_processes(system: &mut impl System) -> bool {
+    system.scan().is_some_and(|running| !running.is_empty())
+}
+
 /// One process instance: PID and start time, so a reused PID is a new one.
 type Instance = (u32, u64);
 
@@ -520,5 +537,18 @@ mod tests {
         let mut fake = Fake::new(&[&[A], &[]]);
         fake.locks = BrowserRunningStatus::Running;
         assert_eq!(close(&mut fake, LONG), CloseResult::Unknown);
+    }
+
+    #[test]
+    fn only_listed_processes_mean_a_browser_will_close() {
+        let mut empty = Fake::new(&[&[]]);
+        assert!(!has_processes(&mut empty));
+
+        let mut unlistable = Fake::new(&[&[]]);
+        unlistable.scans = VecDeque::from([None]);
+        assert!(!has_processes(&mut unlistable));
+
+        let mut running = Fake::new(&[&[A]]);
+        assert!(has_processes(&mut running));
     }
 }

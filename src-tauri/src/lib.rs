@@ -86,6 +86,8 @@ pub fn run() {
             commands::shred::get_all_drive_info,
             commands::shred::validate_targets,
             commands::shred::request_elevation,
+            commands::shred::review_deletion,
+            commands::shred::run_cleanup,
             commands::browser::detect_browsers,
             commands::browser::shred_browser_data,
             commands::browser::check_browser_running_states,

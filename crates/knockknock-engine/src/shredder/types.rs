@@ -234,6 +234,14 @@ pub struct FileMetadata {
     pub shortcut_target: Option<String>,
 }
 
+/// A selected path that `validate_paths` refused, with the same stable
+/// reason code the execution path uses.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct RefusedPath {
+    pub path: String,
+    pub reason: FailureReason,
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

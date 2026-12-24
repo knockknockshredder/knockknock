@@ -1,4 +1,7 @@
 use super::*;
+use crate::shredder::root_execution::types::{
+    BatchRootResult, RootResultDto, RootStatus, TargetKind,
+};
 
 fn volume(mount_point: &str) -> RunVolume {
     RunVolume {
@@ -82,13 +85,96 @@ fn an_old_or_invented_run_is_refused_and_keeps_the_record() {
 }
 
 #[test]
-fn the_record_is_dropped_when_cleanup_ends() {
+fn the_record_is_dropped_when_cleanup_is_skipped() {
     let store = record("current", vec![volume("data")]);
     assert!(cleanup_stored(&store, &request("current", false), NO_RUNNER).is_empty());
+    assert!(lock(&store).is_none());
+}
+
+#[test]
+fn the_record_is_dropped_when_cleanup_ends() {
+    let mut plain = volume("data");
+    plain.trim_supported = false;
+    let store = record("current", vec![plain]);
+    let steps = cleanup_stored(&store, &request("current", true), NO_RUNNER);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].status, CleanupStatus::Unsupported);
     assert!(lock(&store).is_none());
     assert_eq!(
         cleanup_stored(&store, &request("current", true), NO_RUNNER)[0].status,
         CleanupStatus::Failed
+    );
+}
+
+#[test]
+fn a_new_run_replaces_the_old_record_and_refuses_its_run_id() {
+    let store = Mutex::new(None);
+    store_run_in(&store, run_record("old", vec![volume("data")]));
+    store_run_in(&store, run_record("new", vec![volume("data")]));
+
+    let steps = cleanup_stored(&store, &request("old", true), NO_RUNNER);
+    assert_eq!(steps.len(), 1);
+    assert_eq!(steps[0].status, CleanupStatus::Failed);
+    assert!(lock(&store).is_some(), "a refused run keeps the record");
+
+    assert!(cleanup_stored(&store, &request("new", false), NO_RUNNER).is_empty());
+    assert!(lock(&store).is_none());
+}
+
+fn root_result(
+    path: &Path,
+    root_removed: bool,
+    files_may_be_recoverable: u64,
+    on_ssd: bool,
+) -> RootResultDto {
+    RootResultDto {
+        target_id: "target".to_string(),
+        requested_path: path.to_string_lossy().into_owned(),
+        kind: TargetKind::File,
+        status: if files_may_be_recoverable > 0 {
+            RootStatus::MayBeRecoverable
+        } else {
+            RootStatus::Failed
+        },
+        root_removed,
+        files_overwritten: 0,
+        files_may_be_recoverable,
+        files_failed: 0,
+        files_not_started: 0,
+        directories_removed: 0,
+        links_removed: 0,
+        bytes_overwritten: 0,
+        write_check: crate::shredder::types::WriteCheckOutcome::NotRun,
+        recoverable_reasons: Vec::new(),
+        failures: Vec::new(),
+        on_ssd,
+    }
+}
+
+#[test]
+fn only_roots_that_removed_something_enter_the_run_record() {
+    let temp = tempfile::tempdir().expect("temporary directory");
+    let gone = temp.path().join("gone.txt");
+    std::fs::write(&gone, b"gone").expect("write removed file");
+    let failed_dir = temp.path().join("failed");
+    std::fs::create_dir_all(&failed_dir).expect("create failed folder");
+    let failed = failed_dir.join("failed.txt");
+    std::fs::write(&failed, b"still there").expect("write failed file");
+
+    let result = BatchRootResult {
+        run_id: "run-1".to_string(),
+        roots: vec![
+            root_result(&gone, true, 1, false),
+            root_result(&failed, false, 0, true),
+        ],
+    };
+    let record = crate::shredder::cleanup_run(&result);
+
+    assert_eq!(record.run_id, RunId("run-1".to_string()));
+    assert!(record.directories.contains(temp.path()));
+    assert!(
+        !record.directories.contains(&failed_dir),
+        "a root that removed nothing must not be recorded"
     );
 }
 

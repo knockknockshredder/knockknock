@@ -17,6 +17,7 @@ interface AppSettings {
   log_obfuscation: string;
   left_sidebar_width: number;
   right_sidebar_width: number;
+  protect_system_files: boolean;
 }
 
 interface SettingsState {
@@ -47,6 +48,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     useState<LogObfuscation>("none");
   const [leftSidebarWidth, setLeftSidebarWidthState] = useState(33.33);
   const [rightSidebarWidth, setRightSidebarWidthState] = useState(33.33);
+  const [protectSystemFiles, setProtectSystemFilesState] = useState(true);
 
   // Refs mirror state so debounced save can read freshest values
   // without closure-staleness when many events fire rapidly
@@ -56,12 +58,14 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
     logObfuscation,
     leftSidebarWidth,
     rightSidebarWidth,
+    protectSystemFiles,
   });
   stateRef.current = {
     autoClearLog,
     logObfuscation,
     leftSidebarWidth,
     rightSidebarWidth,
+    protectSystemFiles,
   };
 
   // Debounce save — collapse rapid events (sidebar drag) into one IPC.
@@ -75,9 +79,10 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         const settings: AppSettings = {
           auto_clear_log: stateRef.current.autoClearLog,
           log_obfuscation: stateRef.current.logObfuscation,
-        left_sidebar_width: stateRef.current.leftSidebarWidth,
-        right_sidebar_width: stateRef.current.rightSidebarWidth,
-      };
+          left_sidebar_width: stateRef.current.leftSidebarWidth,
+          right_sidebar_width: stateRef.current.rightSidebarWidth,
+          protect_system_files: stateRef.current.protectSystemFiles,
+        };
       invoke<void>("save_settings", { settings }).catch((e) => {
         console.error("[KnockKnock] Failed to save settings:", e);
       });
@@ -96,6 +101,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
         );
         setLeftSidebarWidthState(clampSidebarWidth(s.left_sidebar_width));
         setRightSidebarWidthState(clampSidebarWidth(s.right_sidebar_width));
+        setProtectSystemFilesState(s.protect_system_files !== false);
         setLoaded(true);
       })
       .catch((e) => {
@@ -114,6 +120,7 @@ export function SettingsProvider({ children }: { children: ReactNode }) {
           log_obfuscation: stateRef.current.logObfuscation,
           left_sidebar_width: stateRef.current.leftSidebarWidth,
           right_sidebar_width: stateRef.current.rightSidebarWidth,
+          protect_system_files: stateRef.current.protectSystemFiles,
         };
         // Synchronous-style IPC at unmount — async fire-and-forget.
         invoke<void>("save_settings", { settings }).catch((e) => {

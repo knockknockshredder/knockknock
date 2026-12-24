@@ -76,7 +76,7 @@ impl ShredError {
         }
     }
 
-    pub(crate) fn failure_reason(&self) -> FailureReason {
+    pub fn failure_reason(&self) -> FailureReason {
         match self {
             ShredError::Refused { reason, .. } => *reason,
             ShredError::FileNotFound(_) => FailureReason::NotFound,

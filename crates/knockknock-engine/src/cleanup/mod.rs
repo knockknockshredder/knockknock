@@ -105,9 +105,13 @@ fn lock(store: &Mutex<Option<RunRecord>>) -> MutexGuard<'_, Option<RunRecord>> {
     store.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
+fn store_run_in(store: &Mutex<Option<RunRecord>>, record: RunRecord) {
+    *lock(store) = Some(record);
+}
+
 /// Keeps the record of the newest run, replacing any older one.
 pub fn store_run(record: RunRecord) {
-    *lock(&RUN) = Some(record);
+    store_run_in(&RUN, record);
 }
 
 /// Drops the record when cleanup is skipped or a new run starts.
