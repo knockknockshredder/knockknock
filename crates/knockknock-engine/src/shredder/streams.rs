@@ -48,8 +48,8 @@ impl OverwrittenStreams {
     }
 
     /// The answer for the node and its streams. Call it just before the node is
-    /// removed. `main` is the answer for the main content, `InPlace` for a
-    /// folder; anything else it says comes back unchanged.
+    /// removed. `main` is the answer for the main content, or the volume's
+    /// answer for a folder; any answer but `InPlace` comes back unchanged.
     ///
     /// A stream that was added, removed, renamed or resized since the overwrite
     /// is [`RecoverableReason::OverwriteIncomplete`].
