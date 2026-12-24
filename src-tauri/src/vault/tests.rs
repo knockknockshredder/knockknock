@@ -3,7 +3,7 @@ use super::crypto;
 use super::storage::ProductionVaultIo;
 use super::storage::{FaultInjectingVaultIo, VaultIo, VaultIoFailure, VaultPayloadV2, VaultStore};
 use crate::commands::shred::validate_targets;
-use crate::shredder::root_execution::types::{
+use knockknock_engine::shredder::root_execution::types::{
     TargetAvailability, TargetKind, VaultError, VaultSchemaSource, VaultTarget,
 };
 use serde::Serialize;

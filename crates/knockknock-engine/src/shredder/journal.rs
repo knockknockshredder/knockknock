@@ -265,7 +265,7 @@ impl JournalStore {
         }
     }
 
-    pub(crate) fn portable() -> Result<Self, JournalError> {
+    pub fn portable() -> Result<Self, JournalError> {
         journal_path()
             .map(Self::at)
             .map_err(|message| JournalError::Io {

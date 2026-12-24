@@ -85,19 +85,30 @@ jobs:
 
       - name: Check Rust formatting
         if: matrix.platform == 'ubuntu-22.04'
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --check
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+
+      - name: Check engine has no Tauri dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree --manifest-path src-tauri/Cargo.toml -p knockknock-engine --target all)"
+          if printf '%s\n' "$tree" | grep -qi tauri; then
+            echo "::error::knockknock-engine must not depend on a tauri package"
+            printf '%s\n' "$tree" | grep -i tauri
+            exit 1
+          fi
 
       - name: Run Clippy
-        run: cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
 
       - name: Check frontend build
         run: pnpm build
 
       - name: Check Rust compilation
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+        run: cargo check --manifest-path src-tauri/Cargo.toml --workspace
 
       - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+        run: cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
 
   advisories:
     runs-on: ubuntu-22.04

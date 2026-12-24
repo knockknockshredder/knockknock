@@ -1,13 +1,10 @@
 // src-tauri/src/lib.rs
 
-mod browser;
 mod commands;
-mod drive;
 mod native_ui_copy;
 mod notifications;
-mod paths;
 mod pin;
-mod shredder;
+mod progress;
 mod tray;
 mod vault;
 
@@ -16,7 +13,7 @@ pub fn run() {
     // Validate portable data directory BEFORE Tauri builder — if the
     // exe is in an unwritable location, surface an error and exit
     // instead of crashing mid-startup.
-    let data_dir = match crate::paths::portable_data_dir() {
+    let data_dir = match knockknock_engine::paths::portable_data_dir() {
         Ok(d) => d,
         Err(msg) => {
             startup_fatal(&msg);

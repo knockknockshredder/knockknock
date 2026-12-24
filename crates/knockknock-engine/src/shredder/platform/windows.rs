@@ -14,6 +14,12 @@ impl WindowsIo {
     }
 }
 
+impl Default for WindowsIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl PlatformIo for WindowsIo {
     fn detect_media_type(&self, path: &Path) -> Result<MediaType, ShredError> {
         // Delegate to the drive module which uses IOCTL_STORAGE_QUERY_PROPERTY

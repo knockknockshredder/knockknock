@@ -1,18 +1,17 @@
 // src-tauri/src/commands/shred.rs
 
-use crate::drive::{self, DriveInfo};
-use crate::shredder::cancel::CancellationToken;
-use crate::shredder::journal::JournalStore;
-use crate::shredder::logging::LogObfuscation;
-use crate::shredder::progress::TauriProgressReporter;
-use crate::shredder::root_execution::types::{BatchRootResult, ExecuteRootsRequest, TargetKind};
-use crate::shredder::root_execution::{execute_roots as run_roots, SecureTreeIo};
-use crate::shredder::traits::ProgressReporter;
-use crate::shredder::types::*;
-use crate::shredder::validation::{
+use crate::progress::TauriProgressReporter;
+use knockknock_engine::drive::{self, DriveInfo};
+use knockknock_engine::shredder::journal::JournalStore;
+use knockknock_engine::shredder::logging::LogObfuscation;
+use knockknock_engine::shredder::root_execution::types::{
+    BatchRootResult, ExecuteRootsRequest, TargetKind,
+};
+use knockknock_engine::shredder::traits::ProgressReporter;
+use knockknock_engine::shredder::types::*;
+use knockknock_engine::shredder::validation::{
     classify_path, is_network_drive, validate_path, PathClassification,
 };
-use crate::shredder::PolicyFileShredder;
 use std::sync::Arc;
 use tauri::AppHandle;
 
@@ -24,7 +23,7 @@ pub async fn execute_roots(
     write_check: WriteCheck,
     log_obfuscation: String,
 ) -> Result<BatchRootResult, String> {
-    let cancel = crate::shredder::cancel::get_global_token().ok_or_else(|| {
+    let cancel = knockknock_engine::shredder::cancel::get_global_token().ok_or_else(|| {
         "No active shred operation; call begin_shred_operation before executing roots.".to_string()
     })?;
 
@@ -43,73 +42,27 @@ pub async fn execute_roots(
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
 
     tokio::task::spawn_blocking(move || {
-        execute_roots_core(request, policy, progress, &cancel, &journal)
+        knockknock_engine::shredder::execute_roots_core(
+            request, policy, progress, &cancel, &journal,
+        )
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))
 }
 
-/// Build the platform's secure tree adapter. Only Windows and Unix adapters
-/// exist; KnockKnock is a desktop-only application.
-fn platform_adapter() -> Arc<dyn SecureTreeIo> {
-    #[cfg(windows)]
-    {
-        Arc::new(crate::shredder::root_execution::windows::WindowsSecureTreeIo::new())
-    }
-    #[cfg(unix)]
-    {
-        Arc::new(crate::shredder::root_execution::unix::UnixSecureTreeIo::new())
-    }
-    #[cfg(not(any(windows, unix)))]
-    {
-        compile_error!("KnockKnock supports Windows, macOS, and Linux only");
-    }
-}
-
-/// Command core without the `AppHandle`: builds the platform adapter, the
-/// policy-driven open-file shredder, and runs the `execute_roots` seam
-/// against the given policy, journal, and progress reporter. Kept separate
-/// so command behavior is covered by tests that never construct a Tauri
-/// runtime.
-pub(crate) fn execute_roots_core(
-    request: ExecuteRootsRequest,
-    policy: DeletionPolicy,
-    progress: Arc<dyn ProgressReporter>,
-    cancel: &CancellationToken,
-    journal: &JournalStore,
-) -> BatchRootResult {
-    let adapter = platform_adapter();
-    let file_shredder = PolicyFileShredder::new(policy, Arc::clone(&progress));
-    // M7 classifier: plain media detection per path. Per-distinct-volume
-    // memoization lives in plan.rs's preflight (mount_id cache); the closure
-    // itself is the raw detect so the cache key stays authoritative.
-    let platform_io = crate::shredder::platform::create_platform_io();
-    let classify = move |path: &std::path::Path| platform_io.detect_media_type(path);
-    run_roots(
-        request,
-        policy,
-        adapter.as_ref(),
-        &file_shredder,
-        journal,
-        progress.as_ref(),
-        cancel,
-        &classify,
-    )
-}
-
 #[tauri::command]
 pub fn cancel_shred() {
-    crate::shredder::cancel::cancel_global();
+    knockknock_engine::shredder::cancel::cancel_global();
 }
 
 #[tauri::command]
 pub fn begin_shred_operation() {
-    crate::shredder::cancel::begin_global_operation();
+    knockknock_engine::shredder::cancel::begin_global_operation();
 }
 
 #[tauri::command]
 pub fn is_shred_operation_cancelled() -> bool {
-    crate::shredder::cancel::is_global_operation_cancelled()
+    knockknock_engine::shredder::cancel::is_global_operation_cancelled()
 }
 
 /// Re-launch the current executable with administrator privileges.
@@ -171,8 +124,8 @@ pub fn request_elevation() -> Result<(), String> {
 
 #[tauri::command]
 pub fn cleanup_orphans() -> Result<Vec<String>, String> {
-    let remaining =
-        crate::shredder::journal::cleanup_orphans().map_err(|error| error.to_string())?;
+    let remaining = knockknock_engine::shredder::journal::cleanup_orphans()
+        .map_err(|error| error.to_string())?;
     Ok(remaining
         .iter()
         .map(|e| format!("Orphaned: {:?}", e.renamed_path))
@@ -466,7 +419,7 @@ pub fn validate_targets(targets: Vec<VaultTarget>) -> Result<Vec<TargetMetadataD
 #[cfg(windows)]
 #[tauri::command]
 pub fn open_files_windows() -> Result<Vec<String>, String> {
-    run_windows_picker(crate::shredder::root_execution::windows::file_picker_options())
+    run_windows_picker(knockknock_engine::shredder::root_execution::windows::file_picker_options())
 }
 
 #[cfg(not(windows))]
@@ -478,7 +431,9 @@ pub fn open_files_windows() -> Result<Vec<String>, String> {
 #[cfg(windows)]
 #[tauri::command]
 pub fn open_folders_windows() -> Result<Vec<String>, String> {
-    run_windows_picker(crate::shredder::root_execution::windows::folder_picker_options())
+    run_windows_picker(
+        knockknock_engine::shredder::root_execution::windows::folder_picker_options(),
+    )
 }
 
 #[cfg(not(windows))]
@@ -605,80 +560,10 @@ pub fn get_all_drive_info(paths: Vec<String>) -> Result<Vec<DriveInfo>, String> 
 
 #[cfg(test)]
 mod tests {
-    use super::execute_roots_core;
-    use super::validate_targets;
-    use crate::shredder::cancel::CancellationToken;
-    use crate::shredder::journal::JournalStore;
-    use crate::shredder::progress::NoopProgressReporter;
-    use crate::shredder::root_execution::types::{
-        BatchRootResult, ExecuteRootRequest, ExecuteRootsRequest, ExecutionStage, RootStatus,
+    use super::{validate_paths, validate_targets};
+    use knockknock_engine::shredder::root_execution::types::{
         TargetAvailability, TargetKind, VaultTarget,
     };
-    use crate::shredder::types::{DeletionMethod, DeletionPolicy, WriteCheck};
-    use std::path::PathBuf;
-    use std::sync::Arc;
-
-    /// A real directory under the real home directory (root execution refuses
-    /// roots outside the home directory), removed on drop.
-    ///
-    /// The fixture lives at depth 5 under home (`home/.knockknock-task11-*/
-    /// inner/`): the Windows adapter opens the parent-of-parent of a file root
-    /// with DELETE access, and sessions where the shell holds the profile
-    /// directory without FILE_SHARE_DELETE reject that open with
-    /// STATUS_SHARING_VIOLATION. A child-of-home directory at depth 2 avoids
-    /// ever mutation-opening the profile directory itself.
-    struct TempHome(PathBuf);
-
-    impl TempHome {
-        /// The depth-5 fixture directory (see the struct doc comment).
-        fn inner(&self) -> PathBuf {
-            self.0.join("inner")
-        }
-    }
-
-    impl Drop for TempHome {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.0);
-        }
-    }
-
-    fn temp_home() -> TempHome {
-        let home = std::env::home_dir().expect("home directory");
-        let unique = format!(
-            ".knockknock-task11-{}-{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .expect("system time")
-                .as_nanos()
-        );
-        let unique_dir = home.join(unique);
-        std::fs::create_dir_all(unique_dir.join("inner")).expect("create temp home child");
-        TempHome(unique_dir)
-    }
-
-    fn root_request(id: &str, path: &std::path::Path, kind: TargetKind) -> ExecuteRootRequest {
-        ExecuteRootRequest {
-            target_id: id.to_string(),
-            path: path.to_string_lossy().into_owned(),
-            kind,
-        }
-    }
-
-    fn run(request: ExecuteRootsRequest) -> BatchRootResult {
-        let journal_directory = tempfile::tempdir().expect("temporary journal directory");
-        let journal = JournalStore::at(journal_directory.path().join("journal.json"));
-        execute_roots_core(
-            request,
-            DeletionPolicy {
-                method: DeletionMethod::Automatic,
-                write_check: WriteCheck::Off,
-            },
-            Arc::new(NoopProgressReporter),
-            &CancellationToken::new(),
-            &journal,
-        )
-    }
 
     #[test]
     fn validate_targets_command_returns_one_record_per_target() {
@@ -725,7 +610,7 @@ mod tests {
         let file = temp.path().join("file.txt");
         std::fs::write(&file, b"data").expect("write file fixture");
 
-        let (valid, errors) = super::validate_paths(vec![
+        let (valid, errors) = validate_paths(vec![
             dir.to_string_lossy().into_owned(),
             file.to_string_lossy().into_owned(),
         ])
@@ -756,93 +641,5 @@ mod tests {
             .expect("file record");
         assert_eq!(file_meta.kind, TargetKind::File);
         assert_eq!(file_meta.size, 4);
-    }
-
-    #[test]
-    /// A real file root destroyed through the real platform adapter.
-    ///
-    /// Incident note (ORACLE-2 SHOULD-FIX 2, deviation 6): a transient
-    /// NTSTATUS 0xC0000056 (STATUS_DELETE_PENDING) was observed ONCE on the
-    /// randomized rename in a parallel (non-gate) run of this test; it has
-    /// never reproduced serially or since, and is suspected to be antivirus
-    /// interference with the short-lived renamed file. If it reappears,
-    /// treat it as environmental rather than a lifecycle regression.
-    fn execute_roots_core_destroys_a_file_root_on_the_real_adapter() {
-        let home = temp_home();
-        let file = home.inner().join("secret.txt");
-        std::fs::write(&file, b"top secret data").expect("write fixture");
-
-        let result = run(ExecuteRootsRequest {
-            roots: vec![root_request("file-1", &file, TargetKind::File)],
-        });
-
-        assert_eq!(result.roots.len(), 1);
-        assert_eq!(result.roots[0].target_id, "file-1");
-        assert_eq!(
-            result.roots[0].status,
-            RootStatus::Destroyed,
-            "child errors: {:?}",
-            result.roots[0].errors
-        );
-        assert!(result.roots[0].root_removed);
-        assert_eq!(result.roots[0].files_destroyed, 1);
-        assert!(
-            !file.exists(),
-            "destroyed file root must be removed from disk"
-        );
-    }
-
-    #[test]
-    fn execute_roots_core_destroys_a_directory_root_on_the_real_adapter() {
-        let home = temp_home();
-        let root_dir = home.inner().join("rootdir");
-        std::fs::create_dir(&root_dir).expect("create root directory");
-        let child = root_dir.join("nested.txt");
-        std::fs::write(&child, b"nested data").expect("write fixture");
-
-        let result = run(ExecuteRootsRequest {
-            roots: vec![root_request("dir-1", &root_dir, TargetKind::Directory)],
-        });
-
-        assert_eq!(result.roots.len(), 1);
-        assert_eq!(result.roots[0].target_id, "dir-1");
-        assert_eq!(result.roots[0].status, RootStatus::Destroyed);
-        assert!(result.roots[0].root_removed);
-        assert_eq!(result.roots[0].files_destroyed, 1);
-        assert_eq!(result.roots[0].directories_removed, 1);
-        assert!(!child.exists(), "nested file must be removed");
-        assert!(!root_dir.exists(), "directory root must be removed");
-    }
-
-    #[test]
-    fn execute_roots_core_blocks_missing_and_kind_mismatched_roots_without_mutation() {
-        let home = temp_home();
-        let missing = home.inner().join("missing.txt");
-        let file = home.inner().join("real.txt");
-        std::fs::write(&file, b"keep this data").expect("write fixture");
-
-        let result = run(ExecuteRootsRequest {
-            roots: vec![
-                root_request("missing", &missing, TargetKind::File),
-                root_request("mismatch", &file, TargetKind::Directory),
-            ],
-        });
-
-        assert_eq!(result.roots.len(), 2);
-        assert!(result
-            .roots
-            .iter()
-            .all(|root| root.status == RootStatus::Failed));
-        assert!(result.roots.iter().all(|root| !root.root_removed));
-        assert!(result.roots.iter().all(|root| {
-            root.errors
-                .iter()
-                .all(|error| error.stage == ExecutionStage::Preflight)
-        }));
-        assert_eq!(
-            std::fs::read(&file).expect("file must remain readable"),
-            b"keep this data"
-        );
-        assert!(!missing.exists());
     }
 }

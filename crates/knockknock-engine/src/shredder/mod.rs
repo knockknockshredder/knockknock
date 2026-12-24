@@ -20,7 +20,11 @@ use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::shredder::cancel::CancellationToken;
 use crate::shredder::engine::OverwriteState;
+use crate::shredder::journal::JournalStore;
+use crate::shredder::root_execution::types::{BatchRootResult, ExecuteRootsRequest};
+use crate::shredder::root_execution::{execute_roots as run_roots, SecureTreeIo};
 use crate::shredder::types::{DeletionPolicy, WriteCheckOutcome};
 
 pub use errors::ShredError;
@@ -200,3 +204,52 @@ fn windows_link_count(handle: std::os::windows::io::RawHandle) -> Result<u64, Sh
     let information = unsafe { information.assume_init() };
     Ok(information.nNumberOfLinks as u64)
 }
+
+/// Build the platform's secure tree adapter. Only Windows and Unix adapters
+/// exist; KnockKnock is a desktop-only application.
+fn platform_adapter() -> Arc<dyn SecureTreeIo> {
+    #[cfg(windows)]
+    {
+        Arc::new(crate::shredder::root_execution::windows::WindowsSecureTreeIo::new())
+    }
+    #[cfg(unix)]
+    {
+        Arc::new(crate::shredder::root_execution::unix::UnixSecureTreeIo::new())
+    }
+    #[cfg(not(any(windows, unix)))]
+    {
+        compile_error!("KnockKnock supports Windows, macOS, and Linux only");
+    }
+}
+
+/// Core execution entry point without a progress UI: builds the platform
+/// adapter, the policy-driven open-file shredder, and runs `execute_roots`
+/// against the given policy, journal, and progress reporter.
+pub fn execute_roots_core(
+    request: ExecuteRootsRequest,
+    policy: DeletionPolicy,
+    progress: Arc<dyn ProgressReporter>,
+    cancel: &CancellationToken,
+    journal: &JournalStore,
+) -> BatchRootResult {
+    let adapter = platform_adapter();
+    let file_shredder = PolicyFileShredder::new(policy, Arc::clone(&progress));
+    // M7 classifier: plain media detection per path. Per-distinct-volume
+    // memoization lives in plan.rs's preflight (mount_id cache); the closure
+    // itself is the raw detect so the cache key stays authoritative.
+    let platform_io = crate::shredder::platform::create_platform_io();
+    let classify = move |path: &std::path::Path| platform_io.detect_media_type(path);
+    run_roots(
+        request,
+        policy,
+        adapter.as_ref(),
+        &file_shredder,
+        journal,
+        progress.as_ref(),
+        cancel,
+        &classify,
+    )
+}
+
+#[cfg(test)]
+mod execute_roots_tests;

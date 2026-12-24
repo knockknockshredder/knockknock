@@ -36,7 +36,7 @@ impl Default for AppSettings {
 }
 
 fn settings_path() -> Result<PathBuf, String> {
-    Ok(crate::paths::portable_data_dir()?.join("settings.json"))
+    Ok(knockknock_engine::paths::portable_data_dir()?.join("settings.json"))
 }
 
 #[tauri::command]

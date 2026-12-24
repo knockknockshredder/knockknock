@@ -2084,14 +2084,10 @@ dependencies = [
  "aes-gcm",
  "arboard",
  "bcrypt",
- "chacha20",
- "getrandom 0.2.17",
- "libc",
- "lnks",
+ "knockknock-engine",
  "native-dialog",
  "pbkdf2",
  "rand 0.8.7",
- "rustix",
  "serde",
  "serde_json",
  "sha2",
@@ -2101,11 +2097,27 @@ dependencies = [
  "tauri-plugin-notification",
  "tauri-plugin-opener",
  "tempfile",
- "thiserror 1.0.69",
  "tokio",
  "windows 0.59.0",
  "windows-sys 0.59.0",
  "zeroize",
+]
+
+[[package]]
+name = "knockknock-engine"
+version = "0.6.0"
+dependencies = [
+ "chacha20",
+ "getrandom 0.2.17",
+ "libc",
+ "lnks",
+ "rustix",
+ "serde",
+ "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
+ "windows 0.59.0",
+ "windows-sys 0.59.0",
 ]
 
 [[package]]

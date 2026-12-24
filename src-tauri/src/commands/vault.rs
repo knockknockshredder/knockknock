@@ -4,9 +4,9 @@
 // the user's pending shred targets. The PIN is passed
 // per-call and never persisted by the frontend.
 
-use crate::shredder::root_execution::types::VaultTarget;
 use crate::vault::storage::{VaultLoadDto, VaultStore};
 use crate::{pin, vault};
+use knockknock_engine::shredder::root_execution::types::VaultTarget;
 
 #[tauri::command]
 pub async fn save_vault(targets: Vec<VaultTarget>, pin: String) -> Result<(), String> {

@@ -1016,11 +1016,11 @@ fn nt_error(operation: &str, status: i32) -> ShredError {
     }
 }
 
-pub(crate) fn folder_picker_options() -> u32 {
+pub fn folder_picker_options() -> u32 {
     FOS_PICKFOLDERS | FOS_NODEREFERENCELINKS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST
 }
 
-pub(crate) fn file_picker_options() -> u32 {
+pub fn file_picker_options() -> u32 {
     FOS_ALLOWMULTISELECT | FOS_FILEMUSTEXIST | FOS_NODEREFERENCELINKS | FOS_PATHMUSTEXIST
 }
 

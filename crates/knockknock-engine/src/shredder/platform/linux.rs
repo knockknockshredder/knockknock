@@ -14,6 +14,12 @@ impl LinuxIo {
     }
 }
 
+impl Default for LinuxIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) fn ensure_local_volume(path: &Path) -> Result<(), ShredError> {
     let filesystem = rustix::fs::statfs(path).map_err(|error| {
         ShredError::from_io_error(path.to_path_buf(), std::io::Error::from(error))

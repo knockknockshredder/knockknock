@@ -7,7 +7,7 @@
 
 use super::crypto::{self, EncryptedData};
 use crate::pin::config::set_owner_only;
-use crate::shredder::root_execution::types::{
+use knockknock_engine::shredder::root_execution::types::{
     TargetKind, VaultError, VaultSchemaSource, VaultTarget,
 };
 use serde::{Deserialize, Serialize};
@@ -50,10 +50,11 @@ pub struct VaultStore {
 
 impl VaultStore {
     pub fn production() -> Result<Self, VaultError> {
-        let data_dir = crate::paths::portable_data_dir().map_err(|message| VaultError::Io {
-            action: "resolve vault path",
-            source: std::io::Error::other(message),
-        })?;
+        let data_dir =
+            knockknock_engine::paths::portable_data_dir().map_err(|message| VaultError::Io {
+                action: "resolve vault path",
+                source: std::io::Error::other(message),
+            })?;
         Ok(Self {
             vault_path: data_dir.join("vault.json"),
         })
@@ -541,7 +542,7 @@ fn decode_payload(plaintext: &[u8]) -> Result<VaultLoadDto, VaultError> {
 }
 
 fn vault_path() -> Result<PathBuf, String> {
-    let app_dir = crate::paths::portable_data_dir()?;
+    let app_dir = knockknock_engine::paths::portable_data_dir()?;
     Ok(app_dir.join("vault.json"))
 }
 

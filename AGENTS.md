@@ -237,14 +237,14 @@ pnpm tauri build  # Native production build
 Rust-specific checks:
 
 ```bash
-cargo fmt --manifest-path src-tauri/Cargo.toml -- --check
-cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
 ```
 
 Clippy must pass without warnings:
 
 ```bash
-cargo clippy --manifest-path src-tauri/Cargo.toml --all-targets -- -D warnings
+cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
 ```
 
 Do not claim that `pnpm lint` runs ESLint or Clippy unless `package.json` actually does so.

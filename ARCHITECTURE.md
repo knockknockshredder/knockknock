@@ -75,15 +75,20 @@ src/
 ├── sections/
 └── types/
 
+crates/
+└── knockknock-engine/
+    └── src/
+        ├── browser/
+        ├── drive/
+        ├── paths.rs
+        └── shredder/
+
 src-tauri/
 ├── src/
-│   ├── browser/
 │   ├── commands/
-│   ├── drive/
 │   ├── notifications/
-│   ├── paths.rs
 │   ├── pin/
-│   ├── shredder/
+│   ├── progress.rs
 │   ├── tray/
 │   ├── vault/
 │   ├── lib.rs
@@ -204,16 +209,22 @@ Security-sensitive operations must validate backend inputs rather than relying o
 
 ## Rust Backend Modules
 
-The backend root registers these major modules:
+The engine crate registers these modules:
 
 ```text
 browser
-commands
 drive
-notifications
 paths
-pin
 shredder
+```
+
+The Tauri backend root registers these modules:
+
+```text
+commands
+notifications
+pin
+progress
 tray
 vault
 ```

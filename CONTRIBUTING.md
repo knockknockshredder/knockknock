@@ -85,6 +85,14 @@ The current scripts perform:
 * `pnpm test` — Rust tests followed by Vitest frontend tests
 * `pnpm lint` — TypeScript type checking with `tsc --noEmit`
 
+Rust workspace checks:
+
+```bash
+cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
+```
+
 For changes affecting native packaging or Tauri integration, also run:
 
 ```bash

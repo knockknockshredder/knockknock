@@ -351,8 +351,8 @@ pub fn disable_pin(current_pin: &str) -> Result<(), String> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shredder::root_execution::types::{TargetKind, VaultTarget};
     use crate::vault::storage::RekeyOutcome;
+    use knockknock_engine::shredder::root_execution::types::{TargetKind, VaultTarget};
 
     // NOTE: tests touch the on-disk config dir. `bcrypt` hashing is
     // intentionally slow (~100ms with DEFAULT_COST) so these tests
@@ -675,7 +675,7 @@ mod tests {
     fn init_lockout_state_24h_lockout_when_corrupt() {
         reset_state();
         // Write a deliberately corrupt lockout file to disk.
-        let path = crate::paths::portable_data_dir()
+        let path = knockknock_engine::paths::portable_data_dir()
             .unwrap_or_else(|_| std::path::PathBuf::from("."))
             .join("lockout.json");
         if let Some(parent) = path.parent() {

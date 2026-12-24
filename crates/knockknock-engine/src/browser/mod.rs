@@ -1,5 +1,6 @@
 // src-tauri/src/browser/mod.rs
 
+pub mod cleanup;
 pub mod detection;
 pub mod paths;
 pub mod types;

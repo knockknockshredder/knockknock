@@ -14,6 +14,12 @@ impl MacOsIo {
     }
 }
 
+impl Default for MacOsIo {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 pub(crate) fn ensure_local_volume(path: &Path) -> Result<(), ShredError> {
     use std::ffi::CString;
     use std::os::unix::ffi::OsStrExt;
