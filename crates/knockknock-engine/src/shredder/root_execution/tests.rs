@@ -17,6 +17,7 @@ use crate::shredder::types::{
     BatchRootResult, DeletionMethod, DeletionPolicy, ExecuteRootRequest, ExecuteRootsRequest,
     ExecutionStage, MediaType, RootStatus, ShredResult, TargetKind, WriteCheck, WriteCheckOutcome,
 };
+#[cfg(feature = "disposable-tests")]
 use crate::shredder::{validate_open_handle_link_count, PolicyFileShredder};
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
@@ -438,8 +439,10 @@ fn home_child(name: &str) -> PathBuf {
 
 /// A temporary directory under the real home directory (root execution
 /// refuses roots outside home), removed on drop.
+#[cfg(feature = "disposable-tests")]
 struct TempHomeDir(PathBuf);
 
+#[cfg(feature = "disposable-tests")]
 impl TempHomeDir {
     fn new(label: &str) -> Self {
         let home = std::env::home_dir().expect("home directory");
@@ -461,6 +464,7 @@ impl TempHomeDir {
     }
 }
 
+#[cfg(feature = "disposable-tests")]
 impl Drop for TempHomeDir {
     fn drop(&mut self) {
         let _ = std::fs::remove_dir_all(&self.0);
@@ -1430,8 +1434,10 @@ fn rejects_special_files_mount_crossings_and_depth_overflow() {
     assert!(shredder.calls.lock().unwrap().is_empty());
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn policy_file_shredder_rejects_directory_identity() {
+    crate::test_support::require_disposable();
     let adapter =
         PolicyFileShredder::new(DeletionPolicy::default(), Arc::new(NoopProgressReporter));
     let request = FileShredRequest::new(home_child("task7-directory-handle"));
@@ -1449,8 +1455,10 @@ fn policy_file_shredder_rejects_directory_identity() {
 /// The M6 execution-time recheck must refuse an already-open handle whose
 /// link count grew past 1 (a link created after preflight), without ever
 /// reopening by path, and must leave both names byte-for-byte untouched.
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn policy_file_shredder_rechecks_hard_links_on_open_handle() {
+    crate::test_support::require_disposable();
     let fixture = TempHomeDir::new("openhandle");
     let target = fixture.path().join("target.txt");
     std::fs::write(&target, b"payload").expect("write fixture");
@@ -1482,8 +1490,10 @@ fn policy_file_shredder_rechecks_hard_links_on_open_handle() {
     );
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn open_handle_link_count_query_error_leaves_fixture_unchanged() {
+    crate::test_support::require_disposable();
     let fixture = TempHomeDir::new("openhandle-query-error");
     let target = fixture.path().join("target.txt");
     std::fs::write(&target, b"payload").expect("write fixture");
@@ -2245,8 +2255,10 @@ fn stop_between_roots_marks_remaining_cancelled() {
     );
 }
 
+#[cfg(feature = "disposable-tests")]
 #[test]
 fn zero_length_file_root_removed_and_journaled() {
+    crate::test_support::require_disposable();
     let parent = home_child("task25-zero-length");
     let root = parent.join("empty");
     let io = FakeIo::new()
