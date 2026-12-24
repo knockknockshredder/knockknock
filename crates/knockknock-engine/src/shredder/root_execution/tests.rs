@@ -1761,7 +1761,7 @@ fn a_failed_rollback_is_reported() {
 }
 
 #[test]
-fn a_failed_rename_sync_keeps_the_file_and_goes_on() {
+fn a_failed_rename_sync_keeps_the_original_name_in_the_failure() {
     let (io, request) = two_roots("walk-sync");
     let io = io.fail_sync();
 
@@ -1769,6 +1769,18 @@ fn a_failed_rename_sync_keeps_the_file_and_goes_on() {
 
     assert_every_file_failed_after_overwriting(&result);
     assert_eq!(io.count("unlink"), 0);
+    let first = home_child("walk-sync");
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![
+            (first.join("a"), FailureReason::Io, true),
+            (first.join("b"), FailureReason::Io, true),
+        ]
+    );
+    assert_eq!(
+        failed(&result.roots[1]),
+        vec![(home_child("walk-sync-later"), FailureReason::Io, true)]
+    );
 }
 
 #[test]

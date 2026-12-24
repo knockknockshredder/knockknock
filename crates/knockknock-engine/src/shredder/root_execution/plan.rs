@@ -1120,7 +1120,7 @@ impl Run<'_> {
     }
 
     /// Put the original name back after the removal of a renamed file failed.
-    /// A failed rollback leaves the file at the generated name.
+    /// A failed rollback rename leaves the file at the generated name.
     fn roll_back(
         &self,
         item: &Item<'_>,
@@ -1134,14 +1134,21 @@ impl Run<'_> {
                 error,
             };
         };
-        let rollback = self
-            .io
-            .rename_noreplace(&item.parent, &item.node, name)
-            .and_then(|_| self.io.sync_parent(&item.parent));
-        match rollback {
-            Ok(()) => FailedRemoval {
-                path: item.path.to_path_buf(),
-                error,
+        match self.io.rename_noreplace(&item.parent, &item.node, name) {
+            Ok(_) => match self.io.sync_parent(&item.parent) {
+                Ok(()) => FailedRemoval {
+                    path: item.path.to_path_buf(),
+                    error,
+                },
+                Err(sync_error) => FailedRemoval {
+                    path: item.path.to_path_buf(),
+                    error: ShredError::refused(
+                        error.failure_reason(),
+                        format!(
+                            "{what}: {error}; the original name was restored but its parent sync failed: {sync_error}"
+                        ),
+                    ),
+                },
             },
             Err(rollback_error) => FailedRemoval {
                 path: renamed_path,
