@@ -17,13 +17,19 @@ use std::time::Instant;
 // Flip this single constant to run the engine deletion and its assertions.
 const RUN_ENGINE_ASSERTIONS: bool = false;
 
-const MARKER_LEN: usize = 32;
-const MAX_MARKER_BYTES: usize = MARKER_LEN * 2;
+const CONTENT_MARKER_LEN: usize = 32;
+const NAME_MARKER_LEN: usize = 8;
+const MAX_MARKER_BYTES: usize = 32;
 const SCAN_BUFFER_SIZE: usize = 64 * 1024;
 const CONTENT_PREFIX: &[u8] = b"KKRAWCONTENT";
 const CONTENT_SUFFIX: &[u8] = b"MARK";
-const NAME_PREFIX: &[u8] = b"KKRAW-NAME-";
-const NAME_SUFFIX: &[u8] = b"-FILE";
+const CONTENT_HEX_DIGITS: usize = 16;
+// FAT stores long names split across directory slots, so the name marker fits
+// an 8.3 short name (three-letter prefix plus five hex digits) and stays
+// contiguous in FAT, exFAT, NTFS and Unix directory entries.
+const NAME_PREFIX: &[u8] = b"KKR";
+const NAME_SUFFIX: &[u8] = b"";
+const NAME_HEX_DIGITS: usize = 5;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum Outcome {
@@ -119,32 +125,40 @@ impl Markers {
         id
     }
 
-    fn content_marker(id: u64) -> [u8; MARKER_LEN] {
-        make_marker(CONTENT_PREFIX, id, CONTENT_SUFFIX)
+    fn content_marker(id: u64) -> [u8; CONTENT_MARKER_LEN] {
+        let hex = format!("{id:016x}");
+        let mut marker = [0u8; CONTENT_MARKER_LEN];
+        let prefix_len = CONTENT_PREFIX.len();
+        marker[..prefix_len].copy_from_slice(CONTENT_PREFIX);
+        marker[prefix_len..prefix_len + CONTENT_HEX_DIGITS].copy_from_slice(hex.as_bytes());
+        marker[prefix_len + CONTENT_HEX_DIGITS..].copy_from_slice(CONTENT_SUFFIX);
+        marker
     }
 
-    fn name_marker(id: u64) -> [u8; MARKER_LEN] {
-        make_marker(NAME_PREFIX, id, NAME_SUFFIX)
+    fn name_marker(id: u64) -> [u8; NAME_MARKER_LEN] {
+        let hex = format!("{id:05X}");
+        let mut marker = [0u8; NAME_MARKER_LEN];
+        let prefix_len = NAME_PREFIX.len();
+        marker[..prefix_len].copy_from_slice(NAME_PREFIX);
+        marker[prefix_len..prefix_len + NAME_HEX_DIGITS].copy_from_slice(hex.as_bytes());
+        marker
     }
-}
-
-fn make_marker(prefix: &[u8], id: u64, suffix: &[u8]) -> [u8; MARKER_LEN] {
-    debug_assert_eq!(prefix.len() + 16 + suffix.len(), MARKER_LEN);
-    let hex = format!("{id:016x}");
-    let mut marker = [0u8; MARKER_LEN];
-    marker[..prefix.len()].copy_from_slice(prefix);
-    marker[prefix.len()..prefix.len() + 16].copy_from_slice(hex.as_bytes());
-    marker[prefix.len() + 16..].copy_from_slice(suffix);
-    marker
 }
 
 fn marker_file_name(id: u64) -> String {
-    format!("{}.dat", String::from_utf8_lossy(&Markers::name_marker(id)))
+    format!(
+        "{}.DAT",
+        String::from_utf8(Markers::name_marker(id).to_vec()).expect("name marker is ASCII")
+    )
 }
 
-fn write_repeated(file: &mut File, marker: &[u8; MARKER_LEN], size: u64) -> io::Result<()> {
-    let mut block = Vec::with_capacity(MARKER_LEN * 256);
-    while block.len() < MARKER_LEN * 256 {
+fn write_repeated(file: &mut File, marker: &[u8], size: u64) -> io::Result<()> {
+    if size == 0 {
+        return Ok(());
+    }
+    debug_assert!(!marker.is_empty());
+    let mut block = Vec::with_capacity(marker.len() * 256);
+    while block.len() < marker.len() * 256 {
         block.extend_from_slice(marker);
     }
     let mut written = 0u64;
@@ -157,7 +171,7 @@ fn write_repeated(file: &mut File, marker: &[u8; MARKER_LEN], size: u64) -> io::
     Ok(())
 }
 
-fn write_marked_file(path: &Path, marker: &[u8; MARKER_LEN], size: u64) -> io::Result<()> {
+fn write_marked_file(path: &Path, marker: &[u8], size: u64) -> io::Result<()> {
     let mut file = OpenOptions::new().write(true).create_new(true).open(path)?;
     write_repeated(&mut file, marker, size)?;
     file.sync_all()
@@ -191,7 +205,7 @@ fn build_cases(mount: &Path, fs_name: &str, markers: &mut Markers) -> io::Result
         if let Some(content_id) = content_ids.first() {
             write_marked_file(&path, &Markers::content_marker(*content_id), size)?;
         } else {
-            write_marked_file(&path, &[0u8; MARKER_LEN], size)?;
+            write_marked_file(&path, &[], size)?;
         }
         cases.push(RawCase {
             name,
@@ -281,7 +295,7 @@ fn write_reflink_case(
 fn write_stream_marker(
     base_path: &Path,
     stream_name: &str,
-    marker: &[u8; MARKER_LEN],
+    marker: &[u8],
     size: u64,
     is_directory: bool,
 ) -> io::Result<()> {
@@ -368,7 +382,9 @@ fn scan_file(path: &Path, markers: &Markers) -> io::Result<Vec<u64>> {
                 data,
                 carry_len,
                 markers,
+                CONTENT_MARKER_LEN,
                 CONTENT_PREFIX,
+                CONTENT_HEX_DIGITS,
                 CONTENT_SUFFIX,
                 MarkerKind::Content,
                 1,
@@ -378,7 +394,9 @@ fn scan_file(path: &Path, markers: &Markers) -> io::Result<Vec<u64>> {
                 data,
                 carry_len,
                 markers,
+                NAME_MARKER_LEN,
                 NAME_PREFIX,
+                NAME_HEX_DIGITS,
                 NAME_SUFFIX,
                 MarkerKind::Name,
                 1,
@@ -388,7 +406,9 @@ fn scan_file(path: &Path, markers: &Markers) -> io::Result<Vec<u64>> {
                 data,
                 carry_len,
                 markers,
+                NAME_MARKER_LEN,
                 NAME_PREFIX,
+                NAME_HEX_DIGITS,
                 NAME_SUFFIX,
                 MarkerKind::Name,
                 2,
@@ -408,13 +428,16 @@ fn scan_family(
     data: &[u8],
     carry_len: usize,
     markers: &Markers,
+    marker_len: usize,
     prefix: &[u8],
+    hex_digits: usize,
     suffix: &[u8],
     kind: MarkerKind,
     unit: usize,
     counts: &mut [u64],
 ) {
-    let full_len = MARKER_LEN * unit;
+    debug_assert_eq!(prefix.len() + hex_digits + suffix.len(), marker_len);
+    let full_len = marker_len * unit;
     let first = prefix[0];
     let mut search = 0usize;
     while let Some(relative) = data[search..].iter().position(|&byte| byte == first) {
@@ -432,7 +455,7 @@ fn scan_family(
         let id_pos = pos + prefix.len() * unit;
         let mut id = 0u64;
         let mut valid = true;
-        for index in 0..16 {
+        for index in 0..hex_digits {
             let offset = id_pos + index * unit;
             let digit = match hex_value(data[offset]) {
                 Some(digit) => digit,
@@ -456,7 +479,7 @@ fn scan_family(
         if entry.kind != kind {
             continue;
         }
-        let suffix_pos = id_pos + 16 * unit;
+        let suffix_pos = id_pos + hex_digits * unit;
         if !ascii_matches(data, suffix_pos, suffix, unit) {
             continue;
         }
@@ -481,6 +504,7 @@ fn hex_value(byte: u8) -> Option<u8> {
     match byte {
         b'0'..=b'9' => Some(byte - b'0'),
         b'a'..=b'f' => Some(byte - b'a' + 10),
+        b'A'..=b'F' => Some(byte - b'A' + 10),
         _ => None,
     }
 }
@@ -825,10 +849,10 @@ fn scanner_finds_markers_across_read_buffer_boundaries() {
     let name_utf16: Vec<u8> = name.iter().flat_map(|&byte| [byte, 0u8]).collect();
 
     let mut data = vec![0u8; SCAN_BUFFER_SIZE * 2 + 200];
-    data[500..500 + MARKER_LEN].copy_from_slice(&content);
+    data[500..500 + CONTENT_MARKER_LEN].copy_from_slice(&content);
     let boundary = SCAN_BUFFER_SIZE - 10;
-    data[boundary..boundary + MARKER_LEN].copy_from_slice(&content);
-    let boundary = SCAN_BUFFER_SIZE * 2 - 20;
+    data[boundary..boundary + CONTENT_MARKER_LEN].copy_from_slice(&content);
+    let boundary = SCAN_BUFFER_SIZE * 2 - 8;
     data[boundary..boundary + name_utf16.len()].copy_from_slice(&name_utf16);
     fs::write(&path, &data).expect("write scanner fixture");
 
