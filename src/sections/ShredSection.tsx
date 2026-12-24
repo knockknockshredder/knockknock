@@ -18,11 +18,14 @@ import type {
   BrowserRunningState,
   CleanupStatus,
   CleanupStepDto,
+  DeletionMethod,
   DeletionReview,
   DetectedBrowser,
+  ExecuteRootRequest,
   ProgressEvent,
   RootResultDto,
   ShredStatus,
+  WriteCheck,
 } from "@/types";
 
 function statusToString(status: ShredStatus): string {
@@ -79,6 +82,18 @@ function selectedBrowserProfiles(browsers: DetectedBrowser[]) {
   );
 }
 
+/** What one confirmation shows and deletes; nothing added later joins it. */
+interface ReviewSnapshot {
+  roots: ExecuteRootRequest[];
+  profiles: ReturnType<typeof selectedBrowserProfiles>;
+  method: DeletionMethod;
+  writeCheck: WriteCheck;
+}
+
+function profileKey(profile: { browser_id: string; profile_path: string }): string {
+  return `${profile.browser_id}\0${profile.profile_path}`;
+}
+
 function cleanupStepLine(step: CleanupStepDto, onWindows: boolean): string {
   const status = cleanupStatusCopy(step.status, onWindows);
   return step.volume ? `${step.volume} ${status}` : status;
@@ -124,6 +139,7 @@ export function ShredSection() {
   const [cleanupOutcome, setCleanupOutcome] = useState<CleanupStepDto[] | null>(
     null
   );
+  const [snapshot, setSnapshot] = useState<ReviewSnapshot | null>(null);
   const reviewTokenRef = useRef(0);
   const unlistenRef = useRef<(() => void) | null>(null);
   const isExecutingRef = useRef(false); // guards against StrictMode double-fire
@@ -134,7 +150,6 @@ export function ShredSection() {
   const [pinNeeded, setPinNeeded] = useState(false);
   const [shredPinOpen, setShredPinOpen] = useState(false);
   const [cancelPinOpen, setCancelPinOpen] = useState(false);
-  const [deferredShred, setDeferredShred] = useState<(() => void) | null>(null);
 
   // Check if PIN is enabled on mount
   useEffect(() => {
@@ -163,10 +178,10 @@ export function ShredSection() {
     setDialogOpen(false);
     setFreeSpaceCleanup(false);
 
-    const targets = files
-      .filter(isNextRunTarget)
-      .map((file) => file.path);
+    const { roots } = buildExecuteRootsRequest();
+    const targets = roots.map((root) => root.path);
     const profiles = selectedBrowserProfiles(browsers);
+    const reviewed = { roots, profiles, method: deletionMethod, writeCheck };
     const profilePathsByBrowser = new Map<string, string[]>();
     const browserNames = new Map<string, string>();
     for (const profile of profiles) {
@@ -228,10 +243,18 @@ export function ShredSection() {
       nextReviewState = { status: "failed" };
     }
 
+    setSnapshot(reviewed);
     setReviewState(nextReviewState);
     setUnknownSelectedBrowsers(nextUnknownBrowsers);
     setDialogOpen(true);
-  }, [browsers, files, flushSettings]);
+  }, [browsers, buildExecuteRootsRequest, deletionMethod, flushSettings, writeCheck]);
+
+  // A PIN prompt stays open while the list changes, so what runs after it
+  // must be the function of the latest render, not of the click.
+  const openDialogRef = useRef(openConfirmationDialog);
+  openDialogRef.current = openConfirmationDialog;
+  const browsersRef = useRef(browsers);
+  browsersRef.current = browsers;
 
   // Handle tray menu "Quick Shred" — triggers the same PIN→confirmation
   // flow as clicking the Shred button, using the existing executeShred
@@ -249,16 +272,15 @@ export function ShredSection() {
       }
 
       if (pinNeeded) {
-        setDeferredShred(() => openConfirmationDialog);
         setShredPinOpen(true);
       } else {
-        openConfirmationDialog();
+        openDialogRef.current();
       }
     });
     return () => {
       unlistenPromise.then((fn) => fn());
     };
-  }, [pinNeeded, pendingFiles.length, selectedProfileCount, openConfirmationDialog]);
+  }, [pinNeeded, pendingFiles.length, selectedProfileCount]);
 
   // Cleanup progress listener on unmount
   useEffect(() => {
@@ -271,7 +293,6 @@ export function ShredSection() {
 
   const handleShredClick = () => {
     if (pinNeeded) {
-      setDeferredShred(() => openConfirmationDialog);
       setShredPinOpen(true);
     } else {
       openConfirmationDialog();
@@ -281,17 +302,20 @@ export function ShredSection() {
   const handleConfirm = () => {
     // The DELETE action confirms the deletion reviewed in the dialog. The
     // fresh running-state check below still blocks an unknown browser state.
-    void executeShred();
+    if (!snapshot || reviewState.status !== "ready") return;
+    const { cleanup } = reviewState.review;
+    void executeShred(
+      snapshot,
+      freeSpaceCleanup && cleanup.free_space
+    );
   };
 
-  const executeShred = async () => {
+  const executeShred = async (
+    reviewed: ReviewSnapshot,
+    cleanupRequested: boolean
+  ) => {
     if (isExecutingRef.current) return;
-    if (pendingFiles.length === 0 && selectedProfileCount === 0) return;
-
-    const cleanupRequested =
-      freeSpaceCleanup &&
-      reviewState.status === "ready" &&
-      reviewState.review.cleanup.free_space;
+    if (reviewed.roots.length === 0 && reviewed.profiles.length === 0) return;
 
     isExecutingRef.current = true;
     stopRequestedRef.current = false;
@@ -305,7 +329,7 @@ export function ShredSection() {
     }
     setCleanupOutcome(null);
 
-    const selectedProfiles = selectedBrowserProfiles(browsers);
+    let selectedProfiles = reviewed.profiles;
 
     // Running-state precondition: a running browser can be closed by the
     // backend, so it does not block cleanup. Only an unknown state is
@@ -385,12 +409,6 @@ export function ShredSection() {
         return;
       }
     }
-
-    const request = buildExecuteRootsRequest();
-    addLogEntry(
-      "command",
-      `Processing ${pendingFileCount} file(s), ${pendingFolderCount} folder(s), and ${selectedProfileCount} browser profile(s)...`
-    );
 
     const outcome = {
       removed: 0,
@@ -478,7 +496,7 @@ export function ShredSection() {
         // of the current pass over the total pass count, guarded and clamped.
         setProgress({
           current: completedCountRef.current,
-          total: pendingFiles.length,
+          total: reviewed.roots.length,
           percent: computeProgressPercent(
             current_pass,
             total_passes,
@@ -490,14 +508,36 @@ export function ShredSection() {
       });
 
       unlistenRef.current = unlisten;
+
+      // Last, after every wait: whatever was removed or deselected since the
+      // review is left alone.
+      const listed = new Set(
+        buildExecuteRootsRequest().roots.map((root) => root.target_id)
+      );
+      const request = {
+        roots: reviewed.roots.filter((root) => listed.has(root.target_id)),
+      };
+      const selected = new Set(
+        selectedBrowserProfiles(browsersRef.current).map(profileKey)
+      );
+      selectedProfiles = selectedProfiles.filter((profile) =>
+        selected.has(profileKey(profile))
+      );
+      const folders = request.roots.filter(
+        (root) => root.kind === "directory"
+      ).length;
+      addLogEntry(
+        "command",
+        `Processing ${request.roots.length - folders} file(s), ${folders} folder(s), and ${selectedProfiles.length} browser profile(s)...`
+      );
       let canStartNextPhase = !stopRequestedRef.current;
 
       if (request.roots.length > 0 && canStartNextPhase) {
         markFilesRunning(request.roots.map((root) => root.target_id));
         const report: BatchRootResult = await invoke<BatchRootResult>("execute_roots", {
           request,
-          method: deletionMethod,
-          writeCheck,
+          method: reviewed.method,
+          writeCheck: reviewed.writeCheck,
           logObfuscation,
         });
         if (report.run_id) runIds.push(report.run_id);
@@ -529,8 +569,8 @@ export function ShredSection() {
                 browser_name: profile.browser_name,
                 profile_path: profile.profile_path,
                 data_types: profile.data_types,
-                method: deletionMethod,
-                write_check: writeCheck,
+                method: reviewed.method,
+                write_check: reviewed.writeCheck,
               },
             }
           );
@@ -702,9 +742,13 @@ export function ShredSection() {
       <ConfirmationDialog
         open={dialogOpen}
         onOpenChange={setDialogOpen}
-        fileCount={pendingFileCount}
-        folderCount={pendingFolderCount}
-        profileCount={selectedProfileCount}
+        fileCount={
+          snapshot?.roots.filter((root) => root.kind !== "directory").length ?? 0
+        }
+        folderCount={
+          snapshot?.roots.filter((root) => root.kind === "directory").length ?? 0
+        }
+        profileCount={snapshot?.profiles.length ?? 0}
         reviewState={reviewState}
         unknownSelectedBrowsers={unknownSelectedBrowsers}
         cleanupSelected={freeSpaceCleanup}
@@ -717,7 +761,7 @@ export function ShredSection() {
         onVerified={(pin) => {
           setVaultPin(pin);
           setShredPinOpen(false);
-          deferredShred?.();
+          openDialogRef.current();
         }}
         purpose="shred"
       />

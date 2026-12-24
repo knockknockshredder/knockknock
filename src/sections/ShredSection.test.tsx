@@ -6,6 +6,7 @@ import type { RootStatus } from "@/types";
 import { ShredProvider, useShred } from "@/contexts/ShredContext";
 import { ShredSection, computeProgressPercent } from "./ShredSection";
 import { FileListItem } from "@/components/shred/FileListItem";
+import { FileDropZone } from "@/components/shred/FileDropZone";
 import type { ProgressEvent } from "@/types";
 
 const { invokeMock, listenMock, browserState, browsersForContext, flushSettingsMock } =
@@ -75,6 +76,23 @@ vi.mock("@tauri-apps/api/core", () => ({
 vi.mock("@tauri-apps/api/event", () => ({
   listen: listenMock,
 }));
+
+const dragDrop = vi.hoisted(() => ({
+  handler: null as
+    | null
+    | ((event: { payload: { type: "drop"; paths: string[] } }) => void),
+}));
+
+vi.mock("@tauri-apps/api/window", () => ({
+  getCurrentWindow: () => ({
+    onDragDropEvent: (handler: typeof dragDrop.handler) => {
+      dragDrop.handler = handler;
+      return Promise.resolve(() => {});
+    },
+  }),
+}));
+
+vi.mock("@tauri-apps/plugin-dialog", () => ({ open: vi.fn() }));
 
 vi.mock("@/contexts/BrowserContext", () => ({
   useBrowser: () => ({
@@ -2283,6 +2301,365 @@ describe("ShredSection free-space cleanup", () => {
       latest.logEntries.map((entry) => entry.message)
     ).toContain("C: Windows does not confirm whether it worked");
   });
+});
+
+describe("ShredSection deletes only what was reviewed", () => {
+  const chrome = () => [
+    {
+      id: "chrome",
+      name: "Chrome",
+      icon: "",
+      isRunning: false,
+      profiles: [
+        {
+          id: "p1",
+          name: "Default",
+          path: "C:\\chrome\\default",
+          size: 1,
+          selected: true,
+        },
+      ],
+    },
+  ];
+
+  /** Commands answered by default; a test may hold one of them back. */
+  function answer(
+    overrides: Record<string, (args?: unknown) => Promise<unknown>> = {},
+    options: { pin?: boolean; protect?: boolean; cleanup?: boolean } = {}
+  ) {
+    invokeMock.mockImplementation((command: string, args?: unknown) => {
+      if (overrides[command]) return overrides[command](args);
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [target("C:\\a.txt")],
+        });
+      }
+      if (command === "validate_targets") {
+        return Promise.resolve([metadata("C:\\a.txt")]);
+      }
+      if (command === "is_pin_enabled") {
+        return Promise.resolve(options.pin ?? false);
+      }
+      if (command === "verify_pin") return Promise.resolve(true);
+      if (command === "get_lockout_remaining") return Promise.resolve(0);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "review_deletion") {
+        return Promise.resolve({
+          read_only: [],
+          protected: [],
+          blocked: [],
+          browsers_to_close: [],
+          cleanup: {
+            free_space: options.cleanup ?? false,
+            restart_to_finish: false,
+          },
+          protect_system_files: options.protect ?? true,
+        });
+      }
+      if (command === "execute_roots") {
+        return Promise.resolve({ run_id: "run-1", roots: [] });
+      }
+      if (command === "shred_browser_data") {
+        return Promise.resolve({ run_id: "run-browser", roots: [] });
+      }
+      if (command === "is_shred_operation_cancelled") {
+        return Promise.resolve(false);
+      }
+      if (command === "check_browser_running_states") return Promise.resolve([]);
+      return Promise.resolve(undefined);
+    });
+  }
+
+  let trayRequest: (() => void) | null = null;
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+    listenMock.mockReset();
+    flushSettingsMock.mockReset();
+    flushSettingsMock.mockResolvedValue(undefined);
+    trayRequest = null;
+    listenMock.mockImplementation((event: string, handler: () => void) => {
+      if (event === "quick-shred-request") trayRequest = handler;
+      return Promise.resolve(() => {});
+    });
+    browserState.browsers = [];
+    browserState.rescanBrowsers.mockReset();
+    answer();
+  });
+
+  async function renderWithTwoFiles() {
+    const view = render(
+      <ShredProvider>
+        <ShredSection />
+        <FileDropZone />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    await act(async () => {
+      latest.addFiles([readyFile("C:\\b.txt")]);
+    });
+    return view;
+  }
+
+  const add = (path: string) =>
+    act(async () => {
+      latest.addFiles([readyFile(path)]);
+    });
+
+  const remove = (path: string) =>
+    act(async () => {
+      latest.removeFile(latest.files.find((file) => file.path === path)!.id);
+    });
+
+  async function openDialog() {
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /Delete Selected/ }));
+    await screen.findByRole("button", { name: "DELETE" });
+    return user;
+  }
+
+  const pressDelete = () =>
+    userEvent.setup().click(screen.getByRole("button", { name: "DELETE" }));
+
+  async function executedPaths(): Promise<string[]> {
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("execute_roots", expect.anything())
+    );
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    const [, args] = invokeMock.mock.calls.find(
+      ([command]) => command === "execute_roots"
+    ) as [string, { request: { roots: Array<{ path: string }> } }];
+    return args.request.roots.map((root) => root.path);
+  }
+
+  const reviewedTwo = ["C:\\a.txt", "C:\\b.txt"];
+
+  const expectStillPending = (path: string) =>
+    expect(latest.files.find((file) => file.path === path)?.status).toBe(
+      "pending"
+    );
+
+  const logged = () => latest.logEntries.map((entry) => entry.message);
+
+  const expectReviewed = (paths: string[]) =>
+    expect(invokeMock).toHaveBeenLastCalledWith("review_deletion", {
+      request: { targets: paths, browsers: [] },
+    });
+
+  async function enterPin() {
+    const user = userEvent.setup();
+    await user.type(await screen.findByLabelText("PIN"), "123456");
+    await user.keyboard("{Enter}");
+  }
+
+  it("leaves an item added while the dialog is open", async () => {
+    await renderWithTwoFiles();
+    await openDialog();
+    await add("C:\\late.txt");
+
+    expect(screen.getByText("2 files")).toBeInTheDocument();
+    await pressDelete();
+
+    expect(await executedPaths()).toEqual(reviewedTwo);
+    expectStillPending("C:\\late.txt");
+    expect(logged()).toContain(
+      "Processing 2 file(s), 0 folder(s), and 0 browser profile(s)..."
+    );
+  });
+
+  it("reviews the current list when the PIN prompt closes", async () => {
+    answer({}, { pin: true });
+    await renderWithTwoFiles();
+    const user = userEvent.setup();
+    await user.click(screen.getByRole("button", { name: /Delete Selected/ }));
+    await screen.findByLabelText("PIN");
+    await add("C:\\during-pin.txt");
+    await enterPin();
+
+    expect(await screen.findByText("3 files")).toBeInTheDocument();
+    expectReviewed([...reviewedTwo, "C:\\during-pin.txt"]);
+    await pressDelete();
+    expect(await executedPaths()).toEqual([
+      ...reviewedTwo,
+      "C:\\during-pin.txt",
+    ]);
+  });
+
+  it("reviews the current list when the tray request waits for the PIN", async () => {
+    answer({}, { pin: true });
+    await renderWithTwoFiles();
+    await act(async () => {
+      trayRequest!();
+    });
+    await screen.findByLabelText("PIN");
+    await add("C:\\during-pin.txt");
+    await enterPin();
+
+    expect(await screen.findByText("3 files")).toBeInTheDocument();
+    expectReviewed([...reviewedTwo, "C:\\during-pin.txt"]);
+  });
+
+  it("freezes the list for a tray request as for the button", async () => {
+    await renderWithTwoFiles();
+    await act(async () => {
+      trayRequest!();
+    });
+    await screen.findByRole("button", { name: "DELETE" });
+    await add("C:\\late.txt");
+    await pressDelete();
+
+    expect(await executedPaths()).toEqual(reviewedTwo);
+  });
+
+  it.each(["flushSettings", "begin_shred_operation", "save_vault", "listen"])(
+    "leaves an item added while %s is pending after DELETE",
+    async (stage) => {
+      const held = deferred<undefined>();
+      let holding = false;
+      await renderWithTwoFiles();
+      await openDialog();
+      await waitFor(() => expect(latest.vaultState).toBe("clean"));
+      if (stage === "flushSettings") {
+        flushSettingsMock.mockImplementation(() => {
+          holding = true;
+          return held.promise;
+        });
+      } else if (stage === "listen") {
+        listenMock.mockImplementation(async (event: string) => {
+          if (event === "shred-progress") {
+            holding = true;
+            await held.promise;
+          }
+          return () => {};
+        });
+      } else {
+        answer({
+          [stage]: () => {
+            holding = true;
+            return held.promise;
+          },
+        });
+      }
+      if (stage === "save_vault") {
+        // The pre-execution flush only writes when something changed.
+        await add("C:\\b2.txt");
+        await waitFor(() => expect(holding).toBe(true));
+      }
+      await pressDelete();
+      await waitFor(() => expect(holding).toBe(true));
+      await add("C:\\late.txt");
+      await act(async () => {
+        held.resolve(undefined);
+      });
+
+      expect(await executedPaths()).toEqual(reviewedTwo);
+      expectStillPending("C:\\late.txt");
+    }
+  );
+
+  it("leaves an item added while the browser state is being checked", async () => {
+    browserState.browsers = chrome();
+    const held = deferred<never[]>();
+    await renderWithTwoFiles();
+    await openDialog();
+    answer({ check_browser_running_states: () => held.promise });
+    await pressDelete();
+    await add("C:\\late.txt");
+    await act(async () => {
+      held.resolve([]);
+    });
+
+    expect(await executedPaths()).toEqual(reviewedTwo);
+    expectStillPending("C:\\late.txt");
+  });
+
+  it.each(["before DELETE", "after DELETE"])(
+    "leaves a path whose validation ends %s",
+    async (when) => {
+      const validation = deferred<unknown>();
+      const session = deferred<undefined>();
+      answer({
+        validate_paths: () => validation.promise,
+        begin_shred_operation: () => session.promise,
+      });
+      await renderWithTwoFiles();
+      await act(async () => {
+        dragDrop.handler!({
+          payload: { type: "drop", paths: ["C:\\dropped.txt"] },
+        });
+      });
+      await openDialog();
+      const arrive = () =>
+        act(async () => {
+          validation.resolve([[readyFile("C:\\dropped.txt")], []]);
+        });
+      if (when === "before DELETE") await arrive();
+      await pressDelete();
+      if (when === "after DELETE") await arrive();
+      await act(async () => {
+        session.resolve(undefined);
+      });
+
+      expect(await executedPaths()).toEqual(reviewedTwo);
+      expectStillPending("C:\\dropped.txt");
+    }
+  );
+
+  it.each(["before DELETE", "after DELETE"])(
+    "does not delete an item removed %s",
+    async (when) => {
+      const session = deferred<undefined>();
+      answer({ begin_shred_operation: () => session.promise });
+      await renderWithTwoFiles();
+      await openDialog();
+      if (when === "before DELETE") await remove("C:\\b.txt");
+      await pressDelete();
+      if (when === "after DELETE") await remove("C:\\b.txt");
+      await act(async () => {
+        session.resolve(undefined);
+      });
+
+      expect(await executedPaths()).toEqual(["C:\\a.txt"]);
+      expect(logged()).toContain(
+        "Processing 1 file(s), 0 folder(s), and 0 browser profile(s)..."
+      );
+    }
+  );
+
+  it("does not clean a profile deselected after DELETE", async () => {
+    browserState.browsers = chrome();
+    const session = deferred<undefined>();
+    answer({ begin_shred_operation: () => session.promise });
+    const view = await renderWithTwoFiles();
+    await openDialog();
+    await pressDelete();
+    const deselected = chrome();
+    deselected[0].profiles[0].selected = false;
+    browserState.browsers = deselected;
+    view.rerender(
+      <ShredProvider>
+        <ShredSection />
+        <FileDropZone />
+        <Probe />
+      </ShredProvider>
+    );
+    await act(async () => {
+      session.resolve(undefined);
+    });
+
+    expect(await executedPaths()).toEqual(reviewedTwo);
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      "shred_browser_data",
+      expect.anything()
+    );
+  });
+
 });
 
 describe("computeProgressPercent", () => {
