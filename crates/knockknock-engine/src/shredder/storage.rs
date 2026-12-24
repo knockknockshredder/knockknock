@@ -1394,13 +1394,21 @@ mod platform {
     }
 
     /// Why content kept outside the file's own clusters rules out an in-place
-    /// overwrite (`compact /exe`, WIM boot). Opening such a file for writing
+    /// overwrite (`compact /exe`, WIM boot, reparse points). Opening such a file for writing
     /// expands it into new clusters, so it has to be asked before that.
     pub(super) fn external_backing(file: &File) -> Option<RecoverableReason> {
         let unknown = Some(RecoverableReason::AllocationUnknown);
         // A handle that can write has already expanded the file.
         if !granted_access(file)
             .is_some_and(|access| access & (FILE_WRITE_DATA | FILE_APPEND_DATA) == 0)
+        {
+            return unknown;
+        }
+        // A deduplicated or cloud file may stop being a reparse point once it
+        // is opened for writing, so this handle has to answer.
+        if !file
+            .metadata()
+            .is_ok_and(|metadata| metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT == 0)
         {
             return unknown;
         }
@@ -1623,6 +1631,55 @@ mod platform {
             assert!(!backing_allows_in_place(Some((17, 2))));
             assert!(!backing_allows_in_place(Some((17, 0))));
             assert!(!backing_allows_in_place(None));
+        }
+
+        /// Puts a reparse point that is no link on `path`, as deduplication
+        /// and cloud providers do. Another vendor's tag needs no privilege.
+        fn mark_as_reparse_point(path: &std::path::Path) {
+            use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
+            let file = File::options().write(true).open(path).unwrap();
+            // REPARSE_GUID_DATA_BUFFER without data: tag, two lengths, GUID.
+            let mut input = [0u8; 24];
+            input[0..4].copy_from_slice(&0x0000_0042u32.to_le_bytes());
+            input[8..].copy_from_slice(&[0x5A; 16]);
+            let mut returned = 0u32;
+            // SAFETY: the input is readable for its length, there is no output
+            // and the call is synchronous.
+            let ok = unsafe {
+                DeviceIoControl(
+                    file.as_raw_handle() as HANDLE,
+                    FSCTL_SET_REPARSE_POINT,
+                    input.as_ptr().cast(),
+                    input.len() as u32,
+                    null_mut(),
+                    0,
+                    &mut returned,
+                    null_mut(),
+                )
+            };
+            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+        }
+
+        #[test]
+        fn a_reparse_point_on_the_inspected_handle_is_not_in_place() {
+            use std::os::windows::fs::OpenOptionsExt;
+            use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+            let dir = tempfile::tempdir().unwrap();
+            let path = dir.path().join("target");
+            std::fs::write(&path, [0x5A; 5000]).unwrap();
+            let inspect = || {
+                File::options()
+                    .read(true)
+                    .custom_flags(FILE_FLAG_OPEN_REPARSE_POINT)
+                    .open(&path)
+                    .unwrap()
+            };
+            assert_eq!(external_backing(&inspect()), None);
+            mark_as_reparse_point(&path);
+            assert_eq!(
+                external_backing(&inspect()),
+                Some(RecoverableReason::AllocationUnknown)
+            );
         }
 
         #[test]
