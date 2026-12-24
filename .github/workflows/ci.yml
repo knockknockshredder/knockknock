@@ -113,7 +113,7 @@ jobs:
           KNOCKKNOCK_DISPOSABLE: "1"
         run: |
           set -euo pipefail
-          # Minimum number of tests (passed + ignored) with the disposable-tests
+          # Minimum number of passed tests with the disposable-tests
           # feature enabled. Update the matching OS count when tests are added
           # or removed; do not lower it to hide missing tests.
           case "${{ matrix.platform }}" in
@@ -128,7 +128,7 @@ jobs:
             --features knockknock-engine/disposable-tests -- --test-threads=1 2>&1 | tee "$log"
           status=${PIPESTATUS[0]}
           set -e
-          count="$(awk '/^test result: (ok|FAILED)\./ { total += $4 + $8 } END { print total + 0 }' "$log")"
+          count="$(awk '/^test result: (ok|FAILED)\./ { total += $4 } END { print total + 0 }' "$log")"
           echo "Rust tests with disposable-tests: $count (recorded minimum $minimum)"
           if [ "$status" -ne 0 ]; then
             exit "$status"
