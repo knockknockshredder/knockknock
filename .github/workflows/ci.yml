@@ -117,9 +117,9 @@ jobs:
           # feature enabled. Update the matching OS count when tests are added
           # or removed; do not lower it to hide missing tests.
           case "${{ matrix.platform }}" in
-            ubuntu-22.04) minimum=203 ;;
-            windows-latest) minimum=197 ;;
-            macos-15-intel) minimum=201 ;;
+            ubuntu-22.04) minimum=205 ;;
+            windows-latest) minimum=198 ;;
+            macos-15-intel) minimum=203 ;;
             *) echo "::error::no recorded test count for ${{ matrix.platform }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/rust-tests.log"

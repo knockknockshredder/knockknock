@@ -2,6 +2,7 @@
 import { act, render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
+import type { RootStatus } from "@/types";
 import { ShredProvider, useShred } from "@/contexts/ShredContext";
 import { ShredSection, computeProgressPercent } from "./ShredSection";
 import type { ProgressEvent } from "@/types";
@@ -116,18 +117,25 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
-function rootResult(status: "destroyed" | "failed" | "cancelled" | "skipped") {
+function rootResult(status: RootStatus) {
+  const removed = status === "overwritten" || status === "may_be_recoverable";
   return {
     target_id: "root-1",
     requested_path: "C:\\a.txt",
     kind: "file" as const,
     status,
-    root_removed: status === "destroyed",
-    files_destroyed: status === "destroyed" ? 1 : 0,
+    root_removed: removed,
+    files_overwritten: status === "overwritten" ? 1 : 0,
+    files_may_be_recoverable: status === "may_be_recoverable" ? 1 : 0,
+    files_failed: status === "failed" ? 1 : 0,
+    files_not_started: status === "not_started" ? 1 : 0,
     directories_removed: 0,
-    bytes_shredded: status === "destroyed" ? 1 : 0,
+    links_removed: 0,
+    bytes_overwritten: removed ? 1 : 0,
     write_check: "passed" as const,
-    errors: [],
+    recoverable_reasons: [],
+    failures: [],
+    on_ssd: false,
   };
 }
 
@@ -636,7 +644,7 @@ describe("ShredSection policy wiring", () => {
         return Promise.resolve([{ browserId: "chrome", state: "closed" }]);
       }
       if (command === "shred_browser_data") {
-        return Promise.resolve({ roots: [rootResult("destroyed")] });
+        return Promise.resolve({ roots: [rootResult("may_be_recoverable")] });
       }
       if (command === "is_shred_operation_cancelled") {
         return Promise.resolve(false);
@@ -857,7 +865,7 @@ describe("ShredSection policy wiring", () => {
     const user = userEvent.setup();
     await user.click(screen.getByRole("button", { name: "Stop Processing" }));
     await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("cancel_shred"));
-    roots.resolve({ roots: [rootResult("destroyed")] });
+    roots.resolve({ roots: [rootResult("may_be_recoverable")] });
 
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("is_shred_operation_cancelled")
@@ -910,7 +918,7 @@ describe("ShredSection policy wiring", () => {
       if (command === "validate_targets") return Promise.resolve([]);
       if (command === "is_pin_enabled") return Promise.resolve(false);
       if (command === "get_all_drive_info") return Promise.resolve([]);
-      if (command === "shred_browser_data") return Promise.resolve({ roots: [rootResult("destroyed")] });
+      if (command === "shred_browser_data") return Promise.resolve({ roots: [rootResult("may_be_recoverable")] });
       if (command === "is_shred_operation_cancelled") {
         statusCalls += 1;
         return statusCalls === 1 ? statusAfterFirstProfile.promise : Promise.resolve(false);
@@ -978,7 +986,7 @@ describe("ShredSection policy wiring", () => {
       if (command === "validate_targets") return Promise.resolve([metadata("C:\\a.txt")]);
       if (command === "is_pin_enabled") return Promise.resolve(false);
       if (command === "get_all_drive_info") return Promise.resolve([]);
-      if (command === "execute_roots") return Promise.resolve({ roots: [rootResult("destroyed")] });
+      if (command === "execute_roots") return Promise.resolve({ roots: [rootResult("may_be_recoverable")] });
       if (command === "is_shred_operation_cancelled") {
         return Promise.reject(new Error("status unavailable"));
       }
@@ -1029,7 +1037,7 @@ describe("ShredSection policy wiring", () => {
         return Promise.resolve({
           roots: [
             {
-              ...rootResult("destroyed"),
+              ...rootResult("may_be_recoverable"),
               target_id: root.target_id,
               requested_path: root.path,
               kind: root.kind,
@@ -1103,7 +1111,7 @@ describe("ShredSection policy wiring", () => {
         return Promise.resolve({
           roots: [
             {
-              ...rootResult("destroyed"),
+              ...rootResult("may_be_recoverable"),
               target_id: root.target_id,
               requested_path: root.path,
               kind: root.kind,
@@ -1205,7 +1213,7 @@ describe("ShredSection policy wiring", () => {
       if (command === "validate_targets") return Promise.resolve([]);
       if (command === "is_pin_enabled") return Promise.resolve(false);
       if (command === "get_all_drive_info") return Promise.resolve([]);
-      if (command === "shred_browser_data") return Promise.resolve({ roots: [rootResult("destroyed")] });
+      if (command === "shred_browser_data") return Promise.resolve({ roots: [rootResult("may_be_recoverable")] });
       if (command === "is_shred_operation_cancelled") return Promise.resolve(false);
       if (command === "check_browser_running_states") return Promise.resolve([]);
       return Promise.resolve(undefined);
@@ -1247,7 +1255,7 @@ describe("ShredSection policy wiring", () => {
       if (command === "validate_targets") return Promise.resolve([metadata("C:\\a.txt")]);
       if (command === "is_pin_enabled") return Promise.resolve(false);
       if (command === "get_all_drive_info") return Promise.resolve([]);
-      if (command === "execute_roots") return Promise.resolve({ roots: [rootResult("destroyed")] });
+      if (command === "execute_roots") return Promise.resolve({ roots: [rootResult("may_be_recoverable")] });
       if (command === "is_shred_operation_cancelled") return Promise.resolve(false);
       if (command === "check_browser_running_states") return Promise.resolve([]);
       return Promise.resolve(undefined);
@@ -1399,6 +1407,42 @@ describe("ShredSection policy wiring", () => {
       body: expect.anything(),
     });
   });
+  it("counts removed, failed and not started roots in the summary", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [target("C:\\a.txt")],
+        });
+      }
+      if (command === "validate_targets") return Promise.resolve([metadata("C:\\a.txt")]);
+      if (command === "is_pin_enabled") return Promise.resolve(false);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "execute_roots") {
+        return Promise.resolve({
+          run_id: "run",
+          roots: [
+            rootResult("may_be_recoverable"),
+            rootResult("failed"),
+            rootResult("not_started"),
+          ],
+        });
+      }
+      if (command === "is_shred_operation_cancelled") return Promise.resolve(false);
+      return Promise.resolve(undefined);
+    });
+
+    await renderWithOneFile();
+    await confirmDeletion();
+
+    await waitFor(() =>
+      expect(
+        latest.logEntries.map((entry) => entry.message)
+      ).toContain("Stopped: 1 removed, 1 failed, 1 not started")
+    );
+  });
 });
 
 describe("computeProgressPercent", () => {
@@ -1419,4 +1463,5 @@ describe("computeProgressPercent", () => {
     expect(computeProgressPercent(1, 3, 500, 100)).toBeLessThanOrEqual(100);
     expect(computeProgressPercent(2, 1, 100, 100)).toBe(100);
   });
+
 });

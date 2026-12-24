@@ -1,6 +1,6 @@
 // src-tauri/src/shredder/errors.rs
 
-use crate::shredder::types::{DeletionMethod, MediaType};
+use crate::shredder::types::{DeletionMethod, FailureReason, MediaType};
 use serde::Serialize;
 use std::path::PathBuf;
 use thiserror::Error;
@@ -58,9 +58,42 @@ pub enum ShredError {
 
     #[error("Validation failed: {0}")]
     ValidationFailed(String),
+
+    /// A refusal or OS error that already carries the stable reason the result
+    /// reports. `detail` is technical text only.
+    #[error("{detail}")]
+    Refused {
+        reason: FailureReason,
+        detail: String,
+    },
 }
 
 impl ShredError {
+    pub(crate) fn refused(reason: FailureReason, detail: impl Into<String>) -> Self {
+        ShredError::Refused {
+            reason,
+            detail: detail.into(),
+        }
+    }
+
+    pub(crate) fn failure_reason(&self) -> FailureReason {
+        match self {
+            ShredError::Refused { reason, .. } => *reason,
+            ShredError::FileNotFound(_) => FailureReason::NotFound,
+            ShredError::PermissionDenied(_) => FailureReason::PermissionDenied,
+            ShredError::HardLinkBlocked { .. } => FailureReason::HardLink,
+            ShredError::UnsupportedStorageForMethod { .. } => FailureReason::UnsupportedMethod,
+            ShredError::NetworkDrive(_) => FailureReason::Network,
+            ShredError::SystemFile(_) => FailureReason::ProtectedSystem,
+            ShredError::ShortcutDetected { .. } => FailureReason::Link,
+            ShredError::InvalidPathType(_) | ShredError::EmptyPath => FailureReason::InvalidPath,
+            ShredError::IoError { .. }
+            | ShredError::WriteCheckFailed { .. }
+            | ShredError::BrowserCollectionFailed { .. }
+            | ShredError::ValidationFailed(_) => FailureReason::Io,
+        }
+    }
+
     pub fn from_io_error(path: PathBuf, error: std::io::Error) -> Self {
         ShredError::IoError {
             path,

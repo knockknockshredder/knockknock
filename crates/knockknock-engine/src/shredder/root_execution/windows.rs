@@ -1,13 +1,14 @@
 use super::plan::{ChildName, DirHandle, NodeHandle, NodeIdentity, NodeKind, RenamedNode};
-use super::SecureTreeIo;
+use super::{Removal, SecureTreeIo};
 use crate::shredder::errors::ShredError;
+use crate::shredder::types::FailureReason;
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::mem::{size_of, MaybeUninit};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
-use std::path::{Component, Path, PathBuf};
+use std::path::{Component, Path};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard};
 
@@ -19,10 +20,11 @@ use windows_sys::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileAttributeTagInfo, FileDispositionInfoEx, FlushFileBuffers, GetDriveTypeW,
-    GetFileInformationByHandle, GetFileInformationByHandleEx, SetFileInformationByHandle,
+    FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FlushFileBuffers,
+    GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    GetVolumeInformationByHandleW, ReOpenFile, SetFileInformationByHandle,
     BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_INFO_BY_HANDLE_CLASS,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -45,11 +47,17 @@ const FILE_DELETE_CHILD: u32 = 0x0040;
 const DELETE: u32 = 0x0001_0000;
 const SYNCHRONIZE: u32 = 0x0010_0000;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_FLAG_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
+const FILE_FLAG_BACKUP_SEMANTICS: u32 = 0x0200_0000;
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
 const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
+// Win32 answers of a filesystem without POSIX delete (FAT32, exFAT).
+const ERROR_INVALID_FUNCTION: i32 = 1;
+const ERROR_NOT_SUPPORTED: i32 = 50;
+const ERROR_INVALID_PARAMETER: i32 = 87;
 const STATUS_NO_MORE_FILES: i32 = 0x8000_0006_u32 as i32;
 const STATUS_SUCCESS: i32 = 0;
 
@@ -61,18 +69,99 @@ const FOS_ALLOWMULTISELECT: u32 = 0x200;
 const FOS_NODEREFERENCELINKS: u32 = 0x0010_0000;
 
 struct HandleEntry {
-    handle: Option<OwnedHandle>,
+    handle: OwnedHandle,
     identity: NodeIdentity,
     name: OsString,
     parent_id: Option<u64>,
-    parent_identity: Option<NodeIdentity>,
-    removed: bool,
+    /// Holds read, write and delete access; otherwise attributes only.
+    upgraded: bool,
 }
 
 #[derive(Default)]
 struct HandleTable {
     next_id: u64,
     entries: HashMap<u64, HandleEntry>,
+}
+
+impl HandleTable {
+    fn entry(&self, id: u64) -> Result<&HandleEntry, ShredError> {
+        self.entries.get(&id).ok_or_else(|| {
+            ShredError::ValidationFailed("unknown secure Windows handle".to_string())
+        })
+    }
+
+    /// The entry, after checking that its handle still names the same object.
+    fn verified(&self, id: u64) -> Result<&HandleEntry, ShredError> {
+        let entry = self.entry(id)?;
+        verify_entry_identity(entry, entry.handle.as_raw_handle())?;
+        Ok(entry)
+    }
+
+    fn directory(&self, id: u64) -> Result<&HandleEntry, ShredError> {
+        let entry = self.verified(id)?;
+        if entry.identity.kind() != NodeKind::Directory {
+            return Err(ShredError::ValidationFailed(
+                "secure handle is not a directory".to_string(),
+            ));
+        }
+        Ok(entry)
+    }
+
+    /// Replace an attributes-only handle with a destructive one of the same
+    /// object. `ReOpenFile` resolves no name, so nothing can be swapped in.
+    fn upgrade(&mut self, id: u64) -> Result<(), ShredError> {
+        let entry = self.verified(id)?;
+        if entry.upgraded {
+            return Ok(());
+        }
+        // SAFETY: the source handle is owned by the table for the whole call.
+        let handle = unsafe {
+            ReOpenFile(
+                entry.handle.as_raw_handle() as HANDLE,
+                access(OpenRole::Destructive),
+                FILE_SHARE_READ_VALUE | FILE_SHARE_WRITE_VALUE | FILE_SHARE_DELETE_VALUE,
+                FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS,
+            )
+        };
+        if handle == INVALID_HANDLE_VALUE || handle.is_null() {
+            return Err(io_error(
+                "open verified object for writing",
+                std::io::Error::last_os_error(),
+            ));
+        }
+        // SAFETY: ReOpenFile returned a new handle owned exactly once.
+        let handle = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+        verify_entry_identity(entry, handle.as_raw_handle())?;
+        let entry = self.entries.get_mut(&id).ok_or_else(|| {
+            ShredError::ValidationFailed("secure Windows handle disappeared".to_string())
+        })?;
+        entry.handle = handle;
+        entry.upgraded = true;
+        Ok(())
+    }
+
+    /// Check that `node` is still the entry of that name in `parent`.
+    fn verify_name(&self, parent: &DirHandle, node: &NodeHandle) -> Result<(), ShredError> {
+        let parent_entry = self.directory(parent.id())?;
+        let node_entry = self.verified(node.id())?;
+        if node_entry.parent_id != Some(parent.id()) {
+            return Err(ShredError::ValidationFailed(
+                "mutation parent identity mismatch".to_string(),
+            ));
+        }
+        let current = open_relative(
+            parent_entry.handle.as_raw_handle(),
+            &node_entry.name,
+            OpenRole::Inspect,
+        )?;
+        if current.identity != node_entry.identity {
+            return Err(ShredError::refused(
+                FailureReason::Changed,
+                "mutation target identity mismatch",
+            ));
+        }
+        Ok(())
+    }
 }
 
 pub(crate) struct WindowsSecureTreeIo {
@@ -95,8 +184,7 @@ impl WindowsSecureTreeIo {
         })
     }
 
-    fn insert_entry(&self, entry: HandleEntry) -> Result<u64, ShredError> {
-        let mut table = self.lock_table()?;
+    fn insert_entry(table: &mut HandleTable, entry: HandleEntry) -> Result<u64, ShredError> {
         let id = table.next_id;
         table.next_id = table.next_id.checked_add(1).ok_or_else(|| {
             ShredError::ValidationFailed("secure Windows handle table is exhausted".to_string())
@@ -105,177 +193,28 @@ impl WindowsSecureTreeIo {
         Ok(id)
     }
 
-    fn open_root(&self, path: &Path) -> Result<DirHandle, ShredError> {
-        let (drive_letter, components) = validate_root_path(path)?;
-        let volume_root = format!("{}:\\", drive_letter as char);
-        let volume_handle = open_fixed_volume_root(&volume_root)?;
-        let volume_identity = query_identity(volume_handle.as_raw_handle())?;
-        let mut current = volume_handle;
-        let mut retained_parent = None;
-        let mut retained_parent_identity = None;
-
-        for (index, component) in components.iter().enumerate() {
-            let final_component = index + 1 == components.len();
-            if final_component {
-                retained_parent = Some(duplicate_owned_handle(&current)?);
-                retained_parent_identity = Some(query_identity(current.as_raw_handle())?);
-            }
-
-            let role = if final_component {
-                OpenRole::Destructive
-            } else if index + 2 == components.len() {
-                OpenRole::RenameParent
-            } else {
-                OpenRole::Traverse
-            };
-            let opened = open_relative(current.as_raw_handle(), component, role)?;
-            if opened.identity.kind() == NodeKind::Link {
-                return Err(ShredError::ValidationFailed(
-                    "reparse point in execution root is not safe".to_string(),
-                ));
-            }
-            if !final_component && opened.identity.kind() != NodeKind::Directory {
-                return Err(ShredError::ValidationFailed(
-                    "root path component is not a directory".to_string(),
-                ));
-            }
-            if opened.identity.mount_id() != volume_identity.mount_id() {
-                return Err(ShredError::ValidationFailed(
-                    "volume crossing detected while opening root".to_string(),
-                ));
-            }
-            current = opened.handle;
-        }
-
-        let identity = query_identity(current.as_raw_handle())?;
-        if identity.kind() == NodeKind::Link {
+    /// Delete the verified object by its handle. Without POSIX delete the name
+    /// stays until the last handle closes, so it is looked up again.
+    fn delete(&self, parent: &DirHandle, node: &NodeHandle) -> Result<Removal, ShredError> {
+        let mut table = self.lock_table()?;
+        let posix = set_delete_disposition(&table.entry(node.id())?.handle)?;
+        let Some(entry) = table.entries.remove(&node.id()) else {
             return Err(ShredError::ValidationFailed(
-                "reparse point in execution root is not safe".to_string(),
+                "removed secure Windows handle disappeared".to_string(),
             ));
-        }
-        let name = components.last().cloned().ok_or_else(|| {
-            ShredError::ValidationFailed(
-                "filesystem roots are not safe execution targets".to_string(),
-            )
-        })?;
-        let parent_handle = retained_parent.ok_or_else(|| {
-            ShredError::ValidationFailed("root containing directory is unavailable".to_string())
-        })?;
-        let parent_identity = retained_parent_identity.ok_or_else(|| {
-            ShredError::ValidationFailed(
-                "root containing directory identity is unavailable".to_string(),
-            )
-        })?;
-        let parent_id = self.insert_entry(HandleEntry {
-            handle: Some(parent_handle),
-            identity: parent_identity,
-            name: OsString::from("."),
-            parent_id: None,
-            parent_identity: None,
-            removed: false,
-        })?;
-        let root_id = self.insert_entry(HandleEntry {
-            handle: Some(current),
-            identity,
-            name,
-            parent_id: Some(parent_id),
-            parent_identity: Some(parent_identity),
-            removed: false,
-        })?;
-        Ok(DirHandle::new(root_id))
-    }
-
-    fn open_child(&self, parent: &DirHandle, name: &OsStr) -> Result<NodeHandle, ShredError> {
-        validate_component(name)?;
-        let table = self.lock_table()?;
-        let parent_entry = table.entries.get(&parent.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure Windows parent handle".to_string())
-        })?;
-        let parent_handle = parent_entry.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure Windows parent handle is closed".to_string())
-        })?;
-        if parent_entry.identity.kind() != NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "child open parent is not a directory".to_string(),
-            ));
-        }
-        verify_entry_identity(parent_entry, parent_handle.as_raw_handle())?;
-        let opened = open_relative(parent_handle.as_raw_handle(), name, OpenRole::Destructive)?;
-        if opened.identity.mount_id() != parent_entry.identity.mount_id() {
-            return Err(ShredError::ValidationFailed(
-                "volume crossing detected while opening child".to_string(),
-            ));
-        }
-        let parent_identity = parent_entry.identity;
-        drop(table);
-        let id = self.insert_entry(HandleEntry {
-            handle: Some(opened.handle),
-            identity: opened.identity,
-            name: name.to_os_string(),
-            parent_id: Some(parent.id()),
-            parent_identity: Some(parent_identity),
-            removed: false,
-        })?;
-        Ok(NodeHandle::new(id))
-    }
-
-    fn resolve_mutation<'a>(
-        table: &'a HandleTable,
-        parent: &DirHandle,
-        node: &NodeHandle,
-    ) -> Result<MutationTarget<'a>, ShredError> {
-        let node_entry = table.entries.get(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure Windows node handle".to_string())
-        })?;
-        let _requested_parent = table.entries.get(&parent.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure Windows parent handle".to_string())
-        })?;
-        let actual_parent_id = if parent.id() == node.id() {
-            node_entry.parent_id.ok_or_else(|| {
-                ShredError::ValidationFailed(
-                    "root has no retained containing directory".to_string(),
-                )
-            })?
-        } else {
-            parent.id()
         };
-        let mutation_parent = table.entries.get(&actual_parent_id).ok_or_else(|| {
-            ShredError::ValidationFailed(
-                "retained containing directory handle is missing".to_string(),
-            )
-        })?;
-        let parent_handle = mutation_parent.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure mutation parent handle is closed".to_string())
-        })?;
-        if mutation_parent.identity.kind() != NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "secure mutation parent is not a directory".to_string(),
-            ));
+        drop(entry.handle);
+        if posix {
+            return Ok(Removal::Confirmed);
         }
-        verify_entry_identity(mutation_parent, parent_handle.as_raw_handle())?;
-        let node_handle = node_entry.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure mutation node handle is closed".to_string())
-        })?;
-        verify_entry_identity(node_entry, node_handle.as_raw_handle())?;
-        if node_entry.parent_identity != Some(mutation_parent.identity) {
-            return Err(ShredError::ValidationFailed(
-                "mutation parent identity mismatch".to_string(),
-            ));
-        }
-        let current_name = open_relative(
-            parent_handle.as_raw_handle(),
-            node_entry.name.as_os_str(),
-            OpenRole::Traverse,
-        )?;
-        if current_name.identity != node_entry.identity {
-            return Err(ShredError::ValidationFailed(
-                "mutation target identity mismatch".to_string(),
-            ));
-        }
-        Ok(MutationTarget {
-            parent: mutation_parent,
-            node: node_entry,
-            parent_id: actual_parent_id,
+        let found = open_relative(
+            table.directory(parent.id())?.handle.as_raw_handle(),
+            &entry.name,
+            OpenRole::Inspect,
+        );
+        Ok(match found {
+            Err(error) if error.failure_reason() == FailureReason::NotFound => Removal::Confirmed,
+            _ => Removal::Unconfirmed,
         })
     }
 }
@@ -288,92 +227,152 @@ struct OpenedComponent {
 /// Access-rights role of a single relative component open.
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum OpenRole {
+    /// Identity and attribute queries only.
+    Inspect,
     /// Intermediate path component: traversal/read only, never DELETE.
     Traverse,
-    /// Directory that hosts the no-replace rename of the root (its containing
+    /// Directory that hosts the no-replace rename of a root (its containing
     /// directory): traversal plus rename-destination rights. Deliberately
     /// omits DELETE so a directory pinned by the shell without
     /// FILE_SHARE_DELETE can still be opened.
     RenameParent,
-    /// The destructive root itself: full mutation access including DELETE,
-    /// which is inherent to destroying the selected root.
+    /// An item being destroyed: full mutation access including DELETE.
     Destructive,
 }
 
-struct MutationTarget<'a> {
-    parent: &'a HandleEntry,
-    node: &'a HandleEntry,
-    parent_id: u64,
+fn access(role: OpenRole) -> u32 {
+    match role {
+        OpenRole::Inspect => FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        OpenRole::Traverse => FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
+        OpenRole::RenameParent => {
+            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | FILE_ADD_FILE | FILE_DELETE_CHILD
+        }
+        OpenRole::Destructive => {
+            FILE_READ_DATA
+                | FILE_READ_ATTRIBUTES
+                | SYNCHRONIZE
+                | FILE_WRITE_DATA
+                | FILE_WRITE_ATTRIBUTES
+                | DELETE
+        }
+    }
 }
 
 impl SecureTreeIo for WindowsSecureTreeIo {
-    fn open_root_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
-        self.open_root(path)
+    fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
+        let (drive_letter, components) = validate_dir_path(path)?;
+        let volume_root = format!("{}:\\", drive_letter as char);
+        let mut current = open_fixed_volume_root(&volume_root)?;
+        let volume_identity = query_identity(current.as_raw_handle())?;
+        let mut identity = volume_identity;
+
+        for (index, component) in components.iter().enumerate() {
+            let role = if index + 1 == components.len() {
+                OpenRole::RenameParent
+            } else {
+                OpenRole::Traverse
+            };
+            let opened = open_relative(current.as_raw_handle(), component, role)?;
+            if opened.identity.kind() == NodeKind::Link {
+                return Err(ShredError::refused(
+                    FailureReason::Link,
+                    "reparse point in execution root is not safe",
+                ));
+            }
+            if opened.identity.kind() != NodeKind::Directory {
+                return Err(ShredError::ValidationFailed(
+                    "root path component is not a directory".to_string(),
+                ));
+            }
+            if opened.identity.mount_id() != volume_identity.mount_id() {
+                return Err(ShredError::refused(
+                    FailureReason::OtherMount,
+                    "volume crossing detected while opening root",
+                ));
+            }
+            current = opened.handle;
+            identity = opened.identity;
+        }
+
+        let mut table = self.lock_table()?;
+        let id = Self::insert_entry(
+            &mut table,
+            HandleEntry {
+                handle: current,
+                identity,
+                name: OsString::new(),
+                parent_id: None,
+                upgraded: true,
+            },
+        )?;
+        Ok(DirHandle::new(id))
     }
 
     fn enumerate(&self, dir: &DirHandle) -> Result<Vec<ChildName>, ShredError> {
         let table = self.lock_table()?;
-        let entry = table.entries.get(&dir.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure Windows directory handle".to_string())
-        })?;
-        let handle = entry.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure Windows directory handle is closed".to_string())
-        })?;
-        if entry.identity.kind() != NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "cannot enumerate a non-directory handle".to_string(),
-            ));
-        }
-        verify_entry_identity(entry, handle.as_raw_handle())?;
-        enumerate_handle(handle.as_raw_handle())
+        enumerate_handle(table.directory(dir.id())?.handle.as_raw_handle())
     }
 
-    fn open_child_nofollow(
-        &self,
-        parent: &DirHandle,
-        name: &OsStr,
-    ) -> Result<NodeHandle, ShredError> {
-        self.open_child(parent, name)
+    fn inspect(&self, parent: &DirHandle, name: &OsStr) -> Result<NodeHandle, ShredError> {
+        validate_component(name)?;
+        let mut table = self.lock_table()?;
+        let opened = open_relative(
+            table.directory(parent.id())?.handle.as_raw_handle(),
+            name,
+            OpenRole::Inspect,
+        )?;
+        let id = Self::insert_entry(
+            &mut table,
+            HandleEntry {
+                handle: opened.handle,
+                identity: opened.identity,
+                name: name.to_os_string(),
+                parent_id: Some(parent.id()),
+                upgraded: false,
+            },
+        )?;
+        Ok(NodeHandle::new(id))
+    }
+
+    fn open_directory(&self, node: &NodeHandle) -> Result<DirHandle, ShredError> {
+        let mut table = self.lock_table()?;
+        table.directory(node.id())?;
+        table.upgrade(node.id())?;
+        Ok(node.as_dir())
     }
 
     fn identity(&self, node: &NodeHandle) -> Result<NodeIdentity, ShredError> {
-        let table = self.lock_table()?;
-        let entry = table.entries.get(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure Windows node handle".to_string())
-        })?;
-        let handle = entry.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure Windows node handle is closed".to_string())
-        })?;
-        verify_entry_identity(entry, handle.as_raw_handle())
+        Ok(self.lock_table()?.verified(node.id())?.identity)
     }
 
     fn link_count(&self, node: &NodeHandle) -> Result<u64, ShredError> {
         let table = self.lock_table()?;
-        let entry = table.entries.get(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure Windows node handle".to_string())
-        })?;
-        let handle = entry.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure Windows node handle is closed".to_string())
-        })?;
-        verify_entry_identity(entry, handle.as_raw_handle())?;
-        query_link_count(handle.as_raw_handle())
+        query_link_count(table.verified(node.id())?.handle.as_raw_handle())
+    }
+
+    /// Delete and write access are requested by `open_regular_for_shred`, so a
+    /// file that cannot be removed fails there, before anything is written.
+    fn check_removable(&self, _parent: &DirHandle, _node: &NodeHandle) -> Result<(), ShredError> {
+        Ok(())
+    }
+
+    fn has_stable_ids(&self, dir: &DirHandle) -> Result<bool, ShredError> {
+        let table = self.lock_table()?;
+        let name = filesystem_name(table.directory(dir.id())?.handle.as_raw_handle())?;
+        Ok(!["fat", "fat32", "exfat"]
+            .iter()
+            .any(|fat| name.eq_ignore_ascii_case(fat)))
     }
 
     fn open_regular_for_shred(&self, node: &NodeHandle) -> Result<File, ShredError> {
-        let table = self.lock_table()?;
-        let entry = table.entries.get(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure Windows node handle".to_string())
-        })?;
-        if entry.identity.kind() != NodeKind::RegularFile {
+        let mut table = self.lock_table()?;
+        if table.entry(node.id())?.identity.kind() != NodeKind::RegularFile {
             return Err(ShredError::ValidationFailed(
                 "secure shred open requires a regular file".to_string(),
             ));
         }
-        let handle = entry.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure Windows shred handle is closed".to_string())
-        })?;
-        verify_entry_identity(entry, handle.as_raw_handle())?;
-        let duplicate = duplicate_raw_handle(handle.as_raw_handle())?;
+        table.upgrade(node.id())?;
+        let duplicate = duplicate_raw_handle(table.entry(node.id())?.handle.as_raw_handle())?;
         // SAFETY: `duplicate` is a newly owned handle returned by DuplicateHandle;
         // ownership is transferred exactly once to the returned File.
         Ok(unsafe { File::from_raw_handle(duplicate as RawHandle) })
@@ -387,10 +386,10 @@ impl SecureTreeIo for WindowsSecureTreeIo {
     ) -> Result<RenamedNode, ShredError> {
         validate_component(new_name)?;
         let mut table = self.lock_table()?;
-        let target = Self::resolve_mutation(&table, parent, node)?;
-        let source = target.node.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("rename source handle is closed".to_string())
-        })?;
+        table.verify_name(parent, node)?;
+        table.upgrade(node.id())?;
+        let source = &table.entry(node.id())?.handle;
+        let root_directory = table.directory(parent.id())?.handle.as_raw_handle();
         let destination = encode_component(new_name)?;
         let mut bytes =
             vec![0u8; size_of::<RawRenameInfo>() - size_of::<u16>() + destination.len() * 2];
@@ -399,16 +398,7 @@ impl SecureTreeIo for WindowsSecureTreeIo {
         // remains alive for the synchronous native rename call.
         unsafe {
             (*info).replace_if_exists = 0;
-            (*info).root_directory = target
-                .parent
-                .handle
-                .as_ref()
-                .ok_or_else(|| {
-                    ShredError::ValidationFailed(
-                        "rename mutation parent handle is closed".to_string(),
-                    )
-                })?
-                .as_raw_handle();
+            (*info).root_directory = root_directory;
             (*info).file_name_length = (destination.len() * 2) as u32;
             std::ptr::copy_nonoverlapping(
                 destination.as_ptr(),
@@ -436,88 +426,55 @@ impl SecureTreeIo for WindowsSecureTreeIo {
             }
         }
 
-        let parent_id = target.parent_id;
-        let parent_identity = target.parent.identity;
-        let node_entry = table.entries.get_mut(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("renamed secure node handle disappeared".to_string())
-        })?;
-        node_entry.name = new_name.to_os_string();
-        node_entry.parent_id = Some(parent_id);
-        node_entry.parent_identity = Some(parent_identity);
+        if let Some(entry) = table.entries.get_mut(&node.id()) {
+            entry.name = new_name.to_os_string();
+        }
         Ok(RenamedNode::new())
     }
 
-    fn unlink_leaf(&self, parent: &DirHandle, node: &NodeHandle) -> Result<(), ShredError> {
-        let mut table = self.lock_table()?;
-        let target = Self::resolve_mutation(&table, parent, node)?;
-        if target.node.identity.kind() == NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "unlink_leaf received a directory handle".to_string(),
-            ));
+    fn unlink_leaf(&self, parent: &DirHandle, node: &NodeHandle) -> Result<Removal, ShredError> {
+        {
+            let mut table = self.lock_table()?;
+            table.verify_name(parent, node)?;
+            if table.entry(node.id())?.identity.kind() == NodeKind::Directory {
+                return Err(ShredError::ValidationFailed(
+                    "unlink_leaf received a directory handle".to_string(),
+                ));
+            }
+            table.upgrade(node.id())?;
         }
-        set_delete_disposition(target.node.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("unlink node handle is closed".to_string())
-        })?)?;
-        table.entries.remove(&node.id());
-        Ok(())
+        self.delete(parent, node)
     }
 
-    fn remove_empty_dir(&self, parent: &DirHandle, node: &NodeHandle) -> Result<(), ShredError> {
-        let mut table = self.lock_table()?;
-        let target = Self::resolve_mutation(&table, parent, node)?;
-        if target.node.identity.kind() != NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "remove_empty_dir received a non-directory handle".to_string(),
-            ));
+    fn remove_empty_dir(
+        &self,
+        parent: &DirHandle,
+        node: &NodeHandle,
+    ) -> Result<Removal, ShredError> {
+        {
+            let mut table = self.lock_table()?;
+            table.verify_name(parent, node)?;
+            table.directory(node.id())?;
+            table.upgrade(node.id())?;
         }
-        set_delete_disposition(target.node.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("remove node handle is closed".to_string())
-        })?)?;
-        let retain_root_handle = parent.id() == node.id();
-        if retain_root_handle {
-            let node_entry = table.entries.get_mut(&node.id()).ok_or_else(|| {
-                ShredError::ValidationFailed("removed root handle disappeared".to_string())
-            })?;
-            node_entry.removed = true;
-        } else {
-            table.entries.remove(&node.id());
-        }
-        Ok(())
+        self.delete(parent, node)
     }
 
     fn sync_parent(&self, parent: &DirHandle) -> Result<(), ShredError> {
-        let mut table = self.lock_table()?;
-        let entry = table.entries.get(&parent.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure Windows sync parent handle".to_string())
-        })?;
-        let sync_id = if entry.removed {
-            entry.parent_id.ok_or_else(|| {
-                ShredError::ValidationFailed("removed root has no containing directory".to_string())
-            })?
-        } else {
-            parent.id()
-        };
-        let sync_entry = table.entries.get(&sync_id).ok_or_else(|| {
-            ShredError::ValidationFailed("secure Windows sync parent handle is missing".to_string())
-        })?;
-        let handle = sync_entry.handle.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure Windows sync parent handle is closed".to_string())
-        })?;
-        if sync_entry.identity.kind() != NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "sync parent is not a directory".to_string(),
-            ));
-        }
-        verify_entry_identity(sync_entry, handle.as_raw_handle())?;
+        let table = self.lock_table()?;
+        let handle = &table.directory(parent.id())?.handle;
         // SAFETY: the handle is owned by the table and remains valid while the
         // mutex guard is held for this synchronous flush.
         if unsafe { FlushFileBuffers(handle.as_raw_handle()) } == 0 {
             return Err(io_error("sync parent", std::io::Error::last_os_error()));
         }
-        if entry.removed {
-            table.entries.remove(&parent.id());
-        }
         Ok(())
+    }
+
+    fn close(&self, node: &NodeHandle) {
+        if let Ok(mut table) = self.lock_table() {
+            table.entries.remove(&node.id());
+        }
     }
 }
 
@@ -597,31 +554,15 @@ fn open_relative(
         Anonymous: IO_STATUS_BLOCK_0 { Status: 0 },
         Information: 0,
     };
-    // Only the destructive root requests DELETE. Intermediates stay
-    // traversal/read-only and the root's containing directory adds exactly
-    // the rename-destination rights (FILE_ADD_FILE | FILE_DELETE_CHILD) the
+    // Only items being destroyed request DELETE. Intermediates stay
+    // traversal/read-only and a root's containing directory adds exactly the
+    // rename-destination rights (FILE_ADD_FILE | FILE_DELETE_CHILD) the
     // no-replace rename requires on its root_directory handle. Requesting
-    // DELETE on a directory held by the shell without FILE_SHARE_DELETE
-    // fails with STATUS_SHARING_VIOLATION, which is why the reduced
-    // containing-directory mask must never include DELETE. The base mask
-    // (FILE_READ_DATA == FILE_LIST_DIRECTORY, FILE_READ_ATTRIBUTES,
-    // SYNCHRONIZE) covers enumeration, identity checks, and relative
-    // traversal; FILE_ADD_FILE (== FILE_WRITE_DATA) also satisfies
-    // FlushFileBuffers on the retained parent handle.
-    let desired_access = match role {
-        OpenRole::Traverse => FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
-        OpenRole::RenameParent => {
-            FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE | FILE_ADD_FILE | FILE_DELETE_CHILD
-        }
-        OpenRole::Destructive => {
-            FILE_READ_DATA
-                | FILE_READ_ATTRIBUTES
-                | SYNCHRONIZE
-                | FILE_WRITE_DATA
-                | FILE_WRITE_ATTRIBUTES
-                | DELETE
-        }
-    };
+    // DELETE on a directory held by the shell without FILE_SHARE_DELETE fails
+    // with STATUS_SHARING_VIOLATION, which is why the containing-directory mask
+    // must never include DELETE. FILE_READ_DATA == FILE_LIST_DIRECTORY, and
+    // FILE_ADD_FILE (== FILE_WRITE_DATA) also satisfies FlushFileBuffers.
+    let desired_access = access(role);
     let share_access = FILE_SHARE_READ_VALUE | FILE_SHARE_WRITE_VALUE | FILE_SHARE_DELETE_VALUE;
     // Synchronous handles only: the open-file shredder (and any other std
     // file I/O) issues synchronous ReadFile/WriteFile calls with a null
@@ -876,7 +817,8 @@ fn verify_entry_identity(
     Ok(actual)
 }
 
-fn set_delete_disposition(handle: &OwnedHandle) -> Result<(), ShredError> {
+/// Mark the object for deletion. Returns whether POSIX delete was available.
+fn set_delete_disposition(handle: &OwnedHandle) -> Result<bool, ShredError> {
     let information = RawDispositionInfoEx {
         flags: FILE_DISPOSITION_FLAG_DELETE | FILE_DISPOSITION_FLAG_POSIX_SEMANTICS,
     };
@@ -889,6 +831,26 @@ fn set_delete_disposition(handle: &OwnedHandle) -> Result<(), ShredError> {
             &information as *const _ as *const _,
             size_of::<RawDispositionInfoEx>() as u32,
         )
+    } != 0
+    {
+        return Ok(true);
+    }
+    let error = std::io::Error::last_os_error();
+    if !matches!(
+        error.raw_os_error(),
+        Some(ERROR_INVALID_PARAMETER | ERROR_NOT_SUPPORTED | ERROR_INVALID_FUNCTION)
+    ) {
+        return Err(io_error("delete verified Windows handle", error));
+    }
+    let classic = FILE_DISPOSITION_INFO { DeleteFile: 1 };
+    // SAFETY: `classic` is valid for the synchronous handle-based call.
+    if unsafe {
+        SetFileInformationByHandle(
+            handle.as_raw_handle() as HANDLE,
+            FileDispositionInfo,
+            &classic as *const _ as *const _,
+            size_of::<FILE_DISPOSITION_INFO>() as u32,
+        )
     } == 0
     {
         return Err(io_error(
@@ -896,13 +858,37 @@ fn set_delete_disposition(handle: &OwnedHandle) -> Result<(), ShredError> {
             std::io::Error::last_os_error(),
         ));
     }
-    Ok(())
+    Ok(false)
 }
 
-fn duplicate_owned_handle(handle: &OwnedHandle) -> Result<OwnedHandle, ShredError> {
-    let raw = duplicate_raw_handle(handle.as_raw_handle())?;
-    // SAFETY: DuplicateHandle returned a new owned handle exactly once.
-    Ok(unsafe { OwnedHandle::from_raw_handle(raw as RawHandle) })
+fn filesystem_name(handle: RawHandle) -> Result<String, ShredError> {
+    // MAX_PATH + 1, the size GetVolumeInformationByHandleW documents.
+    let mut name = [0u16; 261];
+    // SAFETY: `name` is writable for its stated length and the other outputs
+    // are optional.
+    if unsafe {
+        GetVolumeInformationByHandleW(
+            handle as HANDLE,
+            null_mut(),
+            0,
+            null_mut(),
+            null_mut(),
+            null_mut(),
+            name.as_mut_ptr(),
+            name.len() as u32,
+        )
+    } == 0
+    {
+        return Err(io_error(
+            "query volume filesystem",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    let length = name
+        .iter()
+        .position(|&unit| unit == 0)
+        .unwrap_or(name.len());
+    Ok(String::from_utf16_lossy(&name[..length]))
 }
 
 fn duplicate_raw_handle(handle: RawHandle) -> Result<HANDLE, ShredError> {
@@ -929,7 +915,7 @@ fn duplicate_raw_handle(handle: RawHandle) -> Result<HANDLE, ShredError> {
     Ok(duplicate)
 }
 
-fn validate_root_path(path: &Path) -> Result<(u8, Vec<OsString>), ShredError> {
+fn validate_dir_path(path: &Path) -> Result<(u8, Vec<OsString>), ShredError> {
     let mut components = path.components();
     let drive = match components.next() {
         Some(Component::Prefix(prefix)) => match prefix.kind() {
@@ -957,11 +943,6 @@ fn validate_root_path(path: &Path) -> Result<(u8, Vec<OsString>), ShredError> {
             )),
         })
         .collect::<Result<Vec<_>, _>>()?;
-    if components.is_empty() {
-        return Err(ShredError::ValidationFailed(
-            "filesystem roots are not safe execution targets".to_string(),
-        ));
-    }
     let drive_root = format!("{}:\\", drive as char);
     let wide = drive_root
         .encode_utf16()
@@ -1001,19 +982,31 @@ fn encode_component(name: &OsStr) -> Result<Vec<u16>, ShredError> {
 }
 
 fn io_error(operation: &str, error: std::io::Error) -> ShredError {
-    ShredError::IoError {
-        path: PathBuf::from("<handle-relative>"),
-        kind: operation.to_string(),
-        message: error.to_string(),
-    }
+    // Win32 error codes.
+    let reason = match error.raw_os_error() {
+        Some(2 | 3) => FailureReason::NotFound,
+        Some(5) => FailureReason::PermissionDenied,
+        Some(19) => FailureReason::ReadOnlyFilesystem,
+        Some(32 | 33) => FailureReason::InUse,
+        Some(145) => FailureReason::FolderNotEmpty,
+        _ => FailureReason::Io,
+    };
+    ShredError::refused(reason, format!("{operation}: {error}"))
 }
 
 fn nt_error(operation: &str, status: i32) -> ShredError {
-    ShredError::IoError {
-        path: PathBuf::from("<handle-relative>"),
-        kind: operation.to_string(),
-        message: format!("NTSTATUS 0x{:08X}", status as u32),
-    }
+    let reason = match status as u32 {
+        0xC000_000F | 0xC000_0034 | 0xC000_003A => FailureReason::NotFound,
+        0xC000_0022 | 0xC000_0121 => FailureReason::PermissionDenied,
+        0xC000_0043 | 0xC000_0056 => FailureReason::InUse,
+        0xC000_00A2 => FailureReason::ReadOnlyFilesystem,
+        0xC000_0101 => FailureReason::FolderNotEmpty,
+        _ => FailureReason::Io,
+    };
+    ShredError::refused(
+        reason,
+        format!("{operation}: NTSTATUS 0x{:08X}", status as u32),
+    )
 }
 
 pub fn folder_picker_options() -> u32 {
@@ -1028,7 +1021,7 @@ pub fn file_picker_options() -> u32 {
 mod tests {
     use super::*;
     #[cfg(feature = "disposable-tests")]
-    use crate::shredder::root_execution::SecureTreeIo;
+    use crate::shredder::root_execution::{Removal, SecureTreeIo};
     #[cfg(feature = "disposable-tests")]
     use std::ffi::OsStr;
     #[cfg(feature = "disposable-tests")]
@@ -1081,7 +1074,7 @@ mod tests {
         crate::test_support::require_disposable();
         let io = WindowsSecureTreeIo::new();
         assert_error_contains(
-            io.open_root_nofollow(Path::new(r"\\localhost\share\target")),
+            io.open_dir_nofollow(Path::new(r"\\localhost\share\target")),
             "network",
         );
     }
@@ -1104,9 +1097,9 @@ mod tests {
         }
 
         let io = WindowsSecureTreeIo::new();
-        assert_error_contains(io.open_root_nofollow(&symlink_root), "reparse");
+        assert_error_contains(io.open_dir_nofollow(&symlink_root), "reparse");
 
-        let root = io.open_root_nofollow(&real_root).expect("open real root");
+        let root = io.open_dir_nofollow(&real_root).expect("open real root");
         let child_link = real_root.join("child-link");
         if let Err(error) = symlink_file("outside-data", &child_link) {
             if skip_if_symlink_privilege_error(&error) {
@@ -1115,14 +1108,17 @@ mod tests {
             panic!("create child symlink: {error}");
         }
         let child = io
-            .open_child_nofollow(&root, OsStr::new("child-link"))
+            .inspect(&root, OsStr::new("child-link"))
             .expect("open child reparse point without following it");
         assert_eq!(
             io.identity(&child).expect("child identity").kind(),
             NodeKind::Link
         );
-        io.unlink_leaf(&root, &child)
-            .expect("unlink verified link handle");
+        assert_eq!(
+            io.unlink_leaf(&root, &child)
+                .expect("unlink verified link handle"),
+            Removal::Confirmed
+        );
         assert!(real_root.join("outside-data").exists());
     }
 
@@ -1136,10 +1132,8 @@ mod tests {
         fs::write(root_path.join("entry"), b"original").expect("entry");
 
         let io = WindowsSecureTreeIo::new();
-        let root = io.open_root_nofollow(&root_path).expect("open root");
-        let entry = io
-            .open_child_nofollow(&root, OsStr::new("entry"))
-            .expect("open entry");
+        let root = io.open_dir_nofollow(&root_path).expect("open root");
+        let entry = io.inspect(&root, OsStr::new("entry")).expect("open entry");
         fs::remove_file(root_path.join("entry")).expect("remove original");
         fs::write(root_path.join("entry"), b"replacement").expect("replacement");
 
@@ -1161,9 +1155,9 @@ mod tests {
         fs::write(root_path.join("destination"), b"destination").expect("destination");
 
         let io = WindowsSecureTreeIo::new();
-        let root = io.open_root_nofollow(&root_path).expect("open root");
+        let root = io.open_dir_nofollow(&root_path).expect("open root");
         let source = io
-            .open_child_nofollow(&root, OsStr::new("source"))
+            .inspect(&root, OsStr::new("source"))
             .expect("open source");
         assert_error_contains(
             io.rename_noreplace(&root, &source, OsStr::new("destination")),
@@ -1191,7 +1185,7 @@ mod tests {
         fs::create_dir(root_path.join("gamma")).expect("gamma");
 
         let io = WindowsSecureTreeIo::new();
-        let root = io.open_root_nofollow(&root_path).expect("open root");
+        let root = io.open_dir_nofollow(&root_path).expect("open root");
         let mut names = io
             .enumerate(&root)
             .expect("enumerate root")
@@ -1219,10 +1213,14 @@ mod tests {
         fs::create_dir(&root_path).expect("root");
 
         let io = WindowsSecureTreeIo::new();
-        let root = io.open_root_nofollow(&root_path).expect("open root");
-        io.remove_empty_dir(&root, &root.as_node())
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open parent");
+        let root = io
+            .inspect(&parent, OsStr::new("root"))
+            .expect("inspect root");
+        io.open_directory(&root).expect("open root");
+        io.remove_empty_dir(&parent, &root)
             .expect("remove root directory");
-        io.sync_parent(&root).expect("sync containing directory");
+        io.sync_parent(&parent).expect("sync containing directory");
 
         assert!(!root_path.exists());
     }
@@ -1294,25 +1292,28 @@ mod tests {
     /// Windows adapter.
     #[cfg(feature = "disposable-tests")]
     fn execute_file_root_through_real_adapter(io: &WindowsSecureTreeIo, file_path: &Path) {
-        let root = io
-            .open_root_nofollow(file_path)
-            .expect("open file root through the real adapter");
+        let parent = io
+            .open_dir_nofollow(file_path.parent().expect("containing directory"))
+            .expect("open the containing directory through the real adapter");
+        let node = io
+            .inspect(&parent, file_path.file_name().expect("file name"))
+            .expect("inspect the file root");
         assert_eq!(
-            io.identity(&root.as_node()).expect("root identity").kind(),
+            io.identity(&node).expect("root identity").kind(),
             NodeKind::RegularFile
         );
 
         let mut file = io
-            .open_regular_for_shred(&root.as_node())
+            .open_regular_for_shred(&node)
             .expect("open regular file for shred");
         file.write_all(&[0u8; 8192]).expect("overwrite pass");
         file.flush().expect("flush overwrite pass");
         drop(file);
 
         let obliterated = OsString::from(".knockknock-regression");
-        io.rename_noreplace(&root, &root.as_node(), &obliterated)
+        io.rename_noreplace(&parent, &node, &obliterated)
             .expect("no-replace rename inside pinned directory");
-        io.unlink_leaf(&root, &root.as_node())
+        io.unlink_leaf(&parent, &node)
             .expect("disposition delete of renamed file root");
     }
 

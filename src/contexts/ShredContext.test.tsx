@@ -2,7 +2,7 @@ import { act, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ShredProvider, useShred } from "./ShredContext";
 import type {
-  ChildErrorDto,
+  FileFailureDto,
   RootResultDto,
   RootStatus,
   TargetAvailability,
@@ -535,7 +535,7 @@ describe("typed execution results", () => {
     path: string,
     status: RootStatus,
     rootRemoved: boolean,
-    errors: ChildErrorDto[] = [],
+    failures: FileFailureDto[] = [],
     writeCheck: RootResultDto["write_check"] = "not_run"
   ): RootResultDto {
     const file = files.find((candidate) => candidate.path === path);
@@ -546,11 +546,17 @@ describe("typed execution results", () => {
       kind: "file",
       status,
       root_removed: rootRemoved,
-      files_destroyed: 0,
+      files_overwritten: 0,
+      files_may_be_recoverable: 0,
+      files_failed: failures.length,
+      files_not_started: 0,
       directories_removed: 0,
-      bytes_shredded: 0,
+      links_removed: 0,
+      bytes_overwritten: 0,
       write_check: writeCheck,
-      errors,
+      recoverable_reasons: [],
+      failures,
+      on_ssd: false,
     };
   }
 
@@ -608,7 +614,7 @@ describe("typed execution results", () => {
     expect(request.roots[0].kind).toBe("directory");
   });
 
-  it("removes only destroyed roots with root_removed and retains the rest with details", async () => {
+  it("removes finished roots and retains the rest with details", async () => {
     renderContext();
     const paths = [
       "C:\\a.txt",
@@ -616,6 +622,7 @@ describe("typed execution results", () => {
       "C:\\c.txt",
       "C:\\d.txt",
       "C:\\e.txt",
+      "C:\\f.txt",
     ];
     configureLoadedVault(
       "v2",
@@ -626,21 +633,21 @@ describe("typed execution results", () => {
       await latest.loadVault("pin");
     });
 
-    const childError: ChildErrorDto = {
+    const failure: FileFailureDto = {
       path: "C:\\c.txt",
-      stage: "verify",
-      error_type: "write_check_failed",
-      message: "write check did not pass",
-      actionable: "Inspect the target before retrying",
+      reason: "permission_denied",
+      content_overwritten: false,
+      detail: "Access is denied",
     };
     const files = latest.files;
     await act(async () => {
       await latest.applyRootResults([
-        resultFor(files, "C:\\a.txt", "destroyed", true),
-        resultFor(files, "C:\\b.txt", "destroyed", false),
-        resultFor(files, "C:\\c.txt", "failed", false, [childError], "failed"),
-        resultFor(files, "C:\\d.txt", "cancelled", false),
-        resultFor(files, "C:\\e.txt", "skipped", false),
+        resultFor(files, "C:\\a.txt", "overwritten", true),
+        resultFor(files, "C:\\f.txt", "may_be_recoverable", true),
+        resultFor(files, "C:\\b.txt", "may_be_recoverable", false),
+        resultFor(files, "C:\\c.txt", "failed", false, [failure], "failed"),
+        resultFor(files, "C:\\d.txt", "not_started", false),
+        resultFor(files, "C:\\e.txt", "failed", true),
       ]);
     });
 
@@ -652,21 +659,18 @@ describe("typed execution results", () => {
     ]);
     const b = latest.files.find((file) => file.path === "C:\\b.txt")!;
     expect(b.status).toBe("error");
-    expect(b.root_status).toBe("destroyed");
-    expect(b.error).toContain("destroyed");
+    expect(b.root_status).toBe("may_be_recoverable");
+    expect(b.error).toContain("may_be_recoverable");
     const c = latest.files.find((file) => file.path === "C:\\c.txt")!;
     expect(c.status).toBe("error");
     expect(c.root_status).toBe("failed");
     expect(c.write_check).toBe("failed");
-    expect(c.child_errors).toEqual([childError]);
-    expect(c.error).toContain("verify");
-    expect(c.error).toContain("write check did not pass");
+    expect(c.failures).toEqual([failure]);
+    expect(c.error).toContain("permission_denied");
+    expect(c.error).toContain("Access is denied");
     expect(
       latest.files.find((file) => file.path === "C:\\d.txt")?.root_status
-    ).toBe("cancelled");
-    expect(
-      latest.files.find((file) => file.path === "C:\\e.txt")?.root_status
-    ).toBe("skipped");
+    ).toBe("not_started");
 
     await waitFor(() => expect(saveCalls().length).toBeGreaterThanOrEqual(1));
     const lastSave = saveCalls()[saveCalls().length - 1];
@@ -678,7 +682,7 @@ describe("typed execution results", () => {
     ]);
   });
 
-  it("retains destroyed targets and surfaces the error when the post-result save fails", async () => {
+  it("retains deleted targets and surfaces the error when the post-result save fails", async () => {
     renderContext();
     const paths = ["C:\\a.txt", "C:\\b.txt"];
     configureLoadedVault(
@@ -700,8 +704,8 @@ describe("typed execution results", () => {
     await act(async () => {
       try {
         await latest.applyRootResults([
-          resultFor(files, "C:\\a.txt", "destroyed", true),
-          resultFor(files, "C:\\b.txt", "destroyed", true),
+          resultFor(files, "C:\\a.txt", "may_be_recoverable", true),
+          resultFor(files, "C:\\b.txt", "may_be_recoverable", true),
         ]);
       } catch (reason) {
         rejected = true;
@@ -717,8 +721,8 @@ describe("typed execution results", () => {
     ]);
     expect(latest.files.every((file) => file.status === "error")).toBe(true);
     expect(
-      latest.files.every((file) => file.root_status === "destroyed")
+      latest.files.every((file) => file.root_status === "may_be_recoverable")
     ).toBe(true);
-    expect(latest.files[0].error).toContain("Destroyed but vault save failed");
+    expect(latest.files[0].error).toContain("Deleted but vault save failed");
   });
 });

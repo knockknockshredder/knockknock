@@ -243,27 +243,37 @@ fn failed_browser_profile_result(
     path: PathBuf,
     detail: String,
 ) -> crate::shredder::root_execution::types::BatchRootResult {
-    crate::shredder::root_execution::types::BatchRootResult {
-        roots: vec![crate::shredder::root_execution::types::RootResultDto {
+    use crate::shredder::root_execution::types::{
+        BatchRootResult, FileFailureDto, RootResultDto, RootStatus,
+    };
+    BatchRootResult {
+        // Nothing ran, so there is no run to refer back to.
+        run_id: String::new(),
+        roots: vec![RootResultDto {
             target_id: "browser-profile".to_string(),
             requested_path: request.profile_path.clone(),
             kind: TargetKind::Directory,
-            status: crate::shredder::root_execution::types::RootStatus::Failed,
+            status: RootStatus::Failed,
             root_removed: false,
-            files_destroyed: 0,
+            files_overwritten: 0,
+            files_may_be_recoverable: 0,
+            files_failed: 0,
+            files_not_started: 0,
             directories_removed: 0,
-            bytes_shredded: 0,
+            links_removed: 0,
+            bytes_overwritten: 0,
             write_check: crate::shredder::types::WriteCheckOutcome::NotRun,
-            errors: vec![crate::shredder::root_execution::types::ChildErrorDto {
+            recoverable_reasons: Vec::new(),
+            failures: vec![FileFailureDto {
                 path: path.to_string_lossy().into_owned(),
-                stage: crate::shredder::root_execution::types::ExecutionStage::Preflight,
-                error_type: "browser_collection_failed".to_string(),
-                message: format!(
+                reason: crate::shredder::types::FailureReason::Io,
+                content_overwritten: false,
+                detail: format!(
                     "browser data collection failed at {}: {detail}",
                     path.display()
                 ),
-                actionable: "Fix the target validation errors and retry".to_string(),
             }],
+            on_ssd: false,
         }],
     }
 }
@@ -426,7 +436,7 @@ mod tests {
     use crate::shredder::progress::NoopProgressReporter;
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::root_execution::types::BatchRootResult;
-    use crate::shredder::root_execution::types::{ExecutionStage, RootStatus};
+    use crate::shredder::root_execution::types::RootStatus;
     use crate::shredder::types::{DeletionMethod, WriteCheck};
     use std::path::Path;
 
@@ -539,13 +549,16 @@ mod tests {
         let root = &result.roots[0];
         assert_eq!(root.status, RootStatus::Failed);
         assert_eq!(root.requested_path, profile.to_string_lossy());
-        assert_eq!(root.errors.len(), 1);
-        let collection_error = &root.errors[0];
+        assert_eq!(root.failures.len(), 1);
+        let collection_error = &root.failures[0];
         assert_eq!(collection_error.path, path.to_string_lossy());
-        assert_eq!(collection_error.stage, ExecutionStage::Preflight);
-        assert_eq!(collection_error.error_type, "browser_collection_failed");
+        assert_eq!(
+            collection_error.reason,
+            crate::shredder::types::FailureReason::Io
+        );
+        assert!(!collection_error.content_overwritten);
         assert!(collection_error
-            .message
+            .detail
             .contains("injected metadata failure"));
         assert_eq!(
             std::fs::read(&readable_candidate).expect("readable candidate remains"),
@@ -719,7 +732,7 @@ mod tests {
         assert!(result
             .roots
             .iter()
-            .all(|root| root.status == RootStatus::Destroyed));
+            .all(|root| root.status == RootStatus::MayBeRecoverable));
         assert!(
             !profile.join("top.txt").exists(),
             "top file must be removed"
@@ -742,7 +755,7 @@ mod tests {
             run(request(&profile, vec![BrowserDataType::Cookies])).expect("cleanup must succeed");
 
         assert_eq!(result.roots.len(), 1);
-        assert_eq!(result.roots[0].status, RootStatus::Destroyed);
+        assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
         assert!(!profile.join("Cookies").exists(), "Cookies must be removed");
         assert_eq!(
             std::fs::read(profile.join("neighbor.txt")).expect("neighbor readable"),
@@ -769,7 +782,7 @@ mod tests {
             run(request(&profile, vec![BrowserDataType::Profile])).expect("cleanup must succeed");
 
         assert_eq!(result.roots.len(), 1, "the link must not be collected");
-        assert_eq!(result.roots[0].status, RootStatus::Destroyed);
+        assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
         assert!(
             !profile.join("real.txt").exists(),
             "real file must be removed"
@@ -895,7 +908,7 @@ mod tests {
         let result = run(request(&profile, vec![BrowserDataType::Cookies]))
             .expect("cleanup must succeed for a closed browser");
         assert_eq!(result.roots.len(), 1);
-        assert_eq!(result.roots[0].status, RootStatus::Destroyed);
+        assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
         assert!(!profile.join("Cookies").exists(), "Cookies must be removed");
     }
 

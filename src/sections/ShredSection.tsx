@@ -53,16 +53,11 @@ export function computeProgressPercent(
 }
 
 /**
- * A root whose final write check did not pass: either the aggregate outcome
- * is `failed`, or a child error was reported at the `verify` stage. Such
- * roots are not a clean success — the frontend renders a warning instead of
- * a plain "Success" (M3).
+ * A root whose final write check did not pass is not a clean success — the
+ * frontend renders a warning instead of a plain "Success" (M3).
  */
 function isWriteCheckFailure(root: RootResultDto): boolean {
-  return (
-    root.write_check === "failed" ||
-    root.errors.some((error) => error.stage === "verify")
-  );
+  return root.write_check === "failed";
 }
 
 export function ShredSection() {
@@ -294,12 +289,11 @@ export function ShredSection() {
     const outcome = {
       removed: 0,
       failed: 0,
-      cancelled: 0,
-      skipped: 0,
+      notStarted: 0,
+      unconfirmed: 0,
       browserProfilesCompleted: 0,
       browserProfilesFailed: 0,
       browserProfilesCancelled: 0,
-      browserProfilesSkipped: 0,
       hasWriteCheckFailure: false,
       stopped: false,
     };
@@ -310,28 +304,20 @@ export function ShredSection() {
     };
 
     const recordRootOutcome = (report: BatchRootResult) => {
-      outcome.removed += report.roots.filter(
-        (root) => root.status === "destroyed" && root.root_removed
-      ).length;
-      outcome.failed += report.roots.filter((root) => root.status === "failed").length;
-      outcome.cancelled += report.roots.filter((root) => root.status === "cancelled").length;
-      outcome.skipped += report.roots.filter((root) => root.status === "skipped").length;
+      for (const root of report.roots) {
+        if (root.status === "failed") outcome.failed += 1;
+        else if (root.status === "not_started") outcome.notStarted += 1;
+        else if (root.root_removed) outcome.removed += 1;
+        else outcome.unconfirmed += 1;
+      }
       outcome.hasWriteCheckFailure ||= report.roots.some(isWriteCheckFailure);
     };
 
     const recordBrowserProfileOutcome = (report: BatchRootResult) => {
-      const hasFailedRoot = report.roots.some((root) => root.status === "failed");
-      const hasCancelledRoot = report.roots.some(
-        (root) => root.status === "cancelled"
-      );
-      const hasSkippedRoot = report.roots.some((root) => root.status === "skipped");
-
-      if (hasCancelledRoot) {
+      if (report.roots.some((root) => root.status === "not_started")) {
         outcome.browserProfilesCancelled += 1;
-      } else if (hasFailedRoot) {
+      } else if (report.roots.some((root) => root.status === "failed")) {
         outcome.browserProfilesFailed += 1;
-      } else if (hasSkippedRoot) {
-        outcome.browserProfilesSkipped += 1;
       } else {
         outcome.browserProfilesCompleted += 1;
       }
@@ -457,19 +443,27 @@ export function ShredSection() {
         outcome.stopped = true;
       }
 
-      const rootSummary = `${outcome.removed} removed, ${outcome.failed} failed, ${outcome.cancelled} cancelled, ${outcome.skipped} skipped`;
+      const unconfirmedSummary =
+        outcome.unconfirmed > 0
+          ? `, ${outcome.unconfirmed} removal not confirmed`
+          : "";
+      const rootSummary = `${outcome.removed} removed, ${outcome.failed} failed, ${outcome.notStarted} not started${unconfirmedSummary}`;
       const browserSummary =
         selectedProfiles.length > 0
-          ? `; ${outcome.browserProfilesCompleted} browser profiles completed, ${outcome.browserProfilesFailed} failed, ${outcome.browserProfilesCancelled} cancelled, ${outcome.browserProfilesSkipped} skipped`
+          ? `; ${outcome.browserProfilesCompleted} browser profiles completed, ${outcome.browserProfilesFailed} failed, ${outcome.browserProfilesCancelled} cancelled`
           : "";
       const writeCheckSummary = outcome.hasWriteCheckFailure
         ? "; requested write check did not pass"
         : "";
       const summary = `${rootSummary}${browserSummary}${writeCheckSummary}`;
       const hasFailures =
-        outcome.failed > 0 || outcome.browserProfilesFailed > 0 || outcome.skipped > 0 || outcome.browserProfilesSkipped > 0;
+        outcome.failed > 0 ||
+        outcome.unconfirmed > 0 ||
+        outcome.browserProfilesFailed > 0;
       const wasStopped =
-        outcome.stopped || outcome.cancelled > 0 || outcome.browserProfilesCancelled > 0;
+        outcome.stopped ||
+        outcome.notStarted > 0 ||
+        outcome.browserProfilesCancelled > 0;
       const cleanSuccess = !hasFailures && !wasStopped && !outcome.hasWriteCheckFailure;
 
       if (wasStopped) {

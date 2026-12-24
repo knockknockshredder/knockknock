@@ -5,9 +5,65 @@ use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 
 pub use crate::shredder::root_execution::types::{
-    BatchRootResult, ChildErrorDto, ExecuteRootRequest, ExecuteRootsRequest, ExecutionStage,
+    BatchRootResult, ExecuteRootRequest, ExecuteRootsRequest, FileFailureDto, ReasonCountDto,
     RootResultDto, RootStatus, TargetAvailability, TargetKind, TargetMetadataDto, VaultTarget,
 };
+
+/// What happened to one file.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FileOutcome {
+    Overwritten,
+    MayBeRecoverable,
+    Failed,
+}
+
+/// Why a removed item is not "overwritten".
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RecoverableReason {
+    FilesystemNotInPlace,
+    FilesystemUnknown,
+    SharedExtents,
+    Compressed,
+    Sparse,
+    DataJournaling,
+    StoredInMetadata,
+    AllocationUnknown,
+    OverwriteIncomplete,
+    WriteCheckFailed,
+    StreamOverwriteFailed,
+    RemovalNotConfirmed,
+    Encrypted,
+}
+
+/// Why an item is still there.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FailureReason {
+    NotFound,
+    PermissionDenied,
+    InUse,
+    ReadOnlyFilesystem,
+    HardLink,
+    Link,
+    Network,
+    ProtectedSystem,
+    ProtectedMountRoot,
+    ProtectedHome,
+    AppFolder,
+    OtherMount,
+    SpecialFile,
+    TooDeep,
+    Changed,
+    KindMismatch,
+    DuplicateTarget,
+    InvalidPath,
+    UnsupportedMethod,
+    BrowserNotClosed,
+    FolderNotEmpty,
+    Io,
+}
 
 /// Byte patterns for overwriting
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -97,11 +153,14 @@ pub enum WriteCheck {
 }
 
 /// Outcome of the final-state write check (v2 engine + later DTOs).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Declared from best to worst, so `max` aggregates a folder's files.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WriteCheckOutcome {
     NotRun,
     Passed,
+    /// The read-back could not bypass the OS cache.
+    PassedCached,
     Failed,
 }
 
@@ -209,6 +268,7 @@ mod tests {
     fn write_check_outcome_serializes_snake_case_and_round_trips() {
         assert_snake_case_round_trip(WriteCheckOutcome::NotRun, "not_run");
         assert_snake_case_round_trip(WriteCheckOutcome::Passed, "passed");
+        assert_snake_case_round_trip(WriteCheckOutcome::PassedCached, "passed_cached");
         assert_snake_case_round_trip(WriteCheckOutcome::Failed, "failed");
     }
 

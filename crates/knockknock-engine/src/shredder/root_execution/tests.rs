@@ -2,7 +2,7 @@ use super::plan::{
     ChildName, DirHandle, FileShredRequest, FileShredResult, NodeHandle, NodeIdentity, NodeKind,
     RenamedNode,
 };
-use super::{execute_roots, OpenFileShredder, SecureTreeIo};
+use super::{execute_roots, OpenFileShredder, Removal, SecureTreeIo};
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::engine::OverwriteState;
 #[cfg(feature = "disposable-tests")]
@@ -15,7 +15,8 @@ use crate::shredder::progress::NoopProgressReporter;
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::{
     BatchRootResult, DeletionMethod, DeletionPolicy, ExecuteRootRequest, ExecuteRootsRequest,
-    ExecutionStage, MediaType, RootStatus, ShredResult, TargetKind, WriteCheck, WriteCheckOutcome,
+    FailureReason, FileOutcome, MediaType, ReasonCountDto, RecoverableReason, RootResultDto,
+    RootStatus, ShredResult, TargetKind, WriteCheck, WriteCheckOutcome,
 };
 #[cfg(feature = "disposable-tests")]
 use crate::shredder::{validate_open_handle_link_count, PolicyFileShredder};
@@ -36,21 +37,31 @@ struct FakeNode {
 #[derive(Default)]
 struct FakeEvents {
     calls: Vec<String>,
-    root_opens: usize,
     rename_calls: usize,
+    open_handles: HashSet<u64>,
+    most_open_handles: usize,
 }
+
+/// Parent directories opened by path get handles from here on.
+const FIRST_PARENT_HANDLE: u64 = 1_000_000;
 
 struct FakeIo {
     roots: HashMap<PathBuf, u64>,
     nodes: HashMap<u64, FakeNode>,
+    parents: Mutex<Vec<PathBuf>>,
     link_counts: HashMap<u64, u64>,
     regular_file_size: Option<u64>,
     fail_enumerate: HashSet<u64>,
     fail_open: HashSet<u64>,
+    blocked_removal: HashSet<u64>,
+    vanished: HashSet<u64>,
     fail_rename: bool,
     fail_rollback: bool,
     fail_unlink: bool,
     fail_sync: bool,
+    unstable_ids: bool,
+    unconfirmed: bool,
+    expectation: Option<RecoverableReason>,
     media_by_path: HashMap<PathBuf, MediaType>,
     classify_error: bool,
     classify_calls: Arc<AtomicUsize>,
@@ -64,14 +75,20 @@ impl FakeIo {
         Self {
             roots: HashMap::new(),
             nodes: HashMap::new(),
+            parents: Mutex::new(Vec::new()),
             link_counts: HashMap::new(),
             regular_file_size: None,
             fail_enumerate: HashSet::new(),
             fail_open: HashSet::new(),
+            blocked_removal: HashSet::new(),
+            vanished: HashSet::new(),
             fail_rename: false,
             fail_rollback: false,
             fail_unlink: false,
             fail_sync: false,
+            unstable_ids: false,
+            unconfirmed: false,
+            expectation: None,
             media_by_path: HashMap::new(),
             classify_error: false,
             classify_calls: Arc::new(AtomicUsize::new(0)),
@@ -82,14 +99,14 @@ impl FakeIo {
     }
 
     /// Cancel the operation when the `nth` occurrence of `event` is recorded
-    /// (counted from 1, after the current call's bookkeeping starts). Used to
-    /// inject stop-after-current-file cancellations at precise walk points.
+    /// (counted from 1).
     fn cancel_on_nth(mut self, event: &str, nth: usize, token: CancellationToken) -> Self {
         self.cancel_token = Some(token);
         self.cancel_on_nth_event = Some((event.to_string(), nth));
         self
     }
 
+    /// A selectable item at `path`.
     fn root(mut self, path: PathBuf, handle: u64, node: FakeNode) -> Self {
         self.roots.insert(path, handle);
         self.nodes.insert(handle, node);
@@ -107,8 +124,7 @@ impl FakeIo {
         self
     }
 
-    /// Byte length of the real temp file handed to the shredder (default 0 —
-    /// the vacuous zero-length path).
+    /// Byte length of the real temp file handed to the shredder (default 0).
     #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn regular_file_size(mut self, size: u64) -> Self {
         self.regular_file_size = Some(size);
@@ -121,14 +137,11 @@ impl FakeIo {
         self
     }
 
-    /// The fake classifier returns Err for every path (fail-closed tests).
     fn classify_error(mut self) -> Self {
         self.classify_error = true;
         self
     }
 
-    /// Classifier matching this FakeIo's media map; increments a shared
-    /// counter so tests can assert per-distinct-volume call counts (M7).
     fn classifier(&self) -> impl Fn(&Path) -> Result<MediaType, ShredError> {
         let classify_calls = Arc::clone(&self.classify_calls);
         let media = self.media_by_path.clone();
@@ -154,36 +167,54 @@ impl FakeIo {
         self
     }
 
-    /// `open_regular_for_shred` returns Err for the given node handle only,
-    /// so a single run can prove that one file's open failure does not stop
-    /// later files.
-    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn fail_open(mut self, handle: u64) -> Self {
         self.fail_open.insert(handle);
         self
     }
 
-    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
+    fn block_removal(mut self, handle: u64) -> Self {
+        self.blocked_removal.insert(handle);
+        self
+    }
+
+    /// The entry is listed but gone when it is inspected.
+    fn vanish(mut self, handle: u64) -> Self {
+        self.vanished.insert(handle);
+        self
+    }
+
     fn fail_rename(mut self) -> Self {
         self.fail_rename = true;
         self
     }
 
-    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn fail_unlink(mut self) -> Self {
         self.fail_unlink = true;
         self
     }
 
-    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn fail_rollback(mut self) -> Self {
         self.fail_rollback = true;
         self
     }
 
-    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn fail_sync(mut self) -> Self {
         self.fail_sync = true;
+        self
+    }
+
+    fn unstable_ids(mut self) -> Self {
+        self.unstable_ids = true;
+        self
+    }
+
+    fn unconfirmed_removal(mut self) -> Self {
+        self.unconfirmed = true;
+        self
+    }
+
+    fn expectation(mut self, reason: RecoverableReason) -> Self {
+        self.expectation = Some(reason);
         self
     }
 
@@ -210,17 +241,30 @@ impl FakeIo {
     fn events(&self) -> Arc<Mutex<FakeEvents>> {
         Arc::clone(&self.events)
     }
+
+    fn count(&self, event: &str) -> usize {
+        let events = self.events.lock().unwrap();
+        events.calls.iter().filter(|call| *call == event).count()
+    }
+
+    fn parent_path(&self, handle: u64) -> Option<PathBuf> {
+        let index = handle.checked_sub(FIRST_PARENT_HANDLE)?;
+        self.parents.lock().unwrap().get(index as usize).cloned()
+    }
+}
+
+fn not_found() -> ShredError {
+    ShredError::refused(FailureReason::NotFound, "no such fake entry")
 }
 
 impl SecureTreeIo for FakeIo {
-    fn open_root_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
-        self.events.lock().unwrap().root_opens += 1;
-        self.record(&format!("open_root:{}", path.display()));
-        self.roots
-            .get(path)
-            .copied()
-            .map(DirHandle::new)
-            .ok_or_else(|| ShredError::ValidationFailed("missing fake root".to_string()))
+    fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
+        self.record(&format!("open_dir:{}", path.display()));
+        let mut parents = self.parents.lock().unwrap();
+        parents.push(path.to_path_buf());
+        Ok(DirHandle::new(
+            FIRST_PARENT_HANDLE + parents.len() as u64 - 1,
+        ))
     }
 
     fn enumerate(&self, dir: &DirHandle) -> Result<Vec<ChildName>, ShredError> {
@@ -230,36 +274,48 @@ impl SecureTreeIo for FakeIo {
                 "injected unreadable directory".to_string(),
             ));
         }
-        self.nodes
-            .get(&dir.id())
-            .ok_or_else(|| ShredError::ValidationFailed("unknown fake directory".to_string()))
-            .map(|node| {
-                node.children
-                    .iter()
-                    .map(|(name, _)| ChildName::new(name.clone()))
-                    .collect()
-            })
+        self.get_node(&dir.as_node()).map(|node| {
+            node.children
+                .iter()
+                .map(|(name, _)| ChildName::new(name.clone()))
+                .collect()
+        })
     }
 
-    fn open_child_nofollow(
-        &self,
-        parent: &DirHandle,
-        name: &OsStr,
-    ) -> Result<NodeHandle, ShredError> {
-        self.record("open_child");
-        let node = self
-            .nodes
-            .get(&parent.id())
-            .ok_or_else(|| ShredError::ValidationFailed("unknown fake parent".to_string()))?;
-        node.children
-            .iter()
-            .find(|(child_name, _)| child_name == name)
-            .map(|(_, handle)| NodeHandle::new(*handle))
-            .ok_or_else(|| ShredError::ValidationFailed("unknown fake child".to_string()))
+    fn inspect(&self, parent: &DirHandle, name: &OsStr) -> Result<NodeHandle, ShredError> {
+        self.record("inspect");
+        let handle = match self.parent_path(parent.id()) {
+            Some(path) => self.roots.get(&path.join(name)).copied(),
+            None => self
+                .get_node(&parent.as_node())?
+                .children
+                .iter()
+                .find(|(child_name, _)| child_name == name)
+                .map(|(_, handle)| *handle),
+        }
+        .filter(|handle| !self.vanished.contains(handle))
+        .ok_or_else(not_found)?;
+        let mut events = self.events.lock().unwrap();
+        events.open_handles.insert(handle);
+        events.most_open_handles = events.most_open_handles.max(events.open_handles.len());
+        Ok(NodeHandle::new(handle))
+    }
+
+    fn open_directory(&self, node: &NodeHandle) -> Result<DirHandle, ShredError> {
+        Ok(node.as_dir())
     }
 
     fn identity(&self, node: &NodeHandle) -> Result<NodeIdentity, ShredError> {
         self.record("identity");
+        if let Some(path) = self.parent_path(node.id()) {
+            // A parent sits on the same volume as the items selected in it.
+            let mount_id = self
+                .roots
+                .iter()
+                .find(|(root, _)| root.parent() == Some(path.as_path()))
+                .map_or(1, |(_, handle)| self.nodes[handle].identity.mount_id());
+            return Ok(NodeIdentity::directory(u128::from(node.id()), mount_id));
+        }
         Ok(self.get_node(node)?.identity)
     }
 
@@ -268,14 +324,32 @@ impl SecureTreeIo for FakeIo {
         Ok(self.link_counts.get(&node.id()).copied().unwrap_or(1))
     }
 
+    fn check_removable(&self, _parent: &DirHandle, node: &NodeHandle) -> Result<(), ShredError> {
+        self.record("check_removable");
+        if self.blocked_removal.contains(&node.id()) {
+            return Err(ShredError::refused(
+                FailureReason::PermissionDenied,
+                "injected removal block",
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_stable_ids(&self, _dir: &DirHandle) -> Result<bool, ShredError> {
+        Ok(!self.unstable_ids)
+    }
+
+    fn volume_expectation(&self, _dir: &DirHandle) -> Option<RecoverableReason> {
+        self.expectation
+    }
+
     fn open_regular_for_shred(&self, node: &NodeHandle) -> Result<File, ShredError> {
         self.record("open_regular");
         if self.fail_open.contains(&node.id()) {
-            return Err(ShredError::IoError {
-                path: PathBuf::from("fake"),
-                kind: "injected".to_string(),
-                message: "injected open failure".to_string(),
-            });
+            return Err(ShredError::refused(
+                FailureReason::PermissionDenied,
+                "injected open failure",
+            ));
         }
         if self.get_node(node)?.kind != NodeKind::RegularFile {
             return Err(ShredError::ValidationFailed(
@@ -297,8 +371,8 @@ impl SecureTreeIo for FakeIo {
         _node: &NodeHandle,
         _new_name: &OsStr,
     ) -> Result<RenamedNode, ShredError> {
+        self.record("rename");
         let mut events = self.events.lock().unwrap();
-        events.calls.push("rename".to_string());
         events.rename_calls += 1;
         if self.fail_rename || (self.fail_rollback && events.rename_calls > 1) {
             return Err(ShredError::ValidationFailed(
@@ -308,19 +382,27 @@ impl SecureTreeIo for FakeIo {
         Ok(RenamedNode::new())
     }
 
-    fn unlink_leaf(&self, _parent: &DirHandle, _node: &NodeHandle) -> Result<(), ShredError> {
+    fn unlink_leaf(&self, _parent: &DirHandle, _node: &NodeHandle) -> Result<Removal, ShredError> {
         self.record("unlink");
         if self.fail_unlink {
             return Err(ShredError::ValidationFailed(
                 "injected deletion failure".to_string(),
             ));
         }
-        Ok(())
+        Ok(if self.unconfirmed {
+            Removal::Unconfirmed
+        } else {
+            Removal::Confirmed
+        })
     }
 
-    fn remove_empty_dir(&self, _parent: &DirHandle, _node: &NodeHandle) -> Result<(), ShredError> {
+    fn remove_empty_dir(
+        &self,
+        _parent: &DirHandle,
+        _node: &NodeHandle,
+    ) -> Result<Removal, ShredError> {
         self.record("remove_dir");
-        Ok(())
+        Ok(Removal::Confirmed)
     }
 
     fn sync_parent(&self, _parent: &DirHandle) -> Result<(), ShredError> {
@@ -332,10 +414,13 @@ impl SecureTreeIo for FakeIo {
         }
         Ok(())
     }
+
+    fn close(&self, node: &NodeHandle) {
+        self.events.lock().unwrap().open_handles.remove(&node.id());
+    }
 }
 
 /// Outcome a fake shredder reports for one file.
-#[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum FakeShredOutcome {
     /// Completed overwrite with a passed write check (clean removal).
@@ -356,6 +441,7 @@ enum FakeShredOutcome {
 struct FakeShredder {
     calls: Arc<Mutex<Vec<FileShredRequest>>>,
     outcomes: Mutex<VecDeque<FakeShredOutcome>>,
+    recoverable: Option<RecoverableReason>,
 }
 
 impl FakeShredder {
@@ -363,6 +449,7 @@ impl FakeShredder {
         Self {
             calls: Arc::new(Mutex::new(Vec::new())),
             outcomes: Mutex::new(VecDeque::new()),
+            recoverable: None,
         }
     }
 
@@ -373,9 +460,14 @@ impl FakeShredder {
         self
     }
 
-    #[cfg_attr(not(feature = "disposable-tests"), allow(dead_code))]
     fn outcomes(self, outcomes: Vec<FakeShredOutcome>) -> Self {
         self.outcomes.lock().unwrap().extend(outcomes);
+        self
+    }
+
+    /// Why every file's storage cannot be overwritten in place.
+    fn storage(mut self, reason: RecoverableReason) -> Self {
+        self.recoverable = Some(reason);
         self
     }
 
@@ -403,12 +495,14 @@ impl OpenFileShredder for FakeShredder {
                 write_check_status: WriteCheckOutcome::Passed,
                 bytes_shredded: 7,
                 issues: Vec::new(),
+                recoverable: self.recoverable,
             }),
             FakeShredOutcome::CompletedCheckFailed => Ok(FileShredResult {
                 overwrite_state: OverwriteState::Completed,
                 write_check_status: WriteCheckOutcome::Failed,
                 bytes_shredded: 7,
                 issues: vec![ShredError::WriteCheckFailed { path }],
+                recoverable: self.recoverable,
             }),
             FakeShredOutcome::PartialPostWriteError => Ok(FileShredResult {
                 overwrite_state: OverwriteState::Partial,
@@ -419,12 +513,14 @@ impl OpenFileShredder for FakeShredder {
                     kind: "injected_post_write".to_string(),
                     message: "injected post-write failure".to_string(),
                 }],
+                recoverable: self.recoverable,
             }),
             FakeShredOutcome::CompletedNoCheck => Ok(FileShredResult {
                 overwrite_state: OverwriteState::Completed,
                 write_check_status: WriteCheckOutcome::NotRun,
                 bytes_shredded: 0,
                 issues: Vec::new(),
+                recoverable: self.recoverable,
             }),
             FakeShredOutcome::NotStarted => Err(ShredError::ValidationFailed(
                 "injected child failure".to_string(),
@@ -527,7 +623,6 @@ fn run(
     let progress = NoopProgressReporter;
     let directory = tempfile::tempdir().expect("temporary directory");
     let journal = JournalStore::at(directory.path().join("journal.json"));
-    // Default policy is Automatic, which never classifies (M7).
     let classify = |_path: &Path| -> Result<MediaType, ShredError> { Ok(MediaType::Unknown) };
     run_full(
         request,
@@ -567,305 +662,47 @@ fn run_legacy(
     )
 }
 
-#[test]
-fn journal_write_failure_prevents_root_rename() {
-    let root = home_child("task8-journal-write-failure");
-    let io = FakeIo::new()
-        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
-        .add_node(2, regular(2));
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::with_io(
-        directory.path().join("journal.json"),
-        Arc::new(FailingJournalIo::write()),
-    );
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("write-failure", &root, TargetKind::Directory)],
-        },
-        &io,
-        &shredder,
-        &journal,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert!(!io
-        .events()
-        .lock()
-        .unwrap()
-        .calls
-        .iter()
-        .any(|call| call == "rename"));
-    assert!(result.roots[0]
-        .errors
-        .iter()
-        .any(|error| error.stage == ExecutionStage::Journal));
+fn run_with_journal(
+    request: ExecuteRootsRequest,
+    io: &dyn SecureTreeIo,
+    shredder: &dyn OpenFileShredder,
+    journal: &JournalStore,
+) -> BatchRootResult {
+    let progress = NoopProgressReporter;
+    let classify = |_path: &Path| -> Result<MediaType, ShredError> { Ok(MediaType::Unknown) };
+    run_full(
+        request,
+        DeletionPolicy::default(),
+        io,
+        shredder,
+        journal,
+        &progress,
+        &CancellationToken::new(),
+        &classify,
+    )
 }
 
-#[test]
-fn journal_sync_failure_prevents_root_rename() {
-    let root = home_child("task8-journal-sync-failure");
-    let io = FakeIo::new()
-        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
-        .add_node(2, regular(2));
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::with_io(
-        directory.path().join("journal.json"),
-        Arc::new(FailingJournalIo::sync()),
-    );
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("sync-failure", &root, TargetKind::Directory)],
-        },
-        &io,
-        &shredder,
-        &journal,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert!(!io
-        .events()
-        .lock()
-        .unwrap()
-        .calls
-        .iter()
-        .any(|call| call == "rename"));
+/// Classifier for tests that do not care about the media type.
+fn automatic_classifier() -> impl Fn(&Path) -> Result<MediaType, ShredError> {
+    |_path: &Path| Ok(MediaType::Unknown)
 }
 
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn executes_file_root_using_its_containing_directory() {
-    crate::test_support::require_disposable();
-    let parent = home_child("task8-file-root-parent");
-    let root = parent.join("file");
-    let io = FakeIo::new()
-        .root(parent.clone(), 1, directory(1, vec![]))
-        .root(root.clone(), 2, regular(2));
-    let shredder = FakeShredder::new();
-
-    let result = run(
-        ExecuteRootsRequest {
-            roots: vec![root_request("file-root", &root, TargetKind::File)],
-        },
-        &io,
-        &shredder,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Destroyed);
-    assert!(result.roots[0].root_removed);
-    assert_eq!(result.roots[0].files_destroyed, 1);
-
-    let events = io.events();
-    let events = events.lock().unwrap();
-    let first_mutation = events
-        .calls
-        .iter()
-        .position(|call| call == "open_regular")
-        .expect("file mutation must open the regular file");
-    assert!(events.calls[..first_mutation]
-        .iter()
-        .any(|call| call == &format!("open_root:{}", parent.display())));
-    assert!(
-        events.calls[..first_mutation]
-            .iter()
-            .filter(|call| call.starts_with("open_root:"))
-            .count()
-            >= 2
-    );
-    assert!(events.calls[first_mutation..]
-        .iter()
-        .all(|call| !call.starts_with("open_root:")));
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn rename_failure_retains_identity_bound_journal_record() {
-    crate::test_support::require_disposable();
-    let root = home_child("task8-rename-failure");
-    let io = FakeIo::new()
-        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
-        .add_node(2, regular(2))
-        .fail_rename();
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("rename-failure", &root, TargetKind::Directory)],
-        },
-        &io,
-        &shredder,
-        &journal,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert!(!journal.read().expect("journal read").is_empty());
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn parent_sync_failure_rolls_back_without_deleting() {
-    crate::test_support::require_disposable();
-    let root = home_child("task8-sync-failure");
-    let io = FakeIo::new()
-        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
-        .add_node(2, regular(2))
-        .fail_sync();
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("sync-failure", &root, TargetKind::Directory)],
-        },
-        &io,
-        &shredder,
-        &journal,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert!(!io
-        .events()
-        .lock()
-        .unwrap()
-        .calls
-        .iter()
-        .any(|call| call == "unlink"));
-    assert!(!journal.read().expect("journal read").is_empty());
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn deletion_failure_rolls_back_and_retains_journal_record() {
-    crate::test_support::require_disposable();
-    let root = home_child("task8-delete-failure");
-    let io = FakeIo::new()
-        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
-        .add_node(2, regular(2))
-        .fail_unlink();
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("delete-failure", &root, TargetKind::Directory)],
-        },
-        &io,
-        &shredder,
-        &journal,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert!(!result.roots[0].root_removed);
-    assert_eq!(io.events().lock().unwrap().rename_calls, 2);
-    assert!(!journal.read().expect("journal read").is_empty());
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn rollback_failure_is_reported_and_never_widens_scope() {
-    crate::test_support::require_disposable();
-    let root = home_child("task8-rollback-failure");
-    let io = FakeIo::new()
-        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
-        .add_node(2, regular(2))
-        .fail_unlink()
-        .fail_rollback();
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request(
-                "rollback-failure",
-                &root,
-                TargetKind::Directory,
-            )],
-        },
-        &io,
-        &shredder,
-        &journal,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert!(result.roots[0]
-        .errors
-        .iter()
-        .any(|error| error.message.contains("rollback to original name failed")));
-    assert!(!result.roots[0].root_removed);
-    assert!(!journal.read().expect("journal read").is_empty());
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn recovery_identity_mismatch_retains_record_and_target() {
-    crate::test_support::require_disposable();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let target = directory.path().join(".knockknock-generated");
-    std::fs::write(&target, b"preserve").expect("target write");
-    let store = JournalStore::at(directory.path().join("journal.json"));
-    let entry = JournalEntry::identity_bound(
-        directory.path().to_path_buf(),
-        JournalNodeIdentity::new(0, 0),
-        ".knockknock-generated",
-        JournalNodeIdentity::new(0, 0),
-        JournalNodeKind::RegularFile,
-    );
-    store.append(entry).expect("journal append");
-
-    let error = store.recover().expect_err("identity mismatch must fail");
-
-    assert!(matches!(error, JournalError::IdentityMismatch { .. }));
-    assert!(target.exists());
-    assert!(!store.read().expect("journal read").is_empty());
-}
-
-#[test]
-fn journal_clear_failure_after_delete_is_reported_and_retained() {
-    let root = home_child("task8-journal-clear-failure");
-    let io = FakeIo::new()
-        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
-        .add_node(2, regular(2));
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let state = Arc::new(Mutex::new(ClearFailState {
-        fail_sync_at: Some(4),
-        ..ClearFailState::default()
-    }));
-    let journal = JournalStore::with_io(
-        directory.path().join("journal.json"),
-        Arc::new(ClearFailJournalIo {
-            state: Arc::clone(&state),
-        }),
-    );
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request(
-                "journal-clear-failure",
-                &root,
-                TargetKind::Directory,
-            )],
-        },
-        &io,
-        &shredder,
-        &journal,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert_eq!(result.roots[0].files_destroyed, 1);
-    assert!(result.roots[0]
-        .errors
-        .iter()
-        .any(|error| error.stage == ExecutionStage::Journal));
-    assert!(!journal.read().expect("journal read").is_empty());
+/// Test harness wrapper over `execute_roots`; grew with the M7
+/// `classify_media` callback.
+#[allow(clippy::too_many_arguments)]
+fn run_full(
+    request: ExecuteRootsRequest,
+    policy: DeletionPolicy,
+    io: &dyn SecureTreeIo,
+    shredder: &dyn OpenFileShredder,
+    journal: &JournalStore,
+    progress: &dyn ProgressReporter,
+    cancel: &CancellationToken,
+    classify: &dyn Fn(&Path) -> Result<MediaType, ShredError>,
+) -> BatchRootResult {
+    execute_roots(
+        request, policy, io, shredder, journal, progress, cancel, classify,
+    )
 }
 
 struct FailingJournalIo {
@@ -1049,7 +886,16 @@ struct RecordingProgress {
     progress_events: Mutex<Vec<(u64, u64)>>,
     /// (path, bytes_written, passes_completed, total_passes)
     file_completes: Mutex<Vec<(PathBuf, u64, u32, u32)>>,
+    results: Mutex<Vec<FileResult>>,
+    warnings: Mutex<Vec<String>>,
 }
+
+type FileResult = (
+    PathBuf,
+    FileOutcome,
+    Option<RecoverableReason>,
+    Option<FailureReason>,
+);
 
 impl ProgressReporter for RecordingProgress {
     fn on_file_start(&self, _path: &Path, file_size: u64) {
@@ -1085,307 +931,344 @@ impl ProgressReporter for RecordingProgress {
 
     fn on_error(&self, _path: &Path, _error: &ShredError) {}
 
-    fn on_warning(&self, _path: &Path, _message: &str) {}
+    fn on_warning(&self, _path: &Path, message: &str) {
+        self.warnings.lock().unwrap().push(message.to_string());
+    }
+
+    fn on_file_result(
+        &self,
+        path: &Path,
+        outcome: FileOutcome,
+        recoverable: Option<RecoverableReason>,
+        failure: Option<FailureReason>,
+    ) {
+        self.results
+            .lock()
+            .unwrap()
+            .push((path.to_path_buf(), outcome, recoverable, failure));
+    }
 }
 
-fn run_with_journal(
+fn link(identity: u128) -> FakeNode {
+    FakeNode {
+        identity: NodeIdentity::link(identity, 1),
+        kind: NodeKind::Link,
+        children: Vec::new(),
+    }
+}
+
+fn request(roots: &[(&Path, TargetKind)]) -> ExecuteRootsRequest {
+    ExecuteRootsRequest {
+        roots: roots
+            .iter()
+            .enumerate()
+            .map(|(index, (path, kind))| root_request(&format!("root-{index}"), path, *kind))
+            .collect(),
+    }
+}
+
+/// Run with a recording reporter, an in-memory journal and a live cancel token.
+fn run_recorded(
     request: ExecuteRootsRequest,
-    io: &dyn SecureTreeIo,
-    shredder: &dyn OpenFileShredder,
-    journal: &JournalStore,
-) -> BatchRootResult {
-    let progress = NoopProgressReporter;
-    // Default policy is Automatic, which never classifies (M7).
-    let classify = |_path: &Path| -> Result<MediaType, ShredError> { Ok(MediaType::Unknown) };
-    run_full(
+    io: &FakeIo,
+    shredder: &FakeShredder,
+    cancel: &CancellationToken,
+) -> (BatchRootResult, RecordingProgress, RecordingJournalIo) {
+    let progress = RecordingProgress::default();
+    let journal_io = RecordingJournalIo::new();
+    let journal = JournalStore::with_io(
+        PathBuf::from("journal.json"),
+        Arc::new(RecordingJournalIo {
+            state: Arc::clone(&journal_io.state),
+        }),
+    );
+    let result = run_full(
         request,
         DeletionPolicy::default(),
         io,
         shredder,
-        journal,
+        &journal,
         &progress,
-        &CancellationToken::new(),
-        &classify,
-    )
+        cancel,
+        &automatic_classifier(),
+    );
+    (result, progress, journal_io)
 }
 
-/// Classifier for Automatic-policy tests: never invoked (M7 — Automatic
-/// performs zero media classification).
-fn automatic_classifier() -> impl Fn(&Path) -> Result<MediaType, ShredError> {
-    |_path: &Path| Ok(MediaType::Unknown)
+fn reasons(root: &RootResultDto) -> Vec<(RecoverableReason, u64)> {
+    root.recoverable_reasons
+        .iter()
+        .map(|&ReasonCountDto { reason, count }| (reason, count))
+        .collect()
 }
 
-/// Test harness wrapper over `execute_roots`; grew with the M7
-/// `classify_media` callback.
-#[allow(clippy::too_many_arguments)]
-fn run_full(
-    request: ExecuteRootsRequest,
-    policy: DeletionPolicy,
-    io: &dyn SecureTreeIo,
-    shredder: &dyn OpenFileShredder,
-    journal: &JournalStore,
-    progress: &dyn ProgressReporter,
-    cancel: &CancellationToken,
-    classify: &dyn Fn(&Path) -> Result<MediaType, ShredError>,
-) -> BatchRootResult {
-    execute_roots(
-        request, policy, io, shredder, journal, progress, cancel, classify,
-    )
+fn failed(root: &RootResultDto) -> Vec<(PathBuf, FailureReason, bool)> {
+    root.failures
+        .iter()
+        .map(|failure| {
+            (
+                PathBuf::from(&failure.path),
+                failure.reason,
+                failure.content_overwritten,
+            )
+        })
+        .collect()
 }
 
 #[test]
 fn rejects_unsafe_roots_before_opening_or_mutation() {
     let io = FakeIo::new();
     let shredder = FakeShredder::new();
-    let roots = [
-        root_request("relative", Path::new("relative"), TargetKind::Directory),
-        root_request("filesystem", Path::new("/"), TargetKind::Directory),
-        root_request(
-            "home",
-            &std::env::home_dir().unwrap(),
-            TargetKind::Directory,
-        ),
-        root_request(
-            "outside",
-            Path::new("/definitely/outside/home"),
-            TargetKind::Directory,
-        ),
-    ];
+    let home = std::env::home_dir().unwrap();
 
     let result = run(
-        ExecuteRootsRequest {
-            roots: roots.to_vec(),
-        },
+        request(&[
+            (Path::new("relative"), TargetKind::Directory),
+            (Path::new("/"), TargetKind::Directory),
+            (&home, TargetKind::Directory),
+            (Path::new("/definitely/outside/home"), TargetKind::Directory),
+        ]),
         &io,
         &shredder,
     );
 
-    assert_eq!(result.roots.len(), roots.len());
     assert!(result
         .roots
         .iter()
-        .all(|root| root.status == RootStatus::Failed));
-    assert_eq!(io.events().lock().unwrap().root_opens, 0);
-    assert!(shredder.calls.lock().unwrap().is_empty());
+        .all(|root| root.status == RootStatus::Failed && root.failures.len() == 1));
+    assert_eq!(
+        result.roots[2].failures[0].reason,
+        FailureReason::ProtectedHome
+    );
+    assert!(io.events().lock().unwrap().calls.is_empty());
 }
 
 #[test]
-fn completes_batch_preflight_before_any_mutation() {
-    let first = home_child("task7-first");
-    let second = home_child("task7-second");
+fn one_failing_root_does_not_stop_the_others() {
+    let missing = home_child("walk-missing");
+    let unreadable = home_child("walk-unreadable");
+    let good = home_child("walk-good");
     let io = FakeIo::new()
-        .root(first.clone(), 1, directory(1, vec![(2, "file")]))
-        .add_node(2, regular(2))
-        .root(second.clone(), 3, directory(3, vec![]))
-        .fail_directory(3);
+        .root(unreadable.clone(), 3, directory(3, vec![]))
+        .fail_directory(3)
+        .root(good.clone(), 1, directory(1, vec![(2, "file")]))
+        .add_node(2, regular(2));
     let shredder = FakeShredder::new();
 
     let result = run(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("first", &first, TargetKind::Directory),
-                root_request("second", &second, TargetKind::Directory),
-            ],
-        },
+        request(&[
+            (&missing, TargetKind::Directory),
+            (&unreadable, TargetKind::Directory),
+            (&good, TargetKind::Directory),
+        ]),
         &io,
         &shredder,
     );
 
-    assert!(result
-        .roots
-        .iter()
-        .any(|root| root.status == RootStatus::Failed));
-    assert!(shredder.calls.lock().unwrap().is_empty());
-    assert!(io
-        .events()
-        .lock()
-        .unwrap()
-        .calls
-        .iter()
-        .all(|call| call != "rename" && call != "unlink" && call != "remove_dir"));
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(missing, FailureReason::NotFound, false)]
+    );
+    assert_eq!(result.roots[1].status, RootStatus::Failed);
+    assert_eq!(result.roots[2].status, RootStatus::Overwritten);
+    assert!(result.roots[2].root_removed);
+    assert_eq!(result.roots[2].files_overwritten, 1);
+    assert_eq!(result.roots[2].directories_removed, 1);
+    assert!(!result.run_id.is_empty());
 }
 
-#[cfg(feature = "disposable-tests")]
 #[test]
-fn discovered_links_are_unlink_only() {
-    crate::test_support::require_disposable();
-    let root = home_child("task7-links");
+fn mixed_batch_deletes_everything_deletable_and_lists_the_rest() {
+    let root = home_child("walk-mixed");
     let io = FakeIo::new()
         .root(
             root.clone(),
             1,
-            directory(1, vec![(2, "link"), (3, "file")]),
+            directory(
+                1,
+                vec![
+                    (2, "normal"),
+                    (3, "gone"),
+                    (4, "read-only"),
+                    (5, "linked"),
+                    (6, "blocked"),
+                    (7, "pipe"),
+                    (8, "mounted"),
+                    (9, "shortcut"),
+                    (10, "last"),
+                ],
+            ),
         )
+        .add_node(2, regular(2))
+        .add_node(3, regular(3))
+        .vanish(3)
+        .add_node(4, regular(4))
+        .fail_open(4)
+        .add_node(5, regular(5))
+        .link_count(5, 2)
+        .add_node(6, regular(6))
+        .block_removal(6)
         .add_node(
-            2,
+            7,
             FakeNode {
-                identity: NodeIdentity::link(2, 1),
-                kind: NodeKind::Link,
+                identity: NodeIdentity::special(7, 1),
+                kind: NodeKind::Special,
                 children: Vec::new(),
             },
         )
+        .add_node(8, directory_on(8, 2, vec![]))
+        .add_node(9, link(9))
+        .add_node(10, regular(10));
+    let shredder = FakeShredder::new();
+
+    let (result, progress, _) = run_recorded(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &shredder,
+        &CancellationToken::new(),
+    );
+
+    let result = &result.roots[0];
+    assert_eq!(result.status, RootStatus::Failed);
+    assert!(!result.root_removed);
+    assert_eq!(result.files_overwritten, 2);
+    assert_eq!(result.links_removed, 1);
+    assert_eq!(result.files_failed, 3);
+    assert_eq!(
+        failed(result),
+        vec![
+            (root.join("gone"), FailureReason::NotFound, false),
+            (
+                root.join("read-only"),
+                FailureReason::PermissionDenied,
+                false
+            ),
+            (root.join("linked"), FailureReason::HardLink, false),
+            (root.join("blocked"), FailureReason::PermissionDenied, false),
+            (root.join("pipe"), FailureReason::SpecialFile, false),
+            (root.join("mounted"), FailureReason::OtherMount, false),
+        ]
+    );
+    // The blocked file is refused before it is opened for writing, and the
+    // folder with leftovers is neither removed nor listed itself.
+    assert_eq!(io.count("open_regular"), 3);
+    assert_eq!(io.count("remove_dir"), 0);
+    assert_eq!(progress.results.lock().unwrap().len(), 5);
+}
+
+#[test]
+fn a_vanished_file_does_not_keep_its_folder() {
+    let root = home_child("walk-vanished");
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory(1, vec![(2, "gone"), (3, "file")]),
+        )
+        .add_node(2, regular(2))
+        .vanish(2)
+        .add_node(3, regular(3));
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert!(result.roots[0].root_removed);
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(root.join("gone"), FailureReason::NotFound, false)]
+    );
+}
+
+#[test]
+fn nested_roots_run_descendants_first_and_report_in_request_order() {
+    let outer = home_child("walk-outer");
+    let inner = outer.join("inner");
+    let io = FakeIo::new()
+        .root(
+            outer.clone(),
+            1,
+            directory(1, vec![(2, "inner"), (3, "file")]),
+        )
+        .root(inner.clone(), 2, regular(2))
+        // The nested root is left behind, as if its removal had failed.
+        .block_removal(2)
         .add_node(3, regular(3));
     let shredder = FakeShredder::new();
 
     let result = run(
-        ExecuteRootsRequest {
-            roots: vec![root_request("links", &root, TargetKind::Directory)],
-        },
+        request(&[(&outer, TargetKind::Directory), (&inner, TargetKind::File)]),
         &io,
         &shredder,
     );
 
-    assert_eq!(result.roots[0].status, RootStatus::Destroyed);
-    assert_eq!(shredder.calls.lock().unwrap().len(), 1);
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert_eq!(
-        events.calls.iter().filter(|call| *call == "unlink").count(),
-        2
-    );
-    assert_eq!(
-        events
-            .calls
-            .iter()
-            .filter(|call| *call == "open_regular")
-            .count(),
-        1
-    );
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn child_failure_reports_issue_and_later_roots_still_process() {
-    crate::test_support::require_disposable();
-    let first = home_child("task7-failing");
-    let second = home_child("task7-later");
-    let io = FakeIo::new()
-        .root(first.clone(), 1, directory(1, vec![(2, "file")]))
-        .add_node(2, regular(2))
-        .root(second.clone(), 3, directory(3, vec![(4, "file")]))
-        .add_node(4, regular(4));
-    let shredder = FakeShredder::new().outcome(FakeShredOutcome::NotStarted);
-
-    let result = run(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("failing", &first, TargetKind::Directory),
-                root_request("later", &second, TargetKind::Directory),
-            ],
-        },
-        &io,
-        &shredder,
-    );
-
-    // Per-file outcome issues never stop the batch (ora-2 amendment 2): the
-    // first root reports the intact-target issue, and the later root is
-    // still processed to completion.
+    assert_eq!(result.roots[0].target_id, "root-0");
+    // The ancestor skips the handled root, takes over its status and adds no
+    // failure of its own.
     assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert_eq!(result.roots[1].status, RootStatus::Destroyed);
-    assert!(result.roots[1].root_removed);
-    assert!(result.roots[0]
-        .errors
+    assert!(result.roots[0].failures.is_empty());
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(result.roots[0].files_overwritten, 1);
+    assert_eq!(result.roots[1].status, RootStatus::Failed);
+    let shredded: Vec<PathBuf> = shredder
+        .calls
+        .lock()
+        .unwrap()
         .iter()
-        .any(|error| error.message.contains("injected child failure")));
-    assert!(result.roots[0]
-        .errors
-        .iter()
-        .all(|error| error.stage == ExecutionStage::Overwrite));
-    assert!(result.roots[0]
-        .errors
-        .iter()
-        .all(|error| !error.message.contains("irreversible partial destruction")));
-    let events = io.events();
-    let events = events.lock().unwrap();
-    // The intact target is never renamed or unlinked; only the second root's
-    // file goes through the cleanup lifecycle. The walk continued, so the
-    // second root's file was opened and destroyed.
-    assert_eq!(
-        events.calls.iter().filter(|call| *call == "rename").count(),
-        1
-    );
-    assert_eq!(
-        events.calls.iter().filter(|call| *call == "unlink").count(),
-        1
-    );
-    assert_eq!(
-        events
-            .calls
-            .iter()
-            .filter(|call| *call == "open_regular")
-            .count(),
-        2
-    );
+        .map(|call| call.diagnostic_path().to_path_buf())
+        .collect();
+    assert_eq!(shredded, vec![outer.join("file")]);
+    assert_eq!(io.count("check_removable"), 2);
 }
 
 #[test]
-fn rejects_parent_child_root_overlap_before_mutation() {
-    let parent = home_child("task7-parent");
-    let child = parent.join("child");
+fn an_ancestor_takes_over_a_nested_root_that_is_gone() {
+    let outer = home_child("walk-outer-gone");
+    let inner = outer.join("inner");
     let io = FakeIo::new()
-        .root(parent.clone(), 1, directory(1, vec![]))
-        .root(child.clone(), 2, regular(2));
-    let shredder = FakeShredder::new();
+        .root(outer.clone(), 1, directory(1, vec![]))
+        .root(inner.clone(), 2, regular(2));
+    let shredder = FakeShredder::new().outcome(FakeShredOutcome::PartialPostWriteError);
 
     let result = run(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("parent", &parent, TargetKind::Directory),
-                root_request("child", &child, TargetKind::File),
-            ],
-        },
+        request(&[(&outer, TargetKind::Directory), (&inner, TargetKind::File)]),
         &io,
         &shredder,
     );
 
-    assert_eq!(result.roots[1].status, RootStatus::Failed);
-    assert!(shredder.calls.lock().unwrap().is_empty());
-    assert!(!io
-        .events()
-        .lock()
-        .unwrap()
-        .calls
-        .iter()
-        .any(|call| call == "rename" || call == "unlink" || call == "remove_dir"));
+    assert!(result.roots[0].root_removed);
+    assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
 }
 
 #[test]
-fn rejects_duplicate_node_identities_before_mutation() {
-    let first = home_child("task7-duplicate-first");
-    let second = home_child("task7-duplicate-second");
-    let io = FakeIo::new()
-        .root(first.clone(), 1, regular(42))
-        .root(second.clone(), 2, regular(42));
+fn the_same_path_twice_is_a_duplicate_target() {
+    let root = home_child("walk-twice");
+    let io = FakeIo::new().root(root.clone(), 1, regular(1));
     let shredder = FakeShredder::new();
 
     let result = run(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("first", &first, TargetKind::File),
-                root_request("second", &second, TargetKind::File),
-            ],
-        },
+        request(&[(&root, TargetKind::File), (&root, TargetKind::File)]),
         &io,
         &shredder,
     );
 
-    assert_eq!(result.roots[1].status, RootStatus::Failed);
-    assert!(shredder.calls.lock().unwrap().is_empty());
-    assert!(!io
-        .events()
-        .lock()
-        .unwrap()
-        .calls
-        .iter()
-        .any(|call| call == "rename" || call == "unlink"));
+    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
+    assert_eq!(
+        failed(&result.roots[1]),
+        vec![(root, FailureReason::DuplicateTarget, false)]
+    );
+    assert_eq!(shredder.calls.lock().unwrap().len(), 1);
 }
 
 #[test]
-fn rejects_special_files_mount_crossings_and_depth_overflow() {
-    let special = home_child("task7-special");
-    let mount = home_child("task7-mount");
-    let deep = home_child("task7-deep");
-    let mut io = FakeIo::new()
+fn root_kinds_that_cannot_be_deleted_fail_with_their_reason() {
+    let special = home_child("walk-special-root");
+    let linked = home_child("walk-link-root");
+    let mismatch = home_child("walk-mismatch-root");
+    let mounted = home_child("walk-mounted-root");
+    let io = FakeIo::new()
         .root(
             special.clone(),
             1,
@@ -1395,43 +1278,642 @@ fn rejects_special_files_mount_crossings_and_depth_overflow() {
                 children: Vec::new(),
             },
         )
-        .root(mount.clone(), 100, directory(100, vec![(101, "mounted")]))
-        .add_node(
-            101,
-            FakeNode {
-                identity: NodeIdentity::directory(101, 2),
-                kind: NodeKind::Directory,
-                children: Vec::new(),
-            },
+        .root(linked.clone(), 2, link(2))
+        .root(mismatch.clone(), 3, regular(3));
+    // A root on another volume than its parent is a mount point.
+    let io = io
+        .root(mounted.clone(), 4, directory_on(4, 2, vec![]))
+        .add_node(4, directory_on(4, 2, vec![]));
+
+    let result = run(
+        request(&[
+            (&special, TargetKind::UnknownLegacy),
+            (&linked, TargetKind::UnknownLegacy),
+            (&mismatch, TargetKind::Directory),
+        ]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    let found: Vec<FailureReason> = result
+        .roots
+        .iter()
+        .map(|root| root.failures[0].reason)
+        .collect();
+    assert_eq!(
+        found,
+        vec![
+            FailureReason::SpecialFile,
+            FailureReason::Link,
+            FailureReason::KindMismatch,
+        ]
+    );
+    assert_eq!(io.count("unlink"), 0);
+}
+
+#[test]
+fn folders_deeper_than_the_limit_fail_and_their_siblings_are_deleted() {
+    let root = home_child("walk-deep");
+    let mut io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory(1, vec![(2, "level"), (100, "file")]),
         )
-        .root(deep.clone(), 200, directory(200, vec![(201, "level")]))
-        .add_node(201, directory(201, vec![(202, "level")]));
-    for handle in 202..=251 {
+        .add_node(100, regular(100));
+    // Handle n + 1 sits at depth n.
+    for handle in 2..=52 {
         io = io.add_node(
             handle,
-            directory(handle as u128, vec![(handle + 1, "level")]),
+            directory(u128::from(handle), vec![(handle + 1, "level")]),
         );
     }
-    io = io.add_node(252, regular(252));
+    io = io.add_node(53, regular(53));
 
-    let shredder = FakeShredder::new();
     let result = run(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("special", &special, TargetKind::UnknownLegacy),
-                root_request("mount", &mount, TargetKind::Directory),
-                root_request("deep", &deep, TargetKind::Directory),
-            ],
-        },
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    let result = &result.roots[0];
+    assert_eq!(result.failures.len(), 1);
+    assert_eq!(result.failures[0].reason, FailureReason::TooDeep);
+    let too_deep = (0..50).fold(root.clone(), |path, _| path.join("level"));
+    assert_eq!(PathBuf::from(&result.failures[0].path), too_deep);
+    assert_eq!(result.files_overwritten, 1);
+    assert_eq!(result.directories_removed, 0);
+}
+
+#[test]
+fn only_as_many_handles_as_the_current_path_are_open() {
+    let root = home_child("walk-many");
+    let children: Vec<(u64, String)> = (10..1110).map(|n| (n, format!("file-{n}"))).collect();
+    let mut io = FakeIo::new().root(
+        root.clone(),
+        1,
+        directory(
+            1,
+            children
+                .iter()
+                .map(|(handle, name)| (*handle, name.as_str()))
+                .collect(),
+        ),
+    );
+    for (handle, _) in &children {
+        io = io.add_node(*handle, regular(u128::from(*handle)));
+    }
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert_eq!(result.roots[0].files_overwritten, 1100);
+    let events = io.events();
+    let events = events.lock().unwrap();
+    assert_eq!(events.most_open_handles, 2, "the folder and one file");
+    assert!(events.open_handles.is_empty());
+}
+
+#[test]
+fn consecutive_file_roots_share_one_opened_parent() {
+    let parent = home_child("walk-shared-parent");
+    let (first, second) = (parent.join("a"), parent.join("b"));
+    let io = FakeIo::new()
+        .root(first.clone(), 1, regular(1))
+        .root(second.clone(), 2, regular(2));
+
+    let result = run(
+        request(&[(&first, TargetKind::File), (&second, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert!(result.roots.iter().all(|root| root.root_removed));
+    assert_eq!(io.count(&format!("open_dir:{}", parent.display())), 1);
+}
+
+/// Two files in a folder root, then a second root.
+fn two_roots(name: &str) -> (FakeIo, ExecuteRootsRequest) {
+    let first = home_child(name);
+    let second = home_child(&format!("{name}-later"));
+    let io = FakeIo::new()
+        .root(first.clone(), 1, directory(1, vec![(2, "a"), (3, "b")]))
+        .add_node(2, regular(2))
+        .add_node(3, regular(3))
+        .root(second.clone(), 4, regular(4));
+    let request = request(&[(&first, TargetKind::Directory), (&second, TargetKind::File)]);
+    (io, request)
+}
+
+fn assert_every_file_failed_after_overwriting(result: &BatchRootResult) {
+    for root in &result.roots {
+        assert_eq!(root.status, RootStatus::Failed);
+        assert!(!root.root_removed);
+        assert!(root
+            .failures
+            .iter()
+            .all(|failure| failure.content_overwritten));
+    }
+    assert_eq!(result.roots[0].files_failed, 2);
+    assert_eq!(result.roots[1].files_failed, 1);
+}
+
+#[test]
+fn a_failed_rename_leaves_later_files_and_roots_processed() {
+    let (io, request) = two_roots("walk-rename");
+    let io = io.fail_rename();
+
+    let result = run(request, &io, &FakeShredder::new());
+
+    assert_every_file_failed_after_overwriting(&result);
+    assert_eq!(io.count("rename"), 3);
+    assert_eq!(io.count("unlink"), 0);
+}
+
+#[test]
+fn a_failed_delete_restores_the_name_and_goes_on() {
+    let (io, request) = two_roots("walk-unlink");
+    let io = io.fail_unlink();
+
+    let (result, _, journal) = run_recorded(
+        request,
+        &io,
+        &FakeShredder::new(),
+        &CancellationToken::new(),
+    );
+
+    assert_every_file_failed_after_overwriting(&result);
+    assert_eq!(io.count("unlink"), 3);
+    assert_eq!(io.count("rename"), 6, "three renames and three rollbacks");
+    assert!(journal.state.lock().unwrap().current.is_some());
+}
+
+#[test]
+fn a_failed_rollback_is_reported() {
+    let (io, request) = two_roots("walk-rollback");
+    let io = io.fail_unlink().fail_rollback();
+
+    let result = run(request, &io, &FakeShredder::new());
+
+    assert!(result.roots[0].failures[0]
+        .detail
+        .contains("rollback to original name failed"));
+}
+
+#[test]
+fn a_failed_rename_sync_keeps_the_file_and_goes_on() {
+    let (io, request) = two_roots("walk-sync");
+    let io = io.fail_sync();
+
+    let result = run(request, &io, &FakeShredder::new());
+
+    assert_every_file_failed_after_overwriting(&result);
+    assert_eq!(io.count("unlink"), 0);
+}
+
+#[test]
+fn a_journal_that_cannot_be_written_stops_the_rename_and_not_the_batch() {
+    for journal_io in [FailingJournalIo::write(), FailingJournalIo::sync()] {
+        let (io, request) = two_roots("walk-journal");
+        let journal = JournalStore::with_io(PathBuf::from("journal.json"), Arc::new(journal_io));
+
+        let result = run_with_journal(request, &io, &FakeShredder::new(), &journal);
+
+        assert_every_file_failed_after_overwriting(&result);
+        assert_eq!(io.count("open_regular"), 3);
+        assert_eq!(io.count("rename"), 0);
+    }
+}
+
+#[test]
+fn a_journal_that_cannot_be_cleared_is_a_warning() {
+    let parent = home_child("walk-journal-clear");
+    let root = parent.join("file");
+    let io = FakeIo::new().root(root.clone(), 1, regular(1));
+    // Each journal write syncs twice; the fourth sync belongs to the clear.
+    let state = Arc::new(Mutex::new(ClearFailState {
+        fail_sync_at: Some(4),
+        ..ClearFailState::default()
+    }));
+    let journal = JournalStore::with_io(
+        PathBuf::from("journal.json"),
+        Arc::new(ClearFailJournalIo { state }),
+    );
+    let progress = RecordingProgress::default();
+
+    let result = run_full(
+        request(&[(&root, TargetKind::File)]),
+        DeletionPolicy::default(),
+        &io,
+        &FakeShredder::new(),
+        &journal,
+        &progress,
+        &CancellationToken::new(),
+        &automatic_classifier(),
+    );
+
+    // The file is gone, so it is not listed as still there.
+    assert!(result.roots[0].root_removed);
+    assert!(result.roots[0].failures.is_empty());
+    assert_eq!(progress.warnings.lock().unwrap().len(), 1);
+    assert!(!journal.read().expect("journal read").is_empty());
+}
+
+#[test]
+fn a_removal_that_cannot_be_synced_is_not_confirmed() {
+    let parent = home_child("walk-late-sync");
+    let root = parent.join("file");
+    // Without stable identifiers the only sync is the one after the unlink.
+    let io = FakeIo::new()
+        .root(root.clone(), 1, regular(1))
+        .unstable_ids()
+        .fail_sync();
+
+    let result = run(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert!(result.roots[0].root_removed);
+    assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
+    assert_eq!(
+        reasons(&result.roots[0]),
+        vec![(RecoverableReason::RemovalNotConfirmed, 1)]
+    );
+}
+
+#[test]
+fn without_stable_ids_nothing_is_renamed_or_journaled() {
+    let root = home_child("walk-fat");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
+        .add_node(2, regular(2))
+        .unstable_ids();
+
+    let (result, _, journal) = run_recorded(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+        &CancellationToken::new(),
+    );
+
+    assert!(result.roots[0].root_removed);
+    assert_eq!(io.count("rename"), 0);
+    assert_eq!(io.count("unlink"), 1);
+    assert!(journal.ops().is_empty());
+}
+
+#[test]
+fn a_name_that_may_still_exist_is_not_reported_removed() {
+    let root = home_child("walk-unconfirmed");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "file")]))
+        .add_node(2, regular(2))
+        .unstable_ids()
+        .unconfirmed_removal();
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    let result = &result.roots[0];
+    assert!(!result.root_removed);
+    assert_eq!(result.status, RootStatus::MayBeRecoverable);
+    assert_eq!(result.files_may_be_recoverable, 1);
+    assert!(result.failures.is_empty());
+    assert_eq!(io.count("remove_dir"), 0);
+}
+
+#[test]
+fn storage_that_is_not_in_place_counts_files_folders_and_links() {
+    let root = home_child("walk-unknown-fs");
+    let empty = home_child("walk-empty-folder");
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory(1, vec![(2, "file"), (3, "link")]),
+        )
+        .add_node(2, regular(2))
+        .add_node(3, link(3))
+        .root(empty.clone(), 4, directory(4, vec![]))
+        .expectation(RecoverableReason::FilesystemUnknown);
+    let shredder = FakeShredder::new().storage(RecoverableReason::FilesystemUnknown);
+
+    let (result, progress, _) = run_recorded(
+        request(&[
+            (&root, TargetKind::Directory),
+            (&empty, TargetKind::Directory),
+        ]),
         &io,
         &shredder,
+        &CancellationToken::new(),
+    );
+
+    assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
+    assert_eq!(
+        reasons(&result.roots[0]),
+        vec![(RecoverableReason::FilesystemUnknown, 3)]
+    );
+    // A root without files takes the status its filesystem allows.
+    assert_eq!(result.roots[1].status, RootStatus::MayBeRecoverable);
+    assert_eq!(
+        *progress.results.lock().unwrap(),
+        vec![(
+            root.join("file"),
+            FileOutcome::MayBeRecoverable,
+            Some(RecoverableReason::FilesystemUnknown),
+            None,
+        )]
+    );
+}
+
+#[test]
+fn the_overwrite_result_decides_the_reason_and_the_write_check() {
+    let root = home_child("walk-reasons");
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory(1, vec![(2, "partial"), (3, "unchecked"), (4, "good")]),
+        )
+        .add_node(2, regular(2))
+        .add_node(3, regular(3))
+        .add_node(4, regular(4));
+    let shredder = FakeShredder::new().outcomes(vec![
+        FakeShredOutcome::PartialPostWriteError,
+        FakeShredOutcome::CompletedCheckFailed,
+        FakeShredOutcome::Completed,
+    ]);
+    let unchecked = home_child("walk-unchecked").join("file");
+    let no_check_io = FakeIo::new().root(unchecked.clone(), 9, regular(9));
+    let no_check = run(
+        request(&[(&unchecked, TargetKind::File)]),
+        &no_check_io,
+        &FakeShredder::new().outcome(FakeShredOutcome::CompletedNoCheck),
+    );
+    assert_eq!(no_check.roots[0].write_check, WriteCheckOutcome::NotRun);
+    assert_eq!(no_check.roots[0].status, RootStatus::Overwritten);
+
+    let result = run(request(&[(&root, TargetKind::Directory)]), &io, &shredder);
+
+    let result = &result.roots[0];
+    assert!(result.root_removed);
+    assert_eq!(result.status, RootStatus::MayBeRecoverable);
+    assert_eq!(result.write_check, WriteCheckOutcome::Failed);
+    assert_eq!(result.bytes_overwritten, 21);
+    assert_eq!(result.files_overwritten, 1);
+    assert_eq!(result.files_may_be_recoverable, 2);
+    assert_eq!(
+        reasons(result),
+        vec![
+            (RecoverableReason::OverwriteIncomplete, 1),
+            (RecoverableReason::WriteCheckFailed, 1),
+        ]
+    );
+}
+
+#[test]
+fn a_file_that_was_not_overwritten_is_left_alone() {
+    let parent = home_child("walk-not-started");
+    let root = parent.join("file");
+    let io = FakeIo::new().root(root.clone(), 1, regular(1));
+    let shredder = FakeShredder::new().outcome(FakeShredOutcome::NotStarted);
+
+    let (result, progress, journal) = run_recorded(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &shredder,
+        &CancellationToken::new(),
+    );
+
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(root.clone(), FailureReason::Io, false)]
+    );
+    assert_eq!(io.count("unlink"), 0);
+    assert!(journal.ops().is_empty());
+    assert_eq!(progress.results.lock().unwrap()[0].1, FileOutcome::Failed);
+}
+
+#[test]
+fn stop_finishes_the_current_file_and_counts_the_rest() {
+    let root = home_child("walk-stop");
+    let later = home_child("walk-stop-later");
+    let cancel = CancellationToken::new();
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory(1, vec![(2, "a"), (3, "b"), (4, "folder"), (6, "link")]),
+        )
+        .add_node(2, regular(2))
+        .add_node(3, regular(3))
+        .add_node(4, directory(4, vec![(5, "c")]))
+        .add_node(5, regular(5))
+        .add_node(6, link(6))
+        .root(later.clone(), 7, regular(7))
+        .cancel_on_nth("open_regular", 1, cancel.clone());
+    let shredder = FakeShredder::new();
+
+    let (result, _, journal) = run_recorded(
+        request(&[(&root, TargetKind::Directory), (&later, TargetKind::File)]),
+        &io,
+        &shredder,
+        &cancel,
+    );
+
+    let first = &result.roots[0];
+    assert_eq!(first.status, RootStatus::NotStarted);
+    assert_eq!(first.files_overwritten, 1);
+    assert_eq!(first.files_not_started, 2);
+    assert!(first.failures.is_empty());
+    assert!(!first.root_removed);
+    let second = &result.roots[1];
+    assert_eq!(second.status, RootStatus::NotStarted);
+    assert_eq!(second.files_not_started, 1);
+    assert_eq!(io.count("open_regular"), 1);
+    assert_eq!(io.count("unlink"), 1);
+    assert_eq!(io.count("remove_dir"), 0);
+    assert_eq!(
+        journal
+            .ops()
+            .iter()
+            .filter(|op| *op == "write_temp")
+            .count(),
+        2,
+        "the active file appends and clears its record"
+    );
+}
+
+#[test]
+fn stop_after_the_last_file_leaves_its_folder() {
+    let root = home_child("walk-stop-last");
+    let cancel = CancellationToken::new();
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "only")]))
+        .add_node(2, regular(2))
+        .cancel_on_nth("open_regular", 1, cancel.clone());
+
+    let (result, _, _) = run_recorded(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+        &cancel,
+    );
+
+    assert_eq!(result.roots[0].status, RootStatus::NotStarted);
+    assert_eq!(result.roots[0].files_overwritten, 1);
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(io.count("remove_dir"), 0);
+}
+
+#[test]
+fn stop_before_the_run_changes_nothing() {
+    let root = home_child("walk-stop-before");
+    let empty = home_child("walk-stop-before-empty");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "a")]))
+        .add_node(2, regular(2))
+        .root(empty.clone(), 3, directory(3, vec![]));
+    let cancel = CancellationToken::new();
+    cancel.cancel();
+
+    let (result, _, journal) = run_recorded(
+        request(&[
+            (&root, TargetKind::Directory),
+            (&empty, TargetKind::Directory),
+        ]),
+        &io,
+        &FakeShredder::new(),
+        &cancel,
     );
 
     assert!(result
         .roots
         .iter()
-        .all(|root| root.status == RootStatus::Failed));
-    assert!(shredder.calls.lock().unwrap().is_empty());
+        .all(|root| root.status == RootStatus::NotStarted && !root.root_removed));
+    assert_eq!(result.roots[0].files_not_started, 1);
+    assert_eq!(io.count("open_regular"), 0);
+    assert_eq!(io.count("remove_dir"), 0);
+    assert!(journal.ops().is_empty());
+}
+
+#[test]
+fn a_hard_linked_file_root_is_not_opened_for_writing() {
+    let parent = home_child("walk-hardlink");
+    let root = parent.join("file");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, regular(1))
+        .link_count(1, 2);
+
+    let result = run(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(root, FailureReason::HardLink, false)]
+    );
+    assert_eq!(io.count("open_regular"), 0);
+}
+
+fn legacy_roots() -> (FakeIo, ExecuteRootsRequest) {
+    let ssd = home_child("walk-legacy-ssd").join("file");
+    let hdd = home_child("walk-legacy-hdd").join("file");
+    let io = FakeIo::new()
+        .root(ssd.clone(), 1, regular_on(1, 1))
+        .media(ssd.clone(), MediaType::Ssd)
+        .root(hdd.clone(), 2, regular_on(2, 2))
+        .media(hdd.clone(), MediaType::Hdd);
+    let request = request(&[(&ssd, TargetKind::File), (&hdd, TargetKind::File)]);
+    (io, request)
+}
+
+#[test]
+fn legacy_on_an_ssd_fails_only_that_root() {
+    let (io, request) = legacy_roots();
+    let classify = io.classifier();
+
+    let result = run_legacy(request, &io, &FakeShredder::new(), &classify);
+
+    assert_eq!(
+        result.roots[0].failures[0].reason,
+        FailureReason::UnsupportedMethod
+    );
+    assert_eq!(result.roots[1].status, RootStatus::Overwritten);
+    assert_eq!(io.count("open_regular"), 1);
+    assert_eq!(io.classify_calls(), 2);
+}
+
+#[test]
+fn legacy_fails_closed_when_the_media_cannot_be_classified() {
+    let (io, request) = legacy_roots();
+    let io = io.classify_error();
+    let classify = io.classifier();
+
+    let result = run_legacy(request, &io, &FakeShredder::new(), &classify);
+
+    assert!(result.roots.iter().all(|root| {
+        root.failures[0].reason == FailureReason::UnsupportedMethod
+            && root.failures[0]
+                .detail
+                .contains("injected classifier failure")
+    }));
+    assert_eq!(io.count("open_regular"), 0);
+}
+
+#[test]
+fn roots_on_one_volume_share_one_classification() {
+    let first = home_child("walk-volume-a").join("file");
+    let second = home_child("walk-volume-b").join("file");
+    let io = FakeIo::new()
+        .root(first.clone(), 1, regular(1))
+        .media(first.clone(), MediaType::Hdd)
+        .root(second.clone(), 2, regular(2))
+        .media(second.clone(), MediaType::Hdd);
+    let classify = io.classifier();
+
+    let result = run_legacy(
+        request(&[(&first, TargetKind::File), (&second, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+        &classify,
+    );
+
+    assert!(result.roots.iter().all(|root| root.root_removed));
+    assert_eq!(io.classify_calls(), 1);
+}
+
+#[test]
+fn results_say_whether_the_root_is_on_an_ssd_and_classify_each_volume_once() {
+    let (io, request) = legacy_roots();
+    let classify = io.classifier();
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let journal = JournalStore::at(directory.path().join("journal.json"));
+
+    let result = run_full(
+        request,
+        DeletionPolicy::default(),
+        &io,
+        &FakeShredder::new(),
+        &journal,
+        &NoopProgressReporter,
+        &CancellationToken::new(),
+        &classify,
+    );
+
+    assert!(result.roots[0].on_ssd);
+    assert!(!result.roots[1].on_ssd);
+    assert_eq!(io.classify_calls(), 2);
 }
 
 #[cfg(feature = "disposable-tests")]
@@ -1517,742 +1999,26 @@ fn open_handle_link_count_query_error_leaves_fixture_unchanged() {
 
 #[cfg(feature = "disposable-tests")]
 #[test]
-fn write_check_failure_does_not_prevent_removal() {
+fn recovery_identity_mismatch_retains_record_and_target() {
     crate::test_support::require_disposable();
-    let parent = home_child("task22-check-failure");
-    let root = parent.join("file");
-    let io = FakeIo::new()
-        .root(parent.clone(), 1, directory(1, vec![]))
-        .root(root.clone(), 2, regular(2));
-    let shredder = FakeShredder::new().outcome(FakeShredOutcome::CompletedCheckFailed);
     let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("check-failure", &root, TargetKind::File)],
-        },
-        &io,
-        &shredder,
-        &journal,
+    let target = directory.path().join(".knockknock-generated");
+    std::fs::write(&target, b"preserve").expect("target write");
+    let store = JournalStore::at(directory.path().join("journal.json"));
+    let entry = JournalEntry::identity_bound(
+        directory.path().to_path_buf(),
+        JournalNodeIdentity::new(0, 0),
+        ".knockknock-generated",
+        JournalNodeIdentity::new(0, 0),
+        JournalNodeKind::RegularFile,
     );
+    store.append(entry).expect("journal append");
 
-    // Removal continues after a failed write check (M2 rule 3): the entry is
-    // gone, but the root is not a clean Destroyed and the failed check is
-    // surfaced with a Verify-stage error.
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Failed);
-    assert!(root_result.root_removed);
-    assert_eq!(root_result.files_destroyed, 1);
-    assert_eq!(root_result.write_check, WriteCheckOutcome::Failed);
-    assert!(root_result.errors.iter().any(|error| {
-        error.stage == ExecutionStage::Verify && error.error_type == "write_check_failed"
-    }));
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert!(events.calls.iter().any(|call| call == "rename"));
-    assert!(events.calls.iter().any(|call| call == "unlink"));
-    assert!(journal.read().expect("journal read").is_empty());
-}
+    let error = store.recover().expect_err("identity mismatch must fail");
 
-#[test]
-fn not_started_failure_leaves_target_intact() {
-    let parent = home_child("task22-not-started");
-    let root = parent.join("file");
-    let io = FakeIo::new()
-        .root(parent.clone(), 1, directory(1, vec![]))
-        .root(root.clone(), 2, regular(2));
-    let shredder = FakeShredder::new().outcome(FakeShredOutcome::NotStarted);
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("not-started", &root, TargetKind::File)],
-        },
-        &io,
-        &shredder,
-        &journal,
-    );
-
-    // A NotStarted failure means no byte was written (M2 rule 1): no
-    // journal/rename/unlink, the root reports the Overwrite-stage issue, and
-    // the entry is not removed.
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Failed);
-    assert!(!root_result.root_removed);
-    assert_eq!(root_result.files_destroyed, 0);
-    assert_eq!(root_result.write_check, WriteCheckOutcome::NotRun);
-    assert_eq!(shredder.calls.lock().unwrap().len(), 1);
-    assert!(root_result
-        .errors
-        .iter()
-        .any(|error| error.stage == ExecutionStage::Overwrite));
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert!(!events.calls.iter().any(|call| call == "rename"));
-    assert!(!events.calls.iter().any(|call| call == "unlink"));
-    assert!(journal.read().expect("journal read").is_empty());
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn open_failure_is_per_file_issue_and_batch_continues() {
-    crate::test_support::require_disposable();
-    let first_parent = home_child("task30-open-failure-parent");
-    let first = first_parent.join("file");
-    let second_parent = home_child("task30-open-later-parent");
-    let second = second_parent.join("file");
-    let io = FakeIo::new()
-        .root(first_parent.clone(), 1, directory(1, vec![]))
-        .root(first.clone(), 2, regular(2))
-        .root(second_parent.clone(), 3, directory(3, vec![]))
-        .root(second.clone(), 4, regular(4))
-        .fail_open(2);
-    let shredder = FakeShredder::new();
-
-    let result = run(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("open-failure", &first, TargetKind::File),
-                root_request("later", &second, TargetKind::File),
-            ],
-        },
-        &io,
-        &shredder,
-    );
-
-    // An open failure is a per-file issue (ORACLE-2 SHOULD-FIX 1), not a
-    // batch abort: file A could not be opened before any byte was written —
-    // the Overwrite-stage issue is reported, A is not removed, the walk
-    // continues, and file B is still processed. The root finish() downgrades
-    // to Failed because the issue is visible.
-    let first_result = &result.roots[0];
-    assert_eq!(first_result.status, RootStatus::Failed);
-    assert!(!first_result.root_removed);
-    assert_eq!(first_result.files_destroyed, 0);
-    assert!(first_result.errors.iter().any(|error| {
-        error.stage == ExecutionStage::Overwrite && error.message.contains("injected open failure")
-    }));
-    assert_eq!(result.roots[1].status, RootStatus::Destroyed);
-    assert!(result.roots[1].root_removed);
-    assert_eq!(result.roots[1].files_destroyed, 1);
-    let events = io.events();
-    let events = events.lock().unwrap();
-    // Both files were opened; only B went through the cleanup lifecycle.
-    assert_eq!(
-        events
-            .calls
-            .iter()
-            .filter(|call| *call == "open_regular")
-            .count(),
-        2
-    );
-    assert_eq!(
-        events.calls.iter().filter(|call| *call == "rename").count(),
-        1
-    );
-    assert_eq!(
-        events.calls.iter().filter(|call| *call == "unlink").count(),
-        1
-    );
-    // The shredder only ever saw B: A never produced an open handle.
-    let calls = shredder.calls.lock().unwrap();
-    assert_eq!(calls.len(), 1);
-    assert_eq!(calls[0].diagnostic_path(), second);
-}
-
-#[test]
-fn post_write_error_yields_partial_and_cleans_up_current_file() {
-    let parent = home_child("task22-partial");
-    let root = parent.join("file");
-    let io = FakeIo::new()
-        .root(parent.clone(), 1, directory(1, vec![]))
-        .root(root.clone(), 2, regular(2));
-    let shredder = FakeShredder::new().outcome(FakeShredOutcome::PartialPostWriteError);
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal_io = Arc::new(RecordingJournalIo::new());
-    let journal = JournalStore::with_io(
-        directory.path().join("journal.json"),
-        Arc::clone(&journal_io) as Arc<dyn JournalIo>,
-    );
-
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("partial", &root, TargetKind::File)],
-        },
-        &io,
-        &shredder,
-        &journal,
-    );
-
-    // The partially overwritten file still completes its destructive
-    // lifecycle (M2 rule 2): rename/unlink run, the original post-write
-    // issue is preserved with the Overwrite stage, and the root is never a
-    // clean Destroyed.
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Failed);
-    assert!(root_result.root_removed);
-    assert_eq!(root_result.files_destroyed, 1);
-    assert_eq!(root_result.write_check, WriteCheckOutcome::NotRun);
-    assert!(root_result.errors.iter().any(|error| {
-        error.stage == ExecutionStage::Overwrite
-            && error.message.contains("injected post-write failure")
-    }));
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert!(events.calls.iter().any(|call| call == "rename"));
-    assert!(events.calls.iter().any(|call| call == "unlink"));
-    assert_eq!(
-        journal_io
-            .ops()
-            .iter()
-            .filter(|op| *op == "write_temp")
-            .count(),
-        2,
-        "the partial file must append and clear its journal entry"
-    );
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn root_with_file_issues_is_failed_not_destroyed_but_removed_and_batch_continues() {
-    crate::test_support::require_disposable();
-    let first_parent = home_child("task22-issue-root-parent");
-    let first = first_parent.join("file");
-    let second_parent = home_child("task22-later-root-parent");
-    let second = second_parent.join("file");
-    let io = FakeIo::new()
-        .root(first_parent.clone(), 1, directory(1, vec![]))
-        .root(first.clone(), 2, regular(2))
-        .root(second_parent.clone(), 3, directory(3, vec![]))
-        .root(second.clone(), 4, regular(4));
-    let shredder = FakeShredder::new().outcome(FakeShredOutcome::CompletedCheckFailed);
-
-    let result = run(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("issue", &first, TargetKind::File),
-                root_request("later", &second, TargetKind::File),
-            ],
-        },
-        &io,
-        &shredder,
-    );
-
-    // The first root's entry was removed (write-check failure does not stop
-    // removal) but the root is Failed, not Destroyed (ora-2 amendment 2) —
-    // and the batch continues: the later root still executes.
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert!(result.roots[0].root_removed);
-    assert_eq!(result.roots[0].write_check, WriteCheckOutcome::Failed);
-    assert_eq!(result.roots[1].status, RootStatus::Destroyed);
-    assert!(result.roots[1].root_removed);
-    assert_eq!(result.roots[1].write_check, WriteCheckOutcome::Passed);
-    assert_eq!(
-        io.events()
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .filter(|call| *call == "open_regular")
-            .count(),
-        2
-    );
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn root_result_aggregates_write_check() {
-    crate::test_support::require_disposable();
-    let alpha = home_child("task22-aggregate-alpha");
-    let beta = home_child("task22-aggregate-beta");
-    let gamma = home_child("task22-aggregate-gamma");
-    let io = FakeIo::new()
-        .root(
-            alpha.clone(),
-            1,
-            directory(1, vec![(2, "failed"), (3, "passed")]),
-        )
-        .add_node(2, regular(2))
-        .add_node(3, regular(3))
-        .root(
-            beta.clone(),
-            4,
-            directory(4, vec![(5, "passed-a"), (6, "passed-b")]),
-        )
-        .add_node(5, regular(5))
-        .add_node(6, regular(6))
-        .root(
-            gamma.clone(),
-            7,
-            directory(7, vec![(8, "nocheck-a"), (9, "nocheck-b")]),
-        )
-        .add_node(8, regular(8))
-        .add_node(9, regular(9));
-    let shredder = FakeShredder::new().outcomes(vec![
-        FakeShredOutcome::CompletedCheckFailed,
-        FakeShredOutcome::Completed,
-        FakeShredOutcome::Completed,
-        FakeShredOutcome::Completed,
-        FakeShredOutcome::CompletedNoCheck,
-        FakeShredOutcome::CompletedNoCheck,
-    ]);
-
-    let result = run(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("alpha", &alpha, TargetKind::Directory),
-                root_request("beta", &beta, TargetKind::Directory),
-                root_request("gamma", &gamma, TargetKind::Directory),
-            ],
-        },
-        &io,
-        &shredder,
-    );
-
-    // Aggregate rule: Failed if any file failed, else Passed if any file
-    // passed, else NotRun.
-    assert_eq!(result.roots[0].write_check, WriteCheckOutcome::Failed);
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert_eq!(result.roots[1].write_check, WriteCheckOutcome::Passed);
-    assert_eq!(result.roots[1].status, RootStatus::Destroyed);
-    assert_eq!(result.roots[2].write_check, WriteCheckOutcome::NotRun);
-    assert_eq!(result.roots[2].status, RootStatus::Destroyed);
-}
-
-#[test]
-fn hard_linked_file_root_blocked_before_overwrite() {
-    let parent = home_child("task23-hardlink-root");
-    let root = parent.join("file");
-    let io = FakeIo::new()
-        .root(parent.clone(), 1, directory(1, vec![]))
-        .root(root.clone(), 2, regular(2))
-        .link_count(2, 2);
-    let shredder = FakeShredder::new();
-
-    let result = run(
-        ExecuteRootsRequest {
-            roots: vec![root_request("hard-link", &root, TargetKind::File)],
-        },
-        &io,
-        &shredder,
-    );
-
-    // M6 preflight: the hard-linked file root is blocked before the file is
-    // ever opened or renamed.
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Failed);
-    assert!(!root_result.root_removed);
-    assert!(root_result.errors.iter().any(|error| {
-        error.stage == ExecutionStage::Preflight && error.error_type == "hard_link_blocked"
-    }));
-    assert!(shredder.calls.lock().unwrap().is_empty());
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert!(!events.calls.iter().any(|call| call == "open_regular"));
-    assert!(!events.calls.iter().any(|call| call == "rename"));
-}
-
-#[test]
-fn hard_linked_file_inside_directory_root_blocks_before_mutation() {
-    let root = home_child("task23-hardlink-inside");
-    let io = FakeIo::new()
-        .root(
-            root.clone(),
-            1,
-            directory(1, vec![(2, "linked"), (3, "clean")]),
-        )
-        .add_node(2, regular(2))
-        .add_node(3, regular(3))
-        .link_count(2, 2);
-    let shredder = FakeShredder::new();
-
-    let result = run(
-        ExecuteRootsRequest {
-            roots: vec![root_request("dir", &root, TargetKind::Directory)],
-        },
-        &io,
-        &shredder,
-    );
-
-    // Any hard-linked regular file inside a directory root fails the WHOLE
-    // batch preflight before any mutation (M6).
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Failed);
-    assert!(!root_result.root_removed);
-    assert!(root_result.errors.iter().any(|error| {
-        error.stage == ExecutionStage::Preflight && error.error_type == "hard_link_blocked"
-    }));
-    assert!(shredder.calls.lock().unwrap().is_empty());
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert!(!events.calls.iter().any(|call| call == "open_regular"));
-    assert!(!events
-        .calls
-        .iter()
-        .any(|call| call == "rename" || call == "unlink" || call == "remove_dir"));
-}
-
-/// Real-filesystem proof (unix): a file root with a sibling hard link is
-/// blocked in preflight, and BOTH names keep their bytes — the selected file
-/// is never overwritten. Skips cleanly where hard links are unsupported.
-#[cfg(feature = "disposable-tests")]
-#[cfg(unix)]
-#[test]
-fn sibling_hard_link_unchanged_after_block() {
-    use crate::shredder::root_execution::unix::UnixSecureTreeIo;
-
-    crate::test_support::require_disposable();
-    let fixture = TempHomeDir::new("hardlink-unix");
-    let selected = fixture.path().join("selected.txt");
-    std::fs::write(&selected, b"sensitive payload").expect("write fixture");
-    let sibling = fixture.path().join("sibling.txt");
-    if let Err(error) = std::fs::hard_link(&selected, &sibling) {
-        // Filesystems without hard-link support skip cleanly.
-        eprintln!("skipping hard-link fixture: {error}");
-        return;
-    }
-
-    let adapter = UnixSecureTreeIo::new();
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("hard-link", &selected, TargetKind::File)],
-        },
-        &adapter,
-        &shredder,
-        &journal,
-    );
-
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Failed);
-    assert!(!root_result.root_removed);
-    assert!(root_result.errors.iter().any(|error| {
-        error.stage == ExecutionStage::Preflight && error.error_type == "hard_link_blocked"
-    }));
-    assert_eq!(
-        std::fs::read(&selected).expect("selected readable"),
-        b"sensitive payload",
-        "selected name must be untouched"
-    );
-    assert_eq!(
-        std::fs::read(&sibling).expect("sibling readable"),
-        b"sensitive payload",
-        "sibling name must be untouched"
-    );
-    assert!(shredder.calls.lock().unwrap().is_empty());
-}
-
-/// Real-filesystem proof (windows): same invariant as the unix-gated test,
-/// with a runtime skip when hard-link creation fails (e.g. non-NTFS volume).
-#[cfg(feature = "disposable-tests")]
-#[cfg(windows)]
-#[test]
-fn sibling_hard_link_unchanged_after_block() {
-    use crate::shredder::root_execution::windows::WindowsSecureTreeIo;
-
-    crate::test_support::require_disposable();
-    let fixture = TempHomeDir::new("hardlink-win");
-    let selected = fixture.path().join("selected.txt");
-    std::fs::write(&selected, b"sensitive payload").expect("write fixture");
-    let sibling = fixture.path().join("sibling.txt");
-    if let Err(error) = std::fs::hard_link(&selected, &sibling) {
-        // Non-NTFS volumes without hard-link support skip cleanly.
-        eprintln!("skipping hard-link fixture: {error}");
-        return;
-    }
-
-    let adapter = WindowsSecureTreeIo::new();
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-    let result = run_with_journal(
-        ExecuteRootsRequest {
-            roots: vec![root_request("hard-link", &selected, TargetKind::File)],
-        },
-        &adapter,
-        &shredder,
-        &journal,
-    );
-
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Failed);
-    assert!(!root_result.root_removed);
-    assert!(root_result.errors.iter().any(|error| {
-        error.stage == ExecutionStage::Preflight && error.error_type == "hard_link_blocked"
-    }));
-    assert_eq!(
-        std::fs::read(&selected).expect("selected readable"),
-        b"sensitive payload",
-        "selected name must be untouched"
-    );
-    assert_eq!(
-        std::fs::read(&sibling).expect("sibling readable"),
-        b"sensitive payload",
-        "sibling name must be untouched"
-    );
-    assert!(shredder.calls.lock().unwrap().is_empty());
-}
-
-#[test]
-fn stop_during_file_a_completes_a_skips_b_c() {
-    let root = home_child("task24-stop-during-a");
-    let io = FakeIo::new()
-        .root(
-            root.clone(),
-            1,
-            directory(1, vec![(2, "a"), (3, "b"), (4, "c")]),
-        )
-        .add_node(2, regular(2))
-        .add_node(3, regular(3))
-        .add_node(4, regular(4));
-    let cancel = CancellationToken::new();
-    // Cancel as A is opened: A still completes its destructive lifecycle,
-    // then the walk stops at the next node boundary.
-    let io = io.cancel_on_nth("open_regular", 1, cancel.clone());
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal_io = Arc::new(RecordingJournalIo::new());
-    let journal = JournalStore::with_io(
-        directory.path().join("journal.json"),
-        Arc::clone(&journal_io) as Arc<dyn JournalIo>,
-    );
-
-    let result = run_full(
-        ExecuteRootsRequest {
-            roots: vec![root_request("stop", &root, TargetKind::Directory)],
-        },
-        DeletionPolicy::default(),
-        &io,
-        &shredder,
-        &journal,
-        &NoopProgressReporter,
-        &cancel,
-        &automatic_classifier(),
-    );
-
-    // Stop-after-current-file (D7): A completed its full cleanup, B and C
-    // were never opened, the root is Cancelled with A's counters preserved,
-    // and no error or partial-destruction augmentation is reported.
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Cancelled);
-    assert!(!root_result.root_removed);
-    assert_eq!(root_result.files_destroyed, 1);
-    assert_eq!(root_result.bytes_shredded, 7);
-    assert!(root_result.errors.is_empty());
-    let shred_calls = shredder.calls.lock().unwrap();
-    assert_eq!(shred_calls.len(), 1, "only A may start overwrite");
-    assert_eq!(shred_calls[0].diagnostic_path(), root.join("a"));
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert_eq!(
-        events.calls.iter().filter(|call| *call == "rename").count(),
-        1
-    );
-    assert_eq!(
-        events.calls.iter().filter(|call| *call == "unlink").count(),
-        1
-    );
-    assert_eq!(
-        events
-            .calls
-            .iter()
-            .filter(|call| *call == "open_regular")
-            .count(),
-        1
-    );
-    assert_eq!(
-        events
-            .calls
-            .iter()
-            .filter(|call| *call == "remove_dir")
-            .count(),
-        0,
-        "the cancelled root must not begin directory cleanup"
-    );
-    let journal_ops = journal_io.ops();
-    assert_eq!(
-        journal_ops.iter().filter(|op| *op == "write_temp").count(),
-        2,
-        "A must append and clear exactly one journal entry"
-    );
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn stop_after_sole_child_completes_prevents_parent_directory_removal() {
-    crate::test_support::require_disposable();
-    let root = home_child("task24-stop-after-sole-child");
-    let io = FakeIo::new()
-        .root(root.clone(), 1, directory(1, vec![(2, "only")]))
-        .add_node(2, regular(2));
-    let cancel = CancellationToken::new();
-    let io = io.cancel_on_nth("open_regular", 1, cancel.clone());
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-
-    let result = run_full(
-        ExecuteRootsRequest {
-            roots: vec![root_request("stop", &root, TargetKind::Directory)],
-        },
-        DeletionPolicy::default(),
-        &io,
-        &shredder,
-        &journal,
-        &NoopProgressReporter,
-        &cancel,
-        &automatic_classifier(),
-    );
-
-    // The sole child completes its configured lifecycle, but cancellation at
-    // the following directory boundary prevents the parent from being removed.
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Cancelled);
-    assert!(!root_result.root_removed);
-    assert_eq!(root_result.files_destroyed, 1);
-    assert_eq!(root_result.directories_removed, 0);
-    assert!(root_result.errors.is_empty());
-    assert_eq!(shredder.calls.lock().unwrap().len(), 1);
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert_eq!(
-        events.calls.iter().filter(|call| *call == "rename").count(),
-        1,
-        "the active file must complete cleanup"
-    );
-    assert_eq!(
-        events.calls.iter().filter(|call| *call == "unlink").count(),
-        1,
-        "the active file must complete cleanup"
-    );
-    assert_eq!(
-        events
-            .calls
-            .iter()
-            .filter(|call| *call == "remove_dir")
-            .count(),
-        0,
-        "the parent directory must remain after stop"
-    );
-}
-
-#[test]
-fn stop_before_root_start_skips_all_destructive_processing() {
-    let root = home_child("task24-stop-before-root");
-    let io = FakeIo::new()
-        .root(root.clone(), 1, directory(1, vec![(2, "a")]))
-        .add_node(2, regular(2));
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal_io = Arc::new(RecordingJournalIo::new());
-    let journal = JournalStore::with_io(
-        directory.path().join("journal.json"),
-        Arc::clone(&journal_io) as Arc<dyn JournalIo>,
-    );
-    let cancel = CancellationToken::new();
-    cancel.cancel();
-
-    let result = run_full(
-        ExecuteRootsRequest {
-            roots: vec![root_request("stop", &root, TargetKind::Directory)],
-        },
-        DeletionPolicy::default(),
-        &io,
-        &shredder,
-        &journal,
-        &NoopProgressReporter,
-        &cancel,
-        &automatic_classifier(),
-    );
-
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Cancelled);
-    assert!(!root_result.root_removed);
-    assert_eq!(root_result.files_destroyed, 0);
-    assert_eq!(root_result.directories_removed, 0);
-    assert_eq!(root_result.bytes_shredded, 0);
-    assert!(root_result.errors.is_empty());
-    assert!(
-        shredder.calls.lock().unwrap().is_empty(),
-        "no overwrite may start"
-    );
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert!(
-        events
-            .calls
-            .iter()
-            .any(|call| call.starts_with("open_root:")),
-        "preflight inspection may still open the root"
-    );
-    assert!(!events.calls.iter().any(|call| {
-        matches!(
-            call.as_str(),
-            "open_regular" | "rename" | "unlink" | "remove_dir"
-        )
-    }));
-    assert!(journal_io.ops().is_empty(), "no journal append may occur");
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn stop_between_roots_marks_remaining_cancelled() {
-    crate::test_support::require_disposable();
-    let first_parent = home_child("task24-between-parent-a");
-    let first = first_parent.join("file");
-    let second_parent = home_child("task24-between-parent-b");
-    let second = second_parent.join("file");
-    let io = FakeIo::new()
-        .root(first_parent.clone(), 1, directory(1, vec![]))
-        .root(first.clone(), 2, regular(2))
-        .root(second_parent.clone(), 3, directory(3, vec![]))
-        .root(second.clone(), 4, regular(4));
-    let cancel = CancellationToken::new();
-    // A file root's lifecycle records two sync events: after the rename and
-    // after the unlink. Cancelling on the second lets A finish completely
-    // before the batch boundary check.
-    let io = io.cancel_on_nth("sync", 2, cancel.clone());
-    let shredder = FakeShredder::new();
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-
-    let result = run_full(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("first", &first, TargetKind::File),
-                root_request("second", &second, TargetKind::File),
-            ],
-        },
-        DeletionPolicy::default(),
-        &io,
-        &shredder,
-        &journal,
-        &NoopProgressReporter,
-        &cancel,
-        &automatic_classifier(),
-    );
-
-    // Root A completed its full lifecycle before the cancel fired and is
-    // Destroyed; root B was never started and reports Cancelled.
-    assert_eq!(result.roots[0].status, RootStatus::Destroyed);
-    assert!(result.roots[0].root_removed);
-    assert_eq!(result.roots[1].status, RootStatus::Cancelled);
-    assert!(!result.roots[1].root_removed);
-    assert_eq!(result.roots[1].bytes_shredded, 0);
-    assert_eq!(
-        io.events()
-            .lock()
-            .unwrap()
-            .calls
-            .iter()
-            .filter(|call| *call == "open_regular")
-            .count(),
-        1
-    );
+    assert!(matches!(error, JournalError::IdentityMismatch { .. }));
+    assert!(target.exists());
+    assert!(!store.read().expect("journal read").is_empty());
 }
 
 #[cfg(feature = "disposable-tests")]
@@ -2292,9 +2058,9 @@ fn zero_length_file_root_removed_and_journaled() {
     // M4 zero-length lifecycle: journal → rename → unlink → sync → clear,
     // with the vacuous Completed/NotRun overwrite outcome.
     let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Destroyed);
+    assert_eq!(root_result.status, RootStatus::MayBeRecoverable);
     assert!(root_result.root_removed);
-    assert_eq!(root_result.files_destroyed, 1);
+    assert_eq!(root_result.files_may_be_recoverable, 1);
     assert_eq!(root_result.write_check, WriteCheckOutcome::NotRun);
     let events = io.events();
     let events = events.lock().unwrap();
@@ -2349,7 +2115,7 @@ fn zero_length_emits_no_pass_events_and_valid_completion() {
         &automatic_classifier(),
     );
 
-    assert_eq!(result.roots[0].status, RootStatus::Destroyed);
+    assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
     // The file lifecycle is announced, but no pass exists for zero-length.
     assert_eq!(*progress.file_starts.lock().unwrap(), vec![0]);
     assert!(progress.pass_starts.lock().unwrap().is_empty());
@@ -2400,8 +2166,8 @@ fn legacy_progress_never_exceeds_100_percent() {
         &classify,
     );
 
-    assert_eq!(result.roots[0].status, RootStatus::Destroyed);
-    assert_eq!(result.roots[0].bytes_shredded, 3 * 2 * 1024 * 1024);
+    assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
+    assert_eq!(result.roots[0].bytes_overwritten, 3 * 2 * 1024 * 1024);
     // Every pass event carries the full 3-pass total (M5).
     assert_eq!(
         *progress.pass_starts.lock().unwrap(),
@@ -2466,7 +2232,7 @@ fn automatic_progress_within_bounds() {
         &automatic_classifier(),
     );
 
-    assert_eq!(result.roots[0].status, RootStatus::Destroyed);
+    assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
     assert_eq!(*progress.pass_starts.lock().unwrap(), vec![(1, 1)]);
     assert_eq!(*progress.pass_completes.lock().unwrap(), vec![(1, 1)]);
     let events = progress.progress_events.lock().unwrap();
@@ -2477,273 +2243,4 @@ fn automatic_progress_within_bounds() {
     }
     let completes = progress.file_completes.lock().unwrap();
     assert_eq!(completes[0].3, 1, "completion total_passes must be 1");
-}
-
-#[test]
-fn legacy_rejected_on_ssd_root_before_mutation() {
-    let parent = home_child("task31-ssd-root-parent");
-    let root = parent.join("file");
-    let io = FakeIo::new()
-        .root(parent.clone(), 1, directory(1, vec![]))
-        .root(root.clone(), 2, regular(2))
-        .media(root.clone(), MediaType::Ssd);
-    let shredder = FakeShredder::new();
-    let classify = io.classifier();
-
-    let result = run_legacy(
-        ExecuteRootsRequest {
-            roots: vec![root_request("ssd", &root, TargetKind::File)],
-        },
-        &io,
-        &shredder,
-        &classify,
-    );
-
-    // M7: Legacy 3-pass on a confirmed SSD volume fails preflight with the
-    // structured storage error before any mutation, and the target is intact.
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Failed);
-    assert!(!root_result.root_removed);
-    assert_eq!(root_result.files_destroyed, 0);
-    assert!(root_result.errors.iter().any(|error| {
-        error.stage == ExecutionStage::Preflight
-            && error.error_type == "unsupported_storage_for_method"
-    }));
-    assert!(shredder.calls.lock().unwrap().is_empty());
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert!(!events.calls.iter().any(|call| call == "open_regular"));
-    assert!(!events
-        .calls
-        .iter()
-        .any(|call| call == "rename" || call == "unlink" || call == "remove_dir"));
-    assert_eq!(io.classify_calls(), 1);
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn legacy_allowed_on_hdd_root() {
-    crate::test_support::require_disposable();
-    let parent = home_child("task31-hdd-root-parent");
-    let root = parent.join("file");
-    let io = FakeIo::new()
-        .root(parent.clone(), 1, directory(1, vec![]))
-        .root(root.clone(), 2, regular(2))
-        .media(root.clone(), MediaType::Hdd);
-    let shredder = FakeShredder::new();
-    let classify = io.classifier();
-
-    let result = run_legacy(
-        ExecuteRootsRequest {
-            roots: vec![root_request("hdd", &root, TargetKind::File)],
-        },
-        &io,
-        &shredder,
-        &classify,
-    );
-
-    // M7: Legacy 3-pass proceeds to destruction on a confirmed HDD volume.
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Destroyed);
-    assert!(root_result.root_removed);
-    assert_eq!(root_result.files_destroyed, 1);
-    assert!(root_result.errors.is_empty());
-    assert_eq!(io.classify_calls(), 1);
-}
-
-#[test]
-fn legacy_rejected_when_classifier_errors() {
-    let parent = home_child("task31-classify-error-parent");
-    let root = parent.join("file");
-    let io = FakeIo::new()
-        .root(parent.clone(), 1, directory(1, vec![]))
-        .root(root.clone(), 2, regular(2))
-        .classify_error();
-    let shredder = FakeShredder::new();
-    let classify = io.classifier();
-
-    let result = run_legacy(
-        ExecuteRootsRequest {
-            roots: vec![root_request("classify-error", &root, TargetKind::File)],
-        },
-        &io,
-        &shredder,
-        &classify,
-    );
-
-    // M7 fail closed: a classifier error blocks the root in preflight even
-    // though the media type is unknown — nothing is opened or mutated.
-    let root_result = &result.roots[0];
-    assert_eq!(root_result.status, RootStatus::Failed);
-    assert!(!root_result.root_removed);
-    assert!(root_result.errors.iter().any(|error| {
-        error.stage == ExecutionStage::Preflight
-            && error.message.contains("injected classifier failure")
-    }));
-    assert!(shredder.calls.lock().unwrap().is_empty());
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert!(!events.calls.iter().any(|call| call == "open_regular"));
-    assert!(!events
-        .calls
-        .iter()
-        .any(|call| call == "rename" || call == "unlink" || call == "remove_dir"));
-    assert_eq!(io.classify_calls(), 1);
-}
-
-#[test]
-fn mixed_roots_ssd_aborts_whole_batch() {
-    let ssd_parent = home_child("task31-mixed-ssd-parent");
-    let ssd_root = ssd_parent.join("file");
-    let hdd_parent = home_child("task31-mixed-hdd-parent");
-    let hdd_root = hdd_parent.join("file");
-    let io = FakeIo::new()
-        .root(ssd_parent.clone(), 1, directory_on(1, 1, vec![]))
-        .root(ssd_root.clone(), 2, regular_on(2, 1))
-        .media(ssd_root.clone(), MediaType::Ssd)
-        .root(hdd_parent.clone(), 3, directory_on(3, 2, vec![]))
-        .root(hdd_root.clone(), 4, regular_on(4, 2))
-        .media(hdd_root.clone(), MediaType::Hdd);
-    let shredder = FakeShredder::new();
-    let classify = io.classifier();
-
-    let result = run_legacy(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("ssd", &ssd_root, TargetKind::File),
-                root_request("hdd", &hdd_root, TargetKind::File),
-            ],
-        },
-        &io,
-        &shredder,
-        &classify,
-    );
-
-    // M7: any non-HDD volume fails the WHOLE batch preflight — the HDD root
-    // is skipped, and no mutation event exists for either root.
-    assert_eq!(result.roots[0].status, RootStatus::Failed);
-    assert!(result.roots[0].errors.iter().any(|error| {
-        error.stage == ExecutionStage::Preflight
-            && error.error_type == "unsupported_storage_for_method"
-    }));
-    assert_eq!(result.roots[1].status, RootStatus::Skipped);
-    assert!(result.roots[1].errors.is_empty());
-    assert!(shredder.calls.lock().unwrap().is_empty());
-    let events = io.events();
-    let events = events.lock().unwrap();
-    assert!(!events.calls.iter().any(|call| call == "open_regular"));
-    assert!(!events
-        .calls
-        .iter()
-        .any(|call| call == "rename" || call == "unlink" || call == "remove_dir"));
-    // One classification per distinct volume.
-    assert_eq!(io.classify_calls(), 2);
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn automatic_runs_without_classification() {
-    crate::test_support::require_disposable();
-    let first_parent = home_child("task31-auto-parent-a");
-    let first = first_parent.join("file");
-    let second_parent = home_child("task31-auto-parent-b");
-    let second = second_parent.join("file");
-    let io = FakeIo::new()
-        .root(first_parent.clone(), 1, directory_on(1, 1, vec![]))
-        .root(first.clone(), 2, regular_on(2, 1))
-        .root(second_parent.clone(), 3, directory_on(3, 2, vec![]))
-        .root(second.clone(), 4, regular_on(4, 2));
-    let shredder = FakeShredder::new();
-    let classify = io.classifier();
-
-    let directory = tempfile::tempdir().expect("temporary directory");
-    let journal = JournalStore::at(directory.path().join("journal.json"));
-    let result = run_full(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("auto-a", &first, TargetKind::File),
-                root_request("auto-b", &second, TargetKind::File),
-            ],
-        },
-        DeletionPolicy::default(),
-        &io,
-        &shredder,
-        &journal,
-        &NoopProgressReporter,
-        &CancellationToken::new(),
-        &classify,
-    );
-
-    // M7: Automatic performs zero media classification across multiple
-    // roots, and both roots still destroy normally.
-    assert_eq!(result.roots[0].status, RootStatus::Destroyed);
-    assert_eq!(result.roots[1].status, RootStatus::Destroyed);
-    assert_eq!(io.classify_calls(), 0);
-}
-
-#[cfg(feature = "disposable-tests")]
-#[test]
-fn classification_cached_per_distinct_mount_id() {
-    crate::test_support::require_disposable();
-    // Two roots on the SAME volume: one classification for the batch.
-    let first_parent = home_child("task31-cache-same-parent-a");
-    let first = first_parent.join("file");
-    let second_parent = home_child("task31-cache-same-parent-b");
-    let second = second_parent.join("file");
-    let io = FakeIo::new()
-        .root(first_parent.clone(), 1, directory_on(1, 1, vec![]))
-        .root(first.clone(), 2, regular_on(2, 1))
-        .media(first.clone(), MediaType::Hdd)
-        .root(second_parent.clone(), 3, directory_on(3, 1, vec![]))
-        .root(second.clone(), 4, regular_on(4, 1))
-        .media(second.clone(), MediaType::Hdd);
-    let shredder = FakeShredder::new();
-    let classify = io.classifier();
-
-    let result = run_legacy(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("same-a", &first, TargetKind::File),
-                root_request("same-b", &second, TargetKind::File),
-            ],
-        },
-        &io,
-        &shredder,
-        &classify,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Destroyed);
-    assert_eq!(result.roots[1].status, RootStatus::Destroyed);
-    assert_eq!(io.classify_calls(), 1, "one call per distinct mount id");
-
-    // Two roots on DIFFERENT volumes: one classification per volume.
-    let third_parent = home_child("task31-cache-diff-parent-a");
-    let third = third_parent.join("file");
-    let fourth_parent = home_child("task31-cache-diff-parent-b");
-    let fourth = fourth_parent.join("file");
-    let io = FakeIo::new()
-        .root(third_parent.clone(), 1, directory_on(1, 1, vec![]))
-        .root(third.clone(), 2, regular_on(2, 1))
-        .media(third.clone(), MediaType::Hdd)
-        .root(fourth_parent.clone(), 3, directory_on(3, 2, vec![]))
-        .root(fourth.clone(), 4, regular_on(4, 2))
-        .media(fourth.clone(), MediaType::Hdd);
-    let shredder = FakeShredder::new();
-    let classify = io.classifier();
-
-    let result = run_legacy(
-        ExecuteRootsRequest {
-            roots: vec![
-                root_request("diff-a", &third, TargetKind::File),
-                root_request("diff-b", &fourth, TargetKind::File),
-            ],
-        },
-        &io,
-        &shredder,
-        &classify,
-    );
-
-    assert_eq!(result.roots[0].status, RootStatus::Destroyed);
-    assert_eq!(result.roots[1].status, RootStatus::Destroyed);
-    assert_eq!(io.classify_calls(), 2, "one call per distinct mount id");
 }

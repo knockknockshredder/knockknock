@@ -25,11 +25,19 @@ use crate::shredder::engine::OverwriteState;
 use crate::shredder::journal::JournalStore;
 use crate::shredder::root_execution::types::{BatchRootResult, ExecuteRootsRequest};
 use crate::shredder::root_execution::{execute_roots as run_roots, SecureTreeIo};
-use crate::shredder::types::{DeletionPolicy, WriteCheckOutcome};
+use crate::shredder::types::{DeletionPolicy, RecoverableReason, WriteCheckOutcome};
 
 pub use errors::ShredError;
 pub use traits::ProgressReporter;
 pub use types::ShredResult;
+
+/// What the storage allows before anything is written: `None` means the data is
+/// overwritten in place, otherwise why it may stay recoverable. This is the one
+/// place that answers it. The storage checks are not wired in yet, so nothing
+/// is reported overwritten: every answer is `FilesystemUnknown`.
+pub(crate) fn overwrite_expectation(_file: Option<&File>) -> Option<RecoverableReason> {
+    Some(RecoverableReason::FilesystemUnknown)
+}
 
 /// v2 policy-driven open-file shredder (M2/M3/M4/M6).
 ///
@@ -149,6 +157,7 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
         // proceed straight to journal → rename → unlink (M4 lifecycle).
         let path = request.diagnostic_path();
         let file_size = metadata.len();
+        let recoverable = overwrite_expectation(Some(&file));
         self.progress.on_file_start(path, file_size);
         let outcome = match engine::overwrite_file(
             &mut file,
@@ -166,6 +175,7 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
                     write_check_status: WriteCheckOutcome::NotRun,
                     bytes_shredded: 0,
                     issues: vec![error],
+                    recoverable,
                 };
                 self.report_completion(path, 0, 0);
                 return Ok(result);
@@ -176,6 +186,7 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
             write_check_status: outcome.write_check,
             bytes_shredded: outcome.bytes_written,
             issues: outcome.issues,
+            recoverable,
         };
         self.report_completion(path, outcome.passes_completed, result.bytes_shredded);
         Ok(result)
@@ -234,9 +245,9 @@ pub fn execute_roots_core(
 ) -> BatchRootResult {
     let adapter = platform_adapter();
     let file_shredder = PolicyFileShredder::new(policy, Arc::clone(&progress));
-    // M7 classifier: plain media detection per path. Per-distinct-volume
-    // memoization lives in plan.rs's preflight (mount_id cache); the closure
-    // itself is the raw detect so the cache key stays authoritative.
+    // M7 classifier: plain media detection per path. Per-volume memoization
+    // lives in plan.rs (mount_id cache); the closure itself is the raw detect
+    // so the cache key stays authoritative.
     let platform_io = crate::shredder::platform::create_platform_io();
     let classify = move |path: &std::path::Path| platform_io.detect_media_type(path);
     run_roots(

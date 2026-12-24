@@ -1,8 +1,9 @@
 use super::plan::{ChildName, DirHandle, NodeHandle, NodeIdentity, NodeKind, RenamedNode};
-use super::SecureTreeIo;
+use super::{Removal, SecureTreeIo};
 use crate::shredder::errors::ShredError;
+use crate::shredder::types::FailureReason;
 use rustix::fd::{AsFd, OwnedFd};
-use rustix::fs::{AtFlags, FileType, Mode, OFlags, RenameFlags};
+use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags, RenameFlags, Stat};
 use rustix::io::{dup, Errno};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
@@ -28,19 +29,103 @@ pub(crate) const fn same_volume(left: VolumeIdentity, right: VolumeIdentity) -> 
 }
 
 struct HandleEntry {
+    /// `None` for entries macOS cannot open without following or blocking
+    /// (links, FIFOs, sockets); they are queried by name in the parent.
     fd: Option<OwnedFd>,
     identity: NodeIdentity,
     name: OsString,
     parent_id: Option<u64>,
-    parent_identity: Option<NodeIdentity>,
-    volume: VolumeIdentity,
-    removed: bool,
+    /// `fd` is open for reading and writing.
+    writable: bool,
 }
 
 #[derive(Default)]
 struct HandleTable {
     next_id: u64,
     entries: HashMap<u64, HandleEntry>,
+}
+
+impl HandleTable {
+    fn entry(&self, id: u64) -> Result<&HandleEntry, ShredError> {
+        self.entries
+            .get(&id)
+            .ok_or_else(|| ShredError::ValidationFailed("unknown secure handle".to_string()))
+    }
+
+    /// Current metadata of an entry, after checking it is still the same object.
+    fn stat(&self, id: u64) -> Result<Stat, ShredError> {
+        let entry = self.entry(id)?;
+        let stat = match entry.fd.as_ref() {
+            Some(fd) => {
+                rustix::fs::fstat(fd).map_err(|error| io_error("inspect node handle", error))?
+            }
+            None => {
+                let parent = entry.parent_id.ok_or_else(|| {
+                    ShredError::ValidationFailed(
+                        "link handle has no containing directory".to_string(),
+                    )
+                })?;
+                rustix::fs::statat(self.fd(parent)?, &entry.name, AtFlags::SYMLINK_NOFOLLOW)
+                    .map_err(|error| io_error("inspect link handle", error))?
+            }
+        };
+        verify_identity(&stat, entry.identity, "node handle identity changed")?;
+        Ok(stat)
+    }
+
+    fn fd(&self, id: u64) -> Result<&OwnedFd, ShredError> {
+        self.entry(id)?.fd.as_ref().ok_or_else(|| {
+            ShredError::ValidationFailed("secure handle has no descriptor".to_string())
+        })
+    }
+
+    fn directory(&self, id: u64) -> Result<&OwnedFd, ShredError> {
+        if self.entry(id)?.identity.kind() != NodeKind::Directory {
+            return Err(ShredError::ValidationFailed(
+                "secure handle is not a directory".to_string(),
+            ));
+        }
+        self.stat(id)?;
+        self.fd(id)
+    }
+
+    /// Reopen the entry's name with `flags` and keep that descriptor. The
+    /// descriptor held until now keeps the inode number from being reused, so
+    /// an equal identity is the same object.
+    fn reopen(&mut self, id: u64, flags: OFlags) -> Result<(), ShredError> {
+        let entry = self.entry(id)?;
+        let parent = entry.parent_id.ok_or_else(|| {
+            ShredError::ValidationFailed("entry has no containing directory".to_string())
+        })?;
+        let fd = open_at(self.directory(parent)?, &entry.name, flags)
+            .map_err(|error| io_error("open verified entry", error))?;
+        let stat = rustix::fs::fstat(&fd).map_err(|error| io_error("inspect entry", error))?;
+        verify_identity(&stat, entry.identity, "shred handle identity changed")?;
+        if let Some(entry) = self.entries.get_mut(&id) {
+            entry.fd = Some(fd);
+        }
+        Ok(())
+    }
+
+    /// Check that `node` is still the entry of that name in `parent`, and
+    /// return the parent's descriptor with the name.
+    fn verify_name(
+        &self,
+        parent: &DirHandle,
+        node: &NodeHandle,
+    ) -> Result<(&OwnedFd, &OsStr), ShredError> {
+        let parent_fd = self.directory(parent.id())?;
+        let entry = self.entry(node.id())?;
+        if entry.parent_id != Some(parent.id()) {
+            return Err(ShredError::ValidationFailed(
+                "mutation parent identity mismatch".to_string(),
+            ));
+        }
+        let actual = rustix::fs::statat(parent_fd, &entry.name, AtFlags::SYMLINK_NOFOLLOW)
+            .map_err(|error| io_error("inspect mutation target", error))?;
+        verify_identity(&actual, entry.identity, "mutation target identity mismatch")?;
+        Ok((parent_fd, &entry.name))
+    }
 }
 
 pub(crate) struct UnixSecureTreeIo {
@@ -63,273 +148,90 @@ impl UnixSecureTreeIo {
         })
     }
 
-    fn allocate_id(table: &mut HandleTable) -> Result<u64, ShredError> {
+    fn insert_entry(table: &mut HandleTable, entry: HandleEntry) -> Result<u64, ShredError> {
         let id = table.next_id;
         table.next_id = table.next_id.checked_add(1).ok_or_else(|| {
             ShredError::ValidationFailed("secure handle table is exhausted".to_string())
         })?;
-        Ok(id)
-    }
-
-    fn insert_entry(table: &mut HandleTable, entry: HandleEntry) -> Result<u64, ShredError> {
-        let id = Self::allocate_id(table)?;
         table.entries.insert(id, entry);
         Ok(id)
     }
 
-    fn open_root(&self, path: &Path) -> Result<DirHandle, ShredError> {
-        validate_absolute_path(path)?;
-        ensure_local_volume(path)?;
-
-        let components = normal_components(path)?;
-        let mut current = open_root_directory()?;
-        let mut parent_fd = None;
-        let mut parent_identity = None;
-
-        for (index, component) in components.iter().enumerate() {
-            let is_final = index + 1 == components.len();
-            if is_final {
-                parent_identity = Some(identity_from_stat(
-                    &rustix::fs::fstat(&current)
-                        .map_err(|error| io_error("inspect root parent", error))?,
-                ));
-                parent_fd =
-                    Some(dup(&current).map_err(|error| io_error("retain root parent", error))?);
-            }
-
-            let opened = open_component(&current, component, false).map_err(|error| {
-                if error == Errno::LOOP {
-                    ShredError::ValidationFailed(
-                        "symlink root is not a safe execution target".to_string(),
-                    )
-                } else {
-                    io_error("open root component", error)
-                }
-            })?;
-            let fd = match opened {
-                OpenedComponent::Handle(fd) => fd,
-                OpenedComponent::Link(_) => {
-                    return Err(ShredError::ValidationFailed(
-                        "symlink root is not a safe execution target".to_string(),
-                    ));
-                }
-            };
-            let stat = rustix::fs::fstat(&fd)
-                .map_err(|error| io_error("inspect root component", error))?;
-            let identity = identity_from_stat(&stat);
-            if !is_directory(identity.kind()) && !is_final {
-                return Err(ShredError::ValidationFailed(
-                    "root path component is not a directory".to_string(),
-                ));
-            }
-            if !same_volume(
-                volume_from_identity(identity),
-                volume_from_stat(
-                    &rustix::fs::fstat(&current)
-                        .map_err(|error| io_error("inspect root volume", error))?,
-                ),
-            ) {
-                return Err(ShredError::ValidationFailed(
-                    "mount crossing detected while opening root".to_string(),
-                ));
-            }
-            current = fd;
-        }
-
-        let stat = rustix::fs::fstat(&current).map_err(|error| io_error("inspect root", error))?;
-        let identity = identity_from_stat(&stat);
-        if identity.kind() == NodeKind::Link {
-            return Err(ShredError::ValidationFailed(
-                "symlink root is not a safe execution target".to_string(),
-            ));
-        }
-        let name = components.last().cloned().ok_or_else(|| {
-            ShredError::ValidationFailed(
-                "filesystem roots are not safe execution targets".to_string(),
-            )
-        })?;
-        let parent_fd = parent_fd.ok_or_else(|| {
-            ShredError::ValidationFailed("root containing directory is unavailable".to_string())
-        })?;
-        let parent_identity = parent_identity.ok_or_else(|| {
-            ShredError::ValidationFailed(
-                "root containing directory identity is unavailable".to_string(),
-            )
-        })?;
-        let parent_entry = HandleEntry {
-            fd: Some(parent_fd),
-            identity: parent_identity,
-            name: OsString::from("."),
-            parent_id: None,
-            parent_identity: None,
-            volume: volume_from_identity(parent_identity),
-            removed: false,
-        };
-        let mut table = self.lock_table()?;
-        let parent_id = Self::insert_entry(&mut table, parent_entry)?;
-        let root_id = Self::insert_entry(
-            &mut table,
-            HandleEntry {
-                fd: Some(current),
-                identity,
-                name,
-                parent_id: Some(parent_id),
-                parent_identity: Some(parent_identity),
-                volume: volume_from_identity(identity),
-                removed: false,
-            },
-        )?;
-        Ok(DirHandle::new(root_id))
-    }
-
-    fn open_child(&self, parent: &DirHandle, name: &OsStr) -> Result<NodeHandle, ShredError> {
-        validate_component(name)?;
-        let mut table = self.lock_table()?;
-        let parent_entry = table.entries.get(&parent.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure parent handle".to_string())
-        })?;
-        let parent_fd = parent_entry.fd.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure parent handle has no descriptor".to_string())
-        })?;
-        if parent_entry.identity.kind() != NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "child open parent is not a directory".to_string(),
-            ));
-        }
-        let parent_identity = identity_from_stat(
-            &rustix::fs::fstat(parent_fd)
-                .map_err(|error| io_error("inspect child parent", error))?,
-        );
-        if parent_identity != parent_entry.identity {
-            return Err(ShredError::ValidationFailed(
-                "child open parent identity changed".to_string(),
-            ));
-        }
-
-        let opened = open_component(parent_fd, name, true).map_err(|error| {
-            if error == Errno::XDEV {
-                ShredError::ValidationFailed(
-                    "mount crossing detected while opening child".to_string(),
-                )
-            } else {
-                io_error("open child component", error)
-            }
-        })?;
-        let (fd, stat) = match opened {
-            OpenedComponent::Handle(fd) => {
-                let stat =
-                    rustix::fs::fstat(&fd).map_err(|error| io_error("inspect child", error))?;
-                (Some(fd), stat)
-            }
-            OpenedComponent::Link(stat) => (None, stat),
-        };
-        let identity = identity_from_stat(&stat);
-        if !same_volume(parent_entry.volume, volume_from_identity(identity)) {
-            return Err(ShredError::ValidationFailed(
-                "mount crossing detected while opening child".to_string(),
-            ));
-        }
-        let id = Self::insert_entry(
-            &mut table,
-            HandleEntry {
-                fd,
-                identity,
-                name: name.to_os_string(),
-                parent_id: Some(parent.id()),
-                parent_identity: Some(parent_identity),
-                volume: volume_from_identity(identity),
-                removed: false,
-            },
-        )?;
-        Ok(NodeHandle::new(id))
-    }
-
-    fn resolve_mutation<'a>(
-        table: &'a HandleTable,
+    fn remove(
+        &self,
         parent: &DirHandle,
         node: &NodeHandle,
-    ) -> Result<MutationTarget<'a>, ShredError> {
-        let node_entry = table.entries.get(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure node handle".to_string())
-        })?;
-        let requested_parent = table.entries.get(&parent.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure parent handle".to_string())
-        })?;
-        let actual_parent_id = if parent.id() == node.id() {
-            node_entry.parent_id.ok_or_else(|| {
-                ShredError::ValidationFailed(
-                    "root has no retained containing directory".to_string(),
-                )
-            })?
-        } else {
-            parent.id()
-        };
-        let mutation_parent = if actual_parent_id == parent.id() {
-            requested_parent
-        } else {
-            table.entries.get(&actual_parent_id).ok_or_else(|| {
-                ShredError::ValidationFailed(
-                    "retained containing directory handle is missing".to_string(),
-                )
-            })?
-        };
-        let parent_fd = mutation_parent.fd.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure mutation parent has no descriptor".to_string())
-        })?;
-        if mutation_parent.identity.kind() != NodeKind::Directory {
+        flags: AtFlags,
+    ) -> Result<Removal, ShredError> {
+        let mut table = self.lock_table()?;
+        let is_directory = table.entry(node.id())?.identity.kind() == NodeKind::Directory;
+        if is_directory != flags.contains(AtFlags::REMOVEDIR) {
             return Err(ShredError::ValidationFailed(
-                "secure mutation parent is not a directory".to_string(),
+                "removal does not match the entry kind".to_string(),
             ));
         }
-        let parent_identity = identity_from_stat(
-            &rustix::fs::fstat(parent_fd)
-                .map_err(|error| io_error("inspect mutation parent", error))?,
-        );
-        if Some(parent_identity) != node_entry.parent_identity {
-            return Err(ShredError::ValidationFailed(
-                "mutation parent identity mismatch".to_string(),
-            ));
-        }
-        let actual = rustix::fs::statat(parent_fd, &node_entry.name, AtFlags::SYMLINK_NOFOLLOW)
-            .map_err(|error| io_error("inspect mutation target", error))?;
-        let actual_identity = identity_from_stat(&actual);
-        if actual_identity != node_entry.identity {
-            return Err(ShredError::ValidationFailed(
-                "mutation target identity mismatch".to_string(),
-            ));
-        }
-        Ok(MutationTarget {
-            parent_fd,
-            node_entry,
-            mutation_parent_id: actual_parent_id,
-        })
+        let (parent_fd, name) = table.verify_name(parent, node)?;
+        rustix::fs::unlinkat(parent_fd, name, flags)
+            .map_err(|error| io_error("remove verified entry", error))?;
+        table.entries.remove(&node.id());
+        Ok(Removal::Confirmed)
     }
-}
-
-struct MutationTarget<'a> {
-    parent_fd: &'a OwnedFd,
-    node_entry: &'a HandleEntry,
-    mutation_parent_id: u64,
 }
 
 impl SecureTreeIo for UnixSecureTreeIo {
-    fn open_root_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
-        self.open_root(path)
+    fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
+        validate_absolute_path(path)?;
+        ensure_local_volume(path)?;
+
+        let mut current = open_root_directory()?;
+        let mut stat = rustix::fs::fstat(&current)
+            .map_err(|error| io_error("inspect filesystem root", error))?;
+        for component in normal_components(path) {
+            let fd = open_at(&current, &component, OFlags::RDONLY | OFlags::DIRECTORY).map_err(
+                |error| {
+                    let link = rustix::fs::statat(&current, &component, AtFlags::SYMLINK_NOFOLLOW)
+                        .is_ok_and(|stat| {
+                            FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
+                        });
+                    if link {
+                        ShredError::refused(
+                            FailureReason::Link,
+                            "symlink root is not a safe execution target",
+                        )
+                    } else {
+                        io_error("open root component", error)
+                    }
+                },
+            )?;
+            let opened = rustix::fs::fstat(&fd)
+                .map_err(|error| io_error("inspect root component", error))?;
+            if !same_volume(volume_from_stat(&opened), volume_from_stat(&stat)) {
+                return Err(ShredError::refused(
+                    FailureReason::OtherMount,
+                    "mount crossing detected while opening root",
+                ));
+            }
+            current = fd;
+            stat = opened;
+        }
+
+        let mut table = self.lock_table()?;
+        let id = Self::insert_entry(
+            &mut table,
+            HandleEntry {
+                fd: Some(current),
+                identity: identity_from_stat(&stat),
+                name: OsString::new(),
+                parent_id: None,
+                writable: false,
+            },
+        )?;
+        Ok(DirHandle::new(id))
     }
 
     fn enumerate(&self, dir: &DirHandle) -> Result<Vec<ChildName>, ShredError> {
         let table = self.lock_table()?;
-        let entry = table.entries.get(&dir.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure directory handle".to_string())
-        })?;
-        let fd = entry.fd.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("secure directory handle has no descriptor".to_string())
-        })?;
-        if entry.identity.kind() != NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "cannot enumerate a non-directory handle".to_string(),
-            ));
-        }
+        let fd = table.directory(dir.id())?;
 
         #[cfg(target_os = "linux")]
         {
@@ -362,115 +264,105 @@ impl SecureTreeIo for UnixSecureTreeIo {
         }
     }
 
-    fn open_child_nofollow(
-        &self,
-        parent: &DirHandle,
-        name: &OsStr,
-    ) -> Result<NodeHandle, ShredError> {
-        self.open_child(parent, name)
+    fn inspect(&self, parent: &DirHandle, name: &OsStr) -> Result<NodeHandle, ShredError> {
+        validate_component(name)?;
+        let mut table = self.lock_table()?;
+        let (fd, stat) = inspect_at(table.directory(parent.id())?, name)?;
+        let id = Self::insert_entry(
+            &mut table,
+            HandleEntry {
+                fd,
+                identity: identity_from_stat(&stat),
+                name: name.to_os_string(),
+                parent_id: Some(parent.id()),
+                writable: false,
+            },
+        )?;
+        Ok(NodeHandle::new(id))
+    }
+
+    fn open_directory(&self, node: &NodeHandle) -> Result<DirHandle, ShredError> {
+        let mut table = self.lock_table()?;
+        if table.entry(node.id())?.identity.kind() != NodeKind::Directory {
+            return Err(ShredError::ValidationFailed(
+                "secure handle is not a directory".to_string(),
+            ));
+        }
+        table.reopen(node.id(), OFlags::RDONLY | OFlags::DIRECTORY)?;
+        Ok(node.as_dir())
     }
 
     fn identity(&self, node: &NodeHandle) -> Result<NodeIdentity, ShredError> {
-        let table = self.lock_table()?;
-        let entry = table.entries.get(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure node handle".to_string())
-        })?;
-        if let Some(fd) = entry.fd.as_ref() {
-            let identity = identity_from_stat(
-                &rustix::fs::fstat(fd).map_err(|error| io_error("inspect node handle", error))?,
-            );
-            if identity != entry.identity {
-                return Err(ShredError::ValidationFailed(
-                    "node handle identity changed".to_string(),
-                ));
-            }
-            return Ok(identity);
-        }
-        let parent_id = entry.parent_id.ok_or_else(|| {
-            ShredError::ValidationFailed("link handle has no containing directory".to_string())
-        })?;
-        let parent = table.entries.get(&parent_id).ok_or_else(|| {
-            ShredError::ValidationFailed("link containing directory handle is missing".to_string())
-        })?;
-        let parent_fd = parent.fd.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("link containing directory has no descriptor".to_string())
-        })?;
-        let identity = identity_from_stat(
-            &rustix::fs::statat(parent_fd, &entry.name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|error| io_error("inspect link handle", error))?,
-        );
-        if identity != entry.identity {
-            return Err(ShredError::ValidationFailed(
-                "link handle identity changed".to_string(),
-            ));
-        }
-        Ok(identity)
+        Ok(identity_from_stat(&self.lock_table()?.stat(node.id())?))
     }
 
+    // `st_nlink` is narrower than u64 on some targets.
+    #[allow(clippy::unnecessary_cast)]
     fn link_count(&self, node: &NodeHandle) -> Result<u64, ShredError> {
+        Ok(self.lock_table()?.stat(node.id())?.st_nlink as u64)
+    }
+
+    fn check_removable(&self, parent: &DirHandle, node: &NodeHandle) -> Result<(), ShredError> {
         let table = self.lock_table()?;
-        let entry = table.entries.get(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure node handle".to_string())
-        })?;
-        let stat = if let Some(fd) = entry.fd.as_ref() {
-            let stat =
-                rustix::fs::fstat(fd).map_err(|error| io_error("inspect node handle", error))?;
-            if identity_from_stat(&stat) != entry.identity {
-                return Err(ShredError::ValidationFailed(
-                    "node handle identity changed".to_string(),
-                ));
-            }
-            stat
-        } else {
-            // Link entry without an open descriptor: query through the
-            // retained containing directory, mirroring `identity`.
-            let parent_id = entry.parent_id.ok_or_else(|| {
-                ShredError::ValidationFailed("link handle has no containing directory".to_string())
-            })?;
-            let parent = table.entries.get(&parent_id).ok_or_else(|| {
-                ShredError::ValidationFailed(
-                    "link containing directory handle is missing".to_string(),
-                )
-            })?;
-            let parent_fd = parent.fd.as_ref().ok_or_else(|| {
-                ShredError::ValidationFailed(
-                    "link containing directory has no descriptor".to_string(),
-                )
-            })?;
-            let stat = rustix::fs::statat(parent_fd, &entry.name, AtFlags::SYMLINK_NOFOLLOW)
-                .map_err(|error| io_error("inspect link handle", error))?;
-            if identity_from_stat(&stat) != entry.identity {
-                return Err(ShredError::ValidationFailed(
-                    "link handle identity changed".to_string(),
-                ));
-            }
-            stat
-        };
-        Ok(stat.st_nlink as u64)
+        let file = table.stat(node.id())?;
+        let parent_fd = table.directory(parent.id())?;
+        let directory = rustix::fs::fstat(parent_fd)
+            .map_err(|error| io_error("inspect containing directory", error))?;
+
+        match rustix::fs::accessat(
+            parent_fd,
+            ".",
+            Access::WRITE_OK | Access::EXEC_OK,
+            AtFlags::EACCESS,
+        ) {
+            // A kernel without faccessat2 cannot answer; removal then decides.
+            Ok(()) | Err(Errno::NOSYS | Errno::INVAL) => {}
+            Err(error) => return Err(io_error("containing directory is not writable", error)),
+        }
+
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        // `mode_t` is u16 on macOS and u32 on Linux.
+        #[allow(clippy::useless_conversion)]
+        let sticky = u32::from(directory.st_mode) & u32::from(libc::S_ISVTX) != 0;
+        if sticky && user != 0 && user != file.st_uid && user != directory.st_uid {
+            return Err(ShredError::refused(
+                FailureReason::PermissionDenied,
+                "the containing directory only lets the owner remove this file",
+            ));
+        }
+
+        let entry = table.entry(node.id())?;
+        if is_write_protected(parent_fd, &entry.name, &directory, &file)? {
+            return Err(ShredError::refused(
+                FailureReason::PermissionDenied,
+                "the file or its directory is immutable or append-only",
+            ));
+        }
+        Ok(())
+    }
+
+    fn has_stable_ids(&self, dir: &DirHandle) -> Result<bool, ShredError> {
+        let table = self.lock_table()?;
+        has_stable_ids(table.directory(dir.id())?)
     }
 
     fn open_regular_for_shred(&self, node: &NodeHandle) -> Result<File, ShredError> {
-        let table = self.lock_table()?;
-        let entry = table.entries.get(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure node handle".to_string())
-        })?;
-        if entry.identity.kind() != NodeKind::RegularFile {
+        let mut table = self.lock_table()?;
+        if table.entry(node.id())?.identity.kind() != NodeKind::RegularFile {
             return Err(ShredError::ValidationFailed(
                 "secure shred open requires a regular file".to_string(),
             ));
         }
-        let fd = entry.fd.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("regular file handle has no descriptor".to_string())
-        })?;
-        let identity = identity_from_stat(
-            &rustix::fs::fstat(fd).map_err(|error| io_error("inspect shred handle", error))?,
-        );
-        if identity != entry.identity {
-            return Err(ShredError::ValidationFailed(
-                "shred handle identity changed".to_string(),
-            ));
+        if !table.entry(node.id())?.writable {
+            // O_NONBLOCK: a FIFO swapped in under this name must not hang us.
+            table.reopen(node.id(), OFlags::RDWR | OFlags::NONBLOCK)?;
+            if let Some(entry) = table.entries.get_mut(&node.id()) {
+                entry.writable = true;
+            }
         }
-        let duplicate = dup(fd).map_err(|error| io_error("duplicate shred handle", error))?;
+        let duplicate =
+            dup(table.fd(node.id())?).map_err(|error| io_error("duplicate shred handle", error))?;
         let raw_fd = duplicate.into_raw_fd();
         // SAFETY: `raw_fd` is transferred from the owned duplicate exactly once
         // and is therefore owned by the returned `File`.
@@ -485,117 +377,54 @@ impl SecureTreeIo for UnixSecureTreeIo {
     ) -> Result<RenamedNode, ShredError> {
         validate_component(new_name)?;
         let mut table = self.lock_table()?;
-        let target = Self::resolve_mutation(&table, parent, node)?;
-        rustix::fs::renameat_with(
-            target.parent_fd,
-            target.node_entry.name.as_os_str(),
-            target.parent_fd,
-            new_name,
-            RenameFlags::NOREPLACE,
-        )
-        .map_err(|error| {
-            if is_unsupported_noreplace(error) {
-                ShredError::ValidationFailed(format!(
-                    "safe no-replace rename is unsupported on this platform/filesystem: {error}"
-                ))
-            } else if error == Errno::EXIST {
-                ShredError::ValidationFailed(
-                    "safe no-replace rename rejected an existing destination".to_string(),
-                )
-            } else {
-                io_error("safe no-replace rename", error)
-            }
-        })?;
-
-        let mutation_parent_id = target.mutation_parent_id;
-        let node_entry = table.entries.get_mut(&node.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("renamed secure node handle disappeared".to_string())
-        })?;
-        node_entry.name = new_name.to_os_string();
-        node_entry.parent_id = Some(mutation_parent_id);
+        let (parent_fd, name) = table.verify_name(parent, node)?;
+        rustix::fs::renameat_with(parent_fd, name, parent_fd, new_name, RenameFlags::NOREPLACE)
+            .map_err(|error| {
+                if is_unsupported_noreplace(error) {
+                    ShredError::ValidationFailed(format!(
+                        "safe no-replace rename is unsupported on this platform/filesystem: {error}"
+                    ))
+                } else if error == Errno::EXIST {
+                    ShredError::ValidationFailed(
+                        "safe no-replace rename rejected an existing destination".to_string(),
+                    )
+                } else {
+                    io_error("safe no-replace rename", error)
+                }
+            })?;
+        if let Some(entry) = table.entries.get_mut(&node.id()) {
+            entry.name = new_name.to_os_string();
+        }
         Ok(RenamedNode::new())
     }
 
-    fn unlink_leaf(&self, parent: &DirHandle, node: &NodeHandle) -> Result<(), ShredError> {
-        let mut table = self.lock_table()?;
-        let target = Self::resolve_mutation(&table, parent, node)?;
-        if target.node_entry.identity.kind() == NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "unlink_leaf received a directory handle".to_string(),
-            ));
-        }
-        rustix::fs::unlinkat(target.parent_fd, &target.node_entry.name, AtFlags::empty())
-            .map_err(|error| io_error("unlink leaf", error))?;
-        table.entries.remove(&node.id());
-        Ok(())
+    fn unlink_leaf(&self, parent: &DirHandle, node: &NodeHandle) -> Result<Removal, ShredError> {
+        self.remove(parent, node, AtFlags::empty())
     }
 
-    fn remove_empty_dir(&self, parent: &DirHandle, node: &NodeHandle) -> Result<(), ShredError> {
-        let mut table = self.lock_table()?;
-        let target = Self::resolve_mutation(&table, parent, node)?;
-        if target.node_entry.identity.kind() != NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "remove_empty_dir received a non-directory handle".to_string(),
-            ));
-        }
-        rustix::fs::unlinkat(
-            target.parent_fd,
-            &target.node_entry.name,
-            AtFlags::REMOVEDIR,
-        )
-        .map_err(|error| io_error("remove empty directory", error))?;
-        let retain_root_handle = parent.id() == node.id();
-        if retain_root_handle {
-            let node_entry = table.entries.get_mut(&node.id()).ok_or_else(|| {
-                ShredError::ValidationFailed("removed root handle disappeared".to_string())
-            })?;
-            node_entry.removed = true;
-        } else {
-            table.entries.remove(&node.id());
-        }
-        Ok(())
+    fn remove_empty_dir(
+        &self,
+        parent: &DirHandle,
+        node: &NodeHandle,
+    ) -> Result<Removal, ShredError> {
+        self.remove(parent, node, AtFlags::REMOVEDIR)
     }
 
     fn sync_parent(&self, parent: &DirHandle) -> Result<(), ShredError> {
-        let mut table = self.lock_table()?;
-        let entry = table.entries.get(&parent.id()).ok_or_else(|| {
-            ShredError::ValidationFailed("unknown secure sync parent handle".to_string())
-        })?;
-        let removed = entry.removed;
-        let sync_id = if removed {
-            entry.parent_id.ok_or_else(|| {
-                ShredError::ValidationFailed("removed root has no containing directory".to_string())
-            })?
-        } else {
-            parent.id()
-        };
-        let sync_entry = table.entries.get(&sync_id).ok_or_else(|| {
-            ShredError::ValidationFailed("secure sync parent handle is missing".to_string())
-        })?;
-        if sync_entry.identity.kind() != NodeKind::Directory {
-            return Err(ShredError::ValidationFailed(
-                "sync parent is not a directory".to_string(),
-            ));
-        }
-        let fd = sync_entry.fd.as_ref().ok_or_else(|| {
-            ShredError::ValidationFailed("sync parent has no descriptor".to_string())
-        })?;
-        let result = match rustix::fs::fsync(fd) {
+        let table = self.lock_table()?;
+        match rustix::fs::fsync(table.directory(parent.id())?) {
             Ok(()) => Ok(()),
             #[cfg(target_os = "macos")]
             Err(Errno::INVAL) => Ok(()),
             Err(error) => Err(io_error("sync parent", error)),
-        };
-        if result.is_ok() && removed {
-            table.entries.remove(&parent.id());
         }
-        result
     }
-}
 
-enum OpenedComponent {
-    Handle(OwnedFd),
-    Link(rustix::fs::Stat),
+    fn close(&self, node: &NodeHandle) {
+        if let Ok(mut table) = self.lock_table() {
+            table.entries.remove(&node.id());
+        }
+    }
 }
 
 fn open_root_directory() -> Result<OwnedFd, ShredError> {
@@ -608,81 +437,140 @@ fn open_root_directory() -> Result<OwnedFd, ShredError> {
     .map_err(|error| io_error("open filesystem root", error))
 }
 
-fn open_component<Fd: AsFd>(
-    parent: Fd,
-    name: &OsStr,
-    allow_link: bool,
-) -> Result<OpenedComponent, Errno> {
+/// Open one name in a verified directory without following links or crossing
+/// mounts.
+fn open_at<Fd: AsFd>(parent: Fd, name: &OsStr, flags: OFlags) -> Result<OwnedFd, Errno> {
+    let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     #[cfg(target_os = "linux")]
     {
         let resolve = rustix::fs::ResolveFlags::BENEATH
             | rustix::fs::ResolveFlags::NO_MAGICLINKS
             | rustix::fs::ResolveFlags::NO_SYMLINKS
             | rustix::fs::ResolveFlags::NO_XDEV;
-        match openat2_component(&parent, name, OFlags::RDWR | OFlags::CLOEXEC, resolve) {
-            Ok(fd) => return Ok(OpenedComponent::Handle(fd)),
-            Err(Errno::ISDIR) => {
-                match openat2_component(
-                    &parent,
-                    name,
-                    OFlags::RDONLY | OFlags::DIRECTORY | OFlags::CLOEXEC,
-                    resolve,
-                ) {
-                    Ok(fd) => return Ok(OpenedComponent::Handle(fd)),
-                    Err(Errno::LOOP) if allow_link => return link_stat(&parent, name),
-                    Err(Errno::NOSYS | Errno::INVAL) => {}
-                    Err(error) => return Err(error),
-                }
-            }
-            Err(Errno::LOOP) if allow_link => return link_stat(&parent, name),
+        match rustix::fs::openat2(&parent, name, flags, Mode::empty(), resolve) {
             Err(Errno::NOSYS | Errno::INVAL) => {}
-            Err(error) => return Err(error),
+            result => return result,
         }
     }
-
-    fallback_open_component(parent, name, allow_link)
+    // Linux bind mounts can share a device ID, so the st_dev checks of this
+    // fallback cannot distinguish them. It remains no-follow and fails closed.
+    rustix::fs::openat(&parent, name, flags, Mode::empty())
 }
 
+/// A descriptor and metadata of one entry, without write access.
 #[cfg(target_os = "linux")]
-fn openat2_component<Fd: AsFd>(
-    parent: Fd,
-    name: &OsStr,
-    flags: OFlags,
-    resolve: rustix::fs::ResolveFlags,
-) -> Result<OwnedFd, Errno> {
-    rustix::fs::openat2(parent, name, flags, Mode::empty(), resolve)
+fn inspect_at(parent: &OwnedFd, name: &OsStr) -> Result<(Option<OwnedFd>, Stat), ShredError> {
+    // O_PATH opens links and FIFOs too, without following or blocking.
+    let fd = open_at(parent, name, OFlags::PATH)
+        .map_err(|error| io_error("open child component", error))?;
+    let stat = rustix::fs::fstat(&fd).map_err(|error| io_error("inspect child", error))?;
+    Ok((Some(fd), stat))
 }
 
-fn fallback_open_component<Fd: AsFd>(
-    parent: Fd,
-    name: &OsStr,
-    allow_link: bool,
-) -> Result<OpenedComponent, Errno> {
-    // Linux bind mounts can share a device ID, so the st_dev fallback cannot
-    // distinguish them. This fallback remains no-follow and fails closed; it
-    // does not relax no-replace or link protections.
-    let flags = OFlags::RDWR | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-    match rustix::fs::openat(&parent, name, flags, Mode::empty()) {
-        Ok(fd) => Ok(OpenedComponent::Handle(fd)),
-        Err(Errno::ISDIR) => rustix::fs::openat(
-            &parent,
-            name,
-            OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
-            Mode::empty(),
-        )
-        .map(OpenedComponent::Handle),
-        Err(Errno::LOOP) if allow_link => link_stat(&parent, name),
-        Err(error) => Err(error),
-    }
+/// A descriptor and metadata of one entry, without write access.
+#[cfg(not(target_os = "linux"))]
+fn inspect_at(parent: &OwnedFd, name: &OsStr) -> Result<(Option<OwnedFd>, Stat), ShredError> {
+    let stat = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
+        .map_err(|error| io_error("inspect child", error))?;
+    let flags = match FileType::from_raw_mode(stat.st_mode) {
+        // O_NONBLOCK: a FIFO swapped in under this name must not hang us.
+        FileType::RegularFile => OFlags::RDONLY | OFlags::NONBLOCK,
+        FileType::Directory => OFlags::RDONLY | OFlags::DIRECTORY,
+        _ => return Ok((None, stat)),
+    };
+    let fd =
+        open_at(parent, name, flags).map_err(|error| io_error("open child component", error))?;
+    let opened = rustix::fs::fstat(&fd).map_err(|error| io_error("inspect child", error))?;
+    verify_identity(
+        &opened,
+        identity_from_stat(&stat),
+        "child identity changed while opening",
+    )?;
+    Ok((Some(fd), opened))
 }
 
-fn link_stat<Fd: AsFd>(parent: Fd, name: &OsStr) -> Result<OpenedComponent, Errno> {
-    let stat = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)?;
-    if FileType::from_raw_mode(stat.st_mode) == FileType::Symlink {
-        Ok(OpenedComponent::Link(stat))
-    } else {
-        Err(Errno::LOOP)
+/// Whether an immutable or append-only flag would refuse the removal.
+#[cfg(target_os = "linux")]
+fn is_write_protected(
+    parent: &OwnedFd,
+    name: &OsStr,
+    _directory: &Stat,
+    _file: &Stat,
+) -> Result<bool, ShredError> {
+    use rustix::fs::{StatxAttributes, StatxFlags};
+
+    let protected = StatxAttributes::IMMUTABLE | StatxAttributes::APPEND;
+    for (path, flags) in [
+        (OsStr::new(""), AtFlags::EMPTY_PATH),
+        (name, AtFlags::SYMLINK_NOFOLLOW),
+    ] {
+        match rustix::fs::statx(parent, path, flags, StatxFlags::BASIC_STATS) {
+            Ok(stat) if stat.stx_attributes.intersects(protected) => return Ok(true),
+            // A kernel without statx cannot answer; removal then decides.
+            Ok(_) | Err(Errno::NOSYS) => {}
+            Err(error) => return Err(io_error("read file flags", error)),
+        }
     }
+    Ok(false)
+}
+
+/// Whether an immutable or append-only flag would refuse the removal.
+#[cfg(target_os = "macos")]
+fn is_write_protected(
+    _parent: &OwnedFd,
+    _name: &OsStr,
+    directory: &Stat,
+    file: &Stat,
+) -> Result<bool, ShredError> {
+    let protected = libc::UF_IMMUTABLE | libc::UF_APPEND | libc::SF_IMMUTABLE | libc::SF_APPEND;
+    Ok((directory.st_flags | file.st_flags) & protected != 0)
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn is_write_protected(
+    _parent: &OwnedFd,
+    _name: &OsStr,
+    _directory: &Stat,
+    _file: &Stat,
+) -> Result<bool, ShredError> {
+    Ok(false)
+}
+
+/// FAT32 and exFAT make up inode numbers, so they do not identify a file
+/// across a rename or a close.
+#[cfg(target_os = "linux")]
+fn has_stable_ids(dir: &OwnedFd) -> Result<bool, ShredError> {
+    // Linux filesystem magic numbers, from statfs(2).
+    const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
+    const EXFAT_SUPER_MAGIC: u64 = 0x2011_BAB0;
+    let stat = rustix::fs::fstatfs(dir).map_err(|error| io_error("query filesystem", error))?;
+    #[allow(clippy::unnecessary_cast)]
+    let magic = stat.f_type as u64;
+    Ok(!matches!(magic, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC))
+}
+
+#[cfg(target_os = "macos")]
+fn has_stable_ids(dir: &OwnedFd) -> Result<bool, ShredError> {
+    let stat = rustix::fs::fstatfs(dir).map_err(|error| io_error("query filesystem", error))?;
+    let name: Vec<u8> = stat
+        .f_fstypename
+        .iter()
+        .take_while(|&&byte| byte != 0)
+        .map(|&byte| byte as u8)
+        .collect();
+    Ok(name != b"msdos" && name != b"exfat")
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn has_stable_ids(_dir: &OwnedFd) -> Result<bool, ShredError> {
+    Ok(false)
+}
+
+fn verify_identity(stat: &Stat, expected: NodeIdentity, message: &str) -> Result<(), ShredError> {
+    if identity_from_stat(stat) != expected {
+        return Err(ShredError::refused(FailureReason::Changed, message));
+    }
+    Ok(())
 }
 
 fn validate_absolute_path(path: &Path) -> Result<(), ShredError> {
@@ -701,20 +589,11 @@ fn validate_absolute_path(path: &Path) -> Result<(), ShredError> {
     Ok(())
 }
 
-fn normal_components(path: &Path) -> Result<Vec<OsString>, ShredError> {
-    let components = path
-        .components()
-        .filter_map(|component| match component {
-            Component::Normal(name) => Some(name.to_os_string()),
-            _ => None,
-        })
-        .collect::<Vec<_>>();
-    if components.is_empty() {
-        return Err(ShredError::ValidationFailed(
-            "filesystem roots are not safe execution targets".to_string(),
-        ));
-    }
-    Ok(components)
+fn normal_components(path: &Path) -> impl Iterator<Item = OsString> + '_ {
+    path.components().filter_map(|component| match component {
+        Component::Normal(name) => Some(name.to_os_string()),
+        _ => None,
+    })
 }
 
 fn validate_component(name: &OsStr) -> Result<(), ShredError> {
@@ -744,17 +623,9 @@ fn identity_from_stat(stat: &rustix::fs::Stat) -> NodeIdentity {
     NodeIdentity::new(stat.st_ino as u128, stat.st_dev as u64, kind)
 }
 
-fn volume_from_identity(identity: NodeIdentity) -> VolumeIdentity {
-    VolumeIdentity::new(identity.mount_id())
-}
-
 #[cfg_attr(target_os = "linux", allow(clippy::unnecessary_cast))]
 fn volume_from_stat(stat: &rustix::fs::Stat) -> VolumeIdentity {
     VolumeIdentity::new(stat.st_dev as u64)
-}
-
-fn is_directory(kind: NodeKind) -> bool {
-    kind == NodeKind::Directory
 }
 
 fn ensure_local_volume(path: &Path) -> Result<(), ShredError> {
@@ -776,11 +647,18 @@ fn ensure_local_volume(path: &Path) -> Result<(), ShredError> {
 }
 
 fn io_error(operation: &str, error: Errno) -> ShredError {
-    ShredError::IoError {
-        path: Path::new("<handle-relative>").to_path_buf(),
-        kind: operation.to_string(),
-        message: error.to_string(),
-    }
+    let reason = match error {
+        Errno::NOENT => FailureReason::NotFound,
+        Errno::ACCESS | Errno::PERM => FailureReason::PermissionDenied,
+        Errno::BUSY | Errno::TXTBSY => FailureReason::InUse,
+        Errno::ROFS => FailureReason::ReadOnlyFilesystem,
+        Errno::LOOP => FailureReason::Link,
+        Errno::XDEV => FailureReason::OtherMount,
+        Errno::NOTEMPTY | Errno::EXIST => FailureReason::FolderNotEmpty,
+        Errno::NXIO => FailureReason::SpecialFile,
+        _ => FailureReason::Io,
+    };
+    ShredError::refused(reason, format!("{operation}: {error}"))
 }
 
 fn is_unsupported_noreplace(error: Errno) -> bool {
@@ -847,13 +725,13 @@ mod tests {
         symlink(&real_root, &symlink_root).expect("symlink root");
 
         let io = UnixSecureTreeIo::new();
-        assert_error_contains(io.open_root_nofollow(&symlink_root), "symlink");
+        assert_error_contains(io.open_dir_nofollow(&symlink_root), "symlink");
 
-        let root = io.open_root_nofollow(&real_root).expect("open real root");
+        let root = io.open_dir_nofollow(&real_root).expect("open real root");
         let child_link = real_root.join("child-link");
         symlink("outside-data", &child_link).expect("child symlink");
         let child = io
-            .open_child_nofollow(&root, OsStr::new("child-link"))
+            .inspect(&root, OsStr::new("child-link"))
             .expect("open child symlink without following it");
         assert_eq!(
             io.identity(&child).expect("child identity").kind(),
@@ -871,14 +749,14 @@ mod tests {
         fs::write(root_path.join("entry"), b"preserve").expect("entry");
 
         let io = UnixSecureTreeIo::new();
-        let root = io.open_root_nofollow(&root_path).expect("open root");
+        let root = io.open_dir_nofollow(&root_path).expect("open root");
         let names = io.enumerate(&root).expect("enumerate root");
         assert_eq!(names.len(), 1);
         fs::remove_file(root_path.join("entry")).expect("remove original entry");
         symlink("/definitely/not-the-entry", root_path.join("entry")).expect("replacement link");
 
         let child = io
-            .open_child_nofollow(&root, Path::new("entry").as_os_str())
+            .inspect(&root, Path::new("entry").as_os_str())
             .expect("open replacement without following it");
         assert_eq!(
             io.identity(&child).expect("replacement identity").kind(),
@@ -905,9 +783,9 @@ mod tests {
         fs::write(root_path.join("destination"), b"destination").expect("destination");
 
         let io = UnixSecureTreeIo::new();
-        let root = io.open_root_nofollow(&root_path).expect("open root");
+        let root = io.open_dir_nofollow(&root_path).expect("open root");
         let source = io
-            .open_child_nofollow(&root, OsStr::new("source"))
+            .inspect(&root, OsStr::new("source"))
             .expect("open source");
         assert_error_contains(
             io.rename_noreplace(&root, &source, OsStr::new("destination")),
@@ -942,10 +820,8 @@ mod tests {
         fs::write(root_path.join("entry"), b"original").expect("entry");
 
         let io = UnixSecureTreeIo::new();
-        let root = io.open_root_nofollow(&root_path).expect("open root");
-        let entry = io
-            .open_child_nofollow(&root, OsStr::new("entry"))
-            .expect("open entry");
+        let root = io.open_dir_nofollow(&root_path).expect("open root");
+        let entry = io.inspect(&root, OsStr::new("entry")).expect("open entry");
         fs::remove_file(root_path.join("entry")).expect("remove original");
         fs::write(root_path.join("entry"), b"replacement").expect("replacement");
 
@@ -967,10 +843,8 @@ mod tests {
         fs::write(root_path.join("entry"), b"entry").expect("entry");
 
         let io = UnixSecureTreeIo::new();
-        let root = io.open_root_nofollow(&root_path).expect("open root");
-        let child = io
-            .open_child_nofollow(&root, OsStr::new("entry"))
-            .expect("open child");
+        let root = io.open_dir_nofollow(&root_path).expect("open root");
+        let child = io.inspect(&root, OsStr::new("entry")).expect("open child");
         let identity = io.identity(&child).expect("child identity");
         let metadata = fs::symlink_metadata(root_path.join("entry")).expect("metadata");
 
@@ -986,10 +860,14 @@ mod tests {
         fs::create_dir(&root_path).expect("root");
 
         let io = UnixSecureTreeIo::new();
-        let root = io.open_root_nofollow(&root_path).expect("open root");
-        io.remove_empty_dir(&root, &root.as_node())
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open parent");
+        let root = io
+            .inspect(&parent, OsStr::new("root"))
+            .expect("inspect root");
+        io.open_directory(&root).expect("open root");
+        io.remove_empty_dir(&parent, &root)
             .expect("remove root directory");
-        io.sync_parent(&root).expect("sync containing directory");
+        io.sync_parent(&parent).expect("sync containing directory");
 
         assert!(!root_path.exists());
     }

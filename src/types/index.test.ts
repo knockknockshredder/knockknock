@@ -1,11 +1,12 @@
 import { describe, expect, expectTypeOf, it } from "vitest";
 import type {
   BatchRootResult,
-  ChildErrorDto,
   DeletionMethod,
   ExecuteRootRequest,
   ExecuteRootsRequest,
-  ExecutionStage,
+  FailureReason,
+  FileFailureDto,
+  RecoverableReason,
   OverwriteStatus,
   RootResultDto,
   RootStatus,
@@ -26,17 +27,46 @@ describe("root execution contract", () => {
     >();
     expectTypeOf<TargetAvailability>().toEqualTypeOf<"ready" | "missing" | "blocked">();
     expectTypeOf<RootStatus>().toEqualTypeOf<
-      "destroyed" | "failed" | "cancelled" | "skipped"
+      "overwritten" | "may_be_recoverable" | "failed" | "not_started"
     >();
-    expectTypeOf<ExecutionStage>().toEqualTypeOf<
-      | "preflight"
-      | "overwrite"
-      | "verify"
-      | "rename"
-      | "delete"
-      | "directory_remove"
-      | "journal"
-      | "sync"
+    expectTypeOf<RecoverableReason>().toEqualTypeOf<
+      | "filesystem_not_in_place"
+      | "filesystem_unknown"
+      | "shared_extents"
+      | "compressed"
+      | "sparse"
+      | "data_journaling"
+      | "stored_in_metadata"
+      | "allocation_unknown"
+      | "overwrite_incomplete"
+      | "write_check_failed"
+      | "stream_overwrite_failed"
+      | "removal_not_confirmed"
+      | "encrypted"
+    >();
+    expectTypeOf<FailureReason>().toEqualTypeOf<
+      | "not_found"
+      | "permission_denied"
+      | "in_use"
+      | "read_only_filesystem"
+      | "hard_link"
+      | "link"
+      | "network"
+      | "protected_system"
+      | "protected_mount_root"
+      | "protected_home"
+      | "app_folder"
+      | "other_mount"
+      | "special_file"
+      | "too_deep"
+      | "changed"
+      | "kind_mismatch"
+      | "duplicate_target"
+      | "invalid_path"
+      | "unsupported_method"
+      | "browser_not_closed"
+      | "folder_not_empty"
+      | "io"
     >();
     expectTypeOf<VaultSchemaSource>().toEqualTypeOf<"v1" | "v2">();
     expectTypeOf<DeletionMethod>().toEqualTypeOf<
@@ -44,7 +74,7 @@ describe("root execution contract", () => {
     >();
     expectTypeOf<WriteCheck>().toEqualTypeOf<"off" | "spot" | "full">();
     expectTypeOf<WriteCheckOutcome>().toEqualTypeOf<
-      "not_run" | "passed" | "failed"
+      "not_run" | "passed" | "passed_cached" | "failed"
     >();
     expectTypeOf<OverwriteStatus>().toEqualTypeOf<
       "not_started" | "partial" | "completed"
@@ -73,12 +103,11 @@ describe("root execution contract", () => {
       kind: target.kind,
     };
     const requests: ExecuteRootsRequest = { roots: [request] };
-    const error: ChildErrorDto = {
+    const failure: FileFailureDto = {
       path: "C:\\selected\\root\\child",
-      stage: "verify",
-      error_type: "write_check_failed",
-      message: "write check did not pass",
-      actionable: "Retry the operation",
+      reason: "permission_denied",
+      content_overwritten: false,
+      detail: "Access is denied",
     };
     const result: RootResultDto = {
       target_id: "target-1",
@@ -86,15 +115,21 @@ describe("root execution contract", () => {
       kind: target.kind,
       status: "failed",
       root_removed: false,
-      files_destroyed: 1,
+      files_overwritten: 0,
+      files_may_be_recoverable: 1,
+      files_failed: 1,
+      files_not_started: 0,
       directories_removed: 0,
-      bytes_shredded: 42,
+      links_removed: 0,
+      bytes_overwritten: 42,
       write_check: "failed",
-      errors: [error],
+      recoverable_reasons: [{ reason: "filesystem_unknown", count: 1 }],
+      failures: [failure],
+      on_ssd: false,
     };
-    const batch: BatchRootResult = { roots: [result] };
+    const batch: BatchRootResult = { run_id: "run-1", roots: [result] };
 
-    for (const fixture of [target, metadata, request, requests, error, result, batch]) {
+    for (const fixture of [target, metadata, request, requests, failure, result, batch]) {
       expect(JSON.parse(JSON.stringify(fixture))).toEqual(fixture);
     }
   });
@@ -103,7 +138,7 @@ describe("root execution contract", () => {
     expectTypeOf<"unknown">().not.toMatchTypeOf<TargetKind>();
     expectTypeOf<"unavailable">().not.toMatchTypeOf<TargetAvailability>();
     expectTypeOf<"pending">().not.toMatchTypeOf<RootStatus>();
-    expectTypeOf<"cleanup">().not.toMatchTypeOf<ExecutionStage>();
+    expectTypeOf<"destroyed">().not.toMatchTypeOf<RootStatus>();
     expectTypeOf<"v3">().not.toMatchTypeOf<VaultSchemaSource>();
   });
 });

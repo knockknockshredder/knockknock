@@ -25,6 +25,15 @@ pub trait ProgressReporter: Send + Sync {
     fn on_progress(&self, bytes_written: u64, total: u64);
     fn on_pass_complete(&self, pass: u32, total_passes: u32);
     fn on_file_complete(&self, path: &Path, result: &ShredResult, total_passes: u32);
+    /// The final result of one file, after its removal was tried.
+    fn on_file_result(
+        &self,
+        _path: &Path,
+        _outcome: FileOutcome,
+        _recoverable: Option<RecoverableReason>,
+        _failure: Option<FailureReason>,
+    ) {
+    }
     #[allow(dead_code)] // progress event contract: emits ShredStatus::Error for the frontend listener
     fn on_error(&self, path: &Path, error: &ShredError);
     #[allow(dead_code)] // progress event contract: emits ShredStatus::Warning for the frontend listener

@@ -3,7 +3,7 @@ import { render, screen } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { FileListItem } from "./FileListItem";
-import type { ChildErrorDto, ShredFile } from "@/types";
+import type { FileFailureDto, ShredFile } from "@/types";
 
 const { removeFileMock } = vi.hoisted(() => ({
   removeFileMock: vi.fn(),
@@ -96,21 +96,20 @@ describe("FileListItem", () => {
     ).not.toBeInTheDocument();
   });
 
-  it("renders a retained failed root with its status and first child error", () => {
-    const childError: ChildErrorDto = {
+  it("renders a retained failed root with its status and first failure", () => {
+    const failure: FileFailureDto = {
       path: "C:\\locked\\a.txt",
-      stage: "overwrite",
-      error_type: "AccessDenied",
-      message: "Access is denied",
-      actionable: "Close the file in another app and retry.",
+      reason: "permission_denied",
+      content_overwritten: false,
+      detail: "open for writing: refused",
     };
     render(
       <FileListItem
         file={makeFile({
           status: "error",
-          error: "failed: overwrite: Access is denied",
+          error: "failed: permission_denied: open for writing: refused",
           root_status: "failed",
-          child_errors: [childError],
+          failures: [failure],
         })}
       />
     );
@@ -118,65 +117,52 @@ describe("FileListItem", () => {
     const statusLine = screen.getByText((_, node) => {
       const el = node as HTMLElement | null;
       return (
-        el?.tagName === "P" && el.textContent === "failed: Access is denied"
+        el?.tagName === "P" &&
+        el.textContent === "failed: open for writing: refused"
       );
     });
-    expect(statusLine).toBeInTheDocument();
     // The root status is emphasized visually via the uppercase utility.
     expect(
       statusLine.querySelector("span")?.className
     ).toContain("uppercase");
     expect(
-      screen.getByText("Close the file in another app and retry.")
-    ).toBeInTheDocument();
-    expect(
       screen.getByRole("button", { name: "Retry as admin" })
     ).toBeInTheDocument();
   });
 
-  it("renders the write-check warning for a root whose final write check failed", () => {
-    const childError: ChildErrorDto = {
-      path: "C:\\a.txt",
-      stage: "verify",
-      error_type: "write_check_failed",
-      message: "write check did not pass",
-      actionable: "Inspect the target before retrying",
-    };
+  it("does not offer Retry as admin for a file in use", () => {
     render(
       <FileListItem
         file={makeFile({
           status: "error",
-          error: "failed: verify: write check did not pass",
+          error: "failed: in_use: sharing violation",
           root_status: "failed",
-          write_check: "failed",
-          child_errors: [childError],
+          failures: [
+            {
+              path: "C:\\a.txt",
+              reason: "in_use",
+              content_overwritten: false,
+              detail: "sharing violation",
+            },
+          ],
         })}
       />
     );
 
     expect(
-      screen.getByText(
-        "Deletion completed, but the requested write check did not pass."
-      )
-    ).toBeInTheDocument();
-    expect(
-      screen.getByText("Inspect the target before retrying")
-    ).toBeInTheDocument();
-    // Rendered as a warning, not as a red execution-error line.
-    expect(
-      screen.queryByText(/failed: write check did not pass/)
+      screen.queryByRole("button", { name: "Retry as admin" })
     ).not.toBeInTheDocument();
   });
 
-  it("renders the write-check warning for a destroyed root with a failed outcome", () => {
+  it("renders the write-check warning for a retained root with a failed outcome", () => {
     render(
       <FileListItem
         file={makeFile({
           status: "error",
-          error: "Destroyed but vault save failed: boom",
-          root_status: "destroyed",
+          error: "Deleted but vault save failed: boom",
+          root_status: "may_be_recoverable",
           write_check: "failed",
-          child_errors: [],
+          failures: [],
         })}
       />
     );
@@ -188,20 +174,45 @@ describe("FileListItem", () => {
     ).toBeInTheDocument();
   });
 
-  it("shows the generic error when a retained root has no child errors", () => {
+  it("shows a failure rather than the write-check warning when something failed", () => {
     render(
       <FileListItem
         file={makeFile({
           status: "error",
-          error: "Destroyed but vault save failed: boom",
-          root_status: "destroyed",
-          child_errors: [],
+          root_status: "failed",
+          write_check: "failed",
+          failures: [
+            {
+              path: "C:\\a.txt",
+              reason: "io",
+              content_overwritten: true,
+              detail: "rename failed",
+            },
+          ],
+        })}
+      />
+    );
+
+    expect(screen.getByText(/rename failed/)).toBeInTheDocument();
+    expect(
+      screen.queryByText(/Deletion completed/)
+    ).not.toBeInTheDocument();
+  });
+
+  it("shows the generic error when a retained root has no failures", () => {
+    render(
+      <FileListItem
+        file={makeFile({
+          status: "error",
+          error: "Deleted but vault save failed: boom",
+          root_status: "may_be_recoverable",
+          failures: [],
         })}
       />
     );
 
     expect(
-      screen.getByText("Destroyed but vault save failed: boom")
+      screen.getByText("Deleted but vault save failed: boom")
     ).toBeInTheDocument();
   });
 

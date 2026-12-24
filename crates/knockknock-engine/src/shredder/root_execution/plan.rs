@@ -1,15 +1,15 @@
-use super::{OpenFileShredder, SecureTreeIo};
+use super::{OpenFileShredder, Removal, SecureTreeIo};
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::engine::OverwriteState;
-use crate::shredder::errors::{JournalError, ShredError};
+use crate::shredder::errors::ShredError;
 use crate::shredder::journal::{JournalEntry, JournalStore};
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::{
-    validate_storage_for_method, BatchRootResult, ChildErrorDto, DeletionPolicy,
-    ExecuteRootRequest, ExecuteRootsRequest, ExecutionStage, MediaType, RootResultDto, RootStatus,
-    TargetKind, WriteCheckOutcome,
+    validate_storage_for_method, BatchRootResult, DeletionPolicy, ExecuteRootRequest,
+    ExecuteRootsRequest, FailureReason, FileFailureDto, FileOutcome, MediaType, ReasonCountDto,
+    RecoverableReason, RootResultDto, RootStatus, TargetKind, WriteCheckOutcome,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 
@@ -71,6 +71,8 @@ pub(crate) enum NodeKind {
     RegularFile,
     Directory,
     Link,
+    // Windows has no special files.
+    #[cfg_attr(windows, allow(dead_code))]
     Special,
 }
 
@@ -112,7 +114,7 @@ impl NodeIdentity {
         Self::new(id, mount_id, NodeKind::Directory)
     }
 
-    #[cfg(all(test, feature = "disposable-tests"))]
+    #[cfg(test)]
     pub(crate) fn link(id: u128, mount_id: u64) -> Self {
         Self::new(id, mount_id, NodeKind::Link)
     }
@@ -159,55 +161,23 @@ impl FileShredRequest {
     }
 }
 
-/// Structured outcome of one file's destructive lifecycle (v2, M2/M3).
+/// Structured outcome of one file's overwrite.
 ///
 /// `overwrite_state` is the authoritative decision field: `NotStarted` means
 /// the target is intact (no journal/rename), `Partial` and `Completed` both
-/// proceed to best-effort cleanup. `write_check_status` aggregates the final
-/// read-back result. There is deliberately no `success: bool` — callers
-/// branch on state (M3).
+/// proceed to removal.
 #[derive(Debug)]
 pub(crate) struct FileShredResult {
     pub(crate) overwrite_state: OverwriteState,
     pub(crate) write_check_status: WriteCheckOutcome,
     pub(crate) bytes_shredded: u64,
     pub(crate) issues: Vec<ShredError>,
+    /// Why this file's storage cannot be overwritten in place, if it cannot.
+    pub(crate) recoverable: Option<RecoverableReason>,
 }
 
-#[derive(Debug)]
-struct PlannedNode {
-    parent: DirHandle,
-    handle: NodeHandle,
-    identity: NodeIdentity,
-    kind: NodeKind,
-    name: OsString,
-    trusted_parent_path: PathBuf,
-    diagnostic_path: PathBuf,
-    children: Vec<PlannedNode>,
-}
-
-#[derive(Debug)]
-struct RootPlan {
-    request: ExecuteRootRequest,
-    handle: DirHandle,
-    trusted_parent: Option<DirHandle>,
-    node: PlannedNode,
-}
-
-#[derive(Debug)]
-struct RootFailure {
-    request: ExecuteRootRequest,
-    error: ChildErrorDto,
-}
-
-#[derive(Debug)]
-enum PreflightOutcome {
-    Ready(RootPlan),
-    Failed(RootFailure),
-}
-
-// Production entry point; grew with the M7 per-volume `classify_media`
-// callback (the test wrapper `run_full` mirrors this signature).
+// Grew with the M7 per-volume `classify_media` callback (the test wrapper
+// `run_full` mirrors this signature).
 #[allow(clippy::too_many_arguments)]
 pub(crate) fn execute_roots(
     request: ExecuteRootsRequest,
@@ -219,445 +189,792 @@ pub(crate) fn execute_roots(
     cancel: &CancellationToken,
     classify_media: &dyn Fn(&Path) -> Result<MediaType, ShredError>,
 ) -> BatchRootResult {
-    let mut identities = HashSet::new();
-    let mut requested_paths = Vec::with_capacity(request.roots.len());
-    let mut outcomes = Vec::with_capacity(request.roots.len());
-    // M7: one classification per distinct volume, cached for the batch by
-    // mount identity. Each root is single-volume (inspect_directory rejects
-    // intra-root mount crossings); bind mounts share the device id, so one
-    // representative path (the first root path) per mount_id covers them.
-    let mut media_cache: HashMap<u64, (PathBuf, MediaType)> = HashMap::new();
-    for root in request.roots.iter().cloned() {
-        let path = PathBuf::from(&root.path);
-        outcomes.push(preflight_root(
-            root,
-            io,
-            &mut identities,
-            &requested_paths,
-            policy,
-            &mut media_cache,
-            classify_media,
-        ));
-        requested_paths.push(path);
-    }
-
-    let has_preflight_failure = outcomes
-        .iter()
-        .any(|outcome| matches!(outcome, PreflightOutcome::Failed(_)));
-    if has_preflight_failure {
-        return BatchRootResult {
-            roots: outcomes
-                .into_iter()
-                .map(|outcome| match outcome {
-                    PreflightOutcome::Failed(failure) => {
-                        failed_result(failure.request, vec![failure.error])
-                    }
-                    PreflightOutcome::Ready(plan) => skipped_result(plan.request),
-                })
-                .collect(),
-        };
-    }
-
-    let mut results = Vec::with_capacity(outcomes.len());
-    let mut execution_stopped = false;
-    for outcome in outcomes {
-        let PreflightOutcome::Ready(plan) = outcome else {
-            unreachable!("preflight failure handled above")
-        };
-
-        if execution_stopped {
-            results.push(skipped_result(plan.request));
+    let roots = request.roots;
+    let order = RootOrder::of(&roots);
+    let mut run = Run {
+        policy,
+        io,
+        file_shredder,
+        journal,
+        progress,
+        cancel,
+        classify_media,
+        media: HashMap::new(),
+        parent: None,
+        skip: HashSet::new(),
+    };
+    let mut results: Vec<Option<RootResultDto>> = roots.iter().map(|_| None).collect();
+    for &index in &order.run {
+        let request = &roots[index];
+        let mut tally = Tally::default();
+        if order.duplicate[index] {
+            run.fail_root(
+                &mut tally,
+                request,
+                &ShredError::refused(FailureReason::DuplicateTarget, "the same path twice"),
+            );
+            results[index] = Some(tally.finish(request, false, false, None));
             continue;
         }
-        if cancel.is_cancelled() {
-            execution_stopped = true;
-            results.push(cancelled_result(plan.request));
-            continue;
-        }
-
-        let request = plan.request.clone();
-        let mut result =
-            RootExecution::new(plan.request, plan.handle, plan.trusted_parent, plan.node);
-        match result.execute(io, file_shredder, journal, progress, cancel) {
-            Ok(()) => {}
-            Err(ExecuteError::Cancelled) => {
-                // Stop-after-current-file (D7): the current file completed its
-                // destructive lifecycle; counters are preserved, no error is
-                // pushed, and no "irreversible partial destruction"
-                // augmentation applies (Failed-only). Real per-file issues
-                // take precedence over cancellation.
-                result.status = if result.errors.is_empty() {
-                    RootStatus::Cancelled
-                } else {
-                    RootStatus::Failed
-                };
-                execution_stopped = true;
-            }
-            Err(ExecuteError::Failed(mut error)) => {
-                if result.partial_destruction || result.bytes_shredded > 0 {
-                    error.message = format!(
-                        "{}; previous overwrites are irreversible partial destruction",
-                        error.message
-                    );
-                    error.actionable = "Previous overwrites are irreversible; preserve the containing directory and investigate before retrying".to_string();
-                }
-                result.errors.push(error);
-                result.root_removed = false;
-                result.status = RootStatus::Failed;
-                execution_stopped = true;
-            }
-        }
-        results.push(result.finish(request));
+        // Roots selected inside this one already ran: the walk leaves what is
+        // still there alone and takes over their worst status.
+        run.skip = order.nested[index]
+            .iter()
+            .map(|&nested| order.keys[nested].clone())
+            .collect();
+        let inherited = order.nested[index]
+            .iter()
+            .filter_map(|&nested| results[nested].as_ref().map(|result| result.status))
+            .max();
+        let (root_removed, on_ssd) = run.root(request, &mut tally);
+        results[index] = Some(tally.finish(request, root_removed, on_ssd, inherited));
     }
+    run.release_parent();
 
-    BatchRootResult { roots: results }
+    BatchRootResult {
+        run_id: new_run_id(),
+        roots: results.into_iter().flatten().collect(),
+    }
 }
 
-fn preflight_root(
-    request: ExecuteRootRequest,
-    io: &dyn SecureTreeIo,
-    identities: &mut HashSet<NodeIdentity>,
-    requested_paths: &[PathBuf],
+/// An identifier for one run. It only tells runs apart, so a failed random
+/// source leaves it zeroed instead of stopping the deletion.
+fn new_run_id() -> String {
+    let mut bytes = [0u8; 16];
+    let _ = getrandom::getrandom(&mut bytes);
+    format!("{:032x}", u128::from_ne_bytes(bytes))
+}
+
+/// Path components for comparing selected roots; case-folded where the usual
+/// filesystem ignores case. `OsString` keeps names that are not Unicode apart.
+type PathKey = Vec<OsString>;
+
+fn path_key(path: &Path) -> PathKey {
+    path.components()
+        .map(|component| {
+            let part = component.as_os_str();
+            if cfg!(windows) {
+                part.to_ascii_lowercase()
+            } else {
+                part.to_os_string()
+            }
+        })
+        .collect()
+}
+
+/// Which roots run when: a root selected inside another runs before it.
+struct RootOrder {
+    keys: Vec<PathKey>,
+    duplicate: Vec<bool>,
+    /// For each root, the roots whose nearest selected ancestor it is.
+    nested: Vec<Vec<usize>>,
+    run: Vec<usize>,
+}
+
+impl RootOrder {
+    fn of(roots: &[ExecuteRootRequest]) -> Self {
+        let keys: Vec<PathKey> = roots
+            .iter()
+            .map(|root| path_key(Path::new(&root.path)))
+            .collect();
+        let mut first: HashMap<&[OsString], usize> = HashMap::new();
+        let duplicate: Vec<bool> = keys
+            .iter()
+            .enumerate()
+            .map(|(index, key)| *first.entry(key.as_slice()).or_insert(index) != index)
+            .collect();
+        let mut nested = vec![Vec::new(); roots.len()];
+        let mut top = vec![true; roots.len()];
+        for (index, key) in keys.iter().enumerate() {
+            if duplicate[index] {
+                continue;
+            }
+            let ancestor = (1..key.len())
+                .rev()
+                .find_map(|length| first.get(&key[..length]));
+            if let Some(&ancestor) = ancestor {
+                nested[ancestor].push(index);
+                top[index] = false;
+            }
+        }
+
+        // Request order, except that nested roots come before their ancestor.
+        // Consecutive roots otherwise stay consecutive, so they share one
+        // opened parent.
+        let mut run = Vec::with_capacity(roots.len());
+        for index in (0..roots.len()).filter(|&index| top[index]) {
+            Self::descendants_first(index, &nested, &mut run);
+        }
+        Self {
+            keys,
+            duplicate,
+            nested,
+            run,
+        }
+    }
+
+    fn descendants_first(index: usize, nested: &[Vec<usize>], run: &mut Vec<usize>) {
+        for &inner in &nested[index] {
+            Self::descendants_first(inner, nested, run);
+        }
+        run.push(index);
+    }
+}
+
+/// What one root's walk found.
+#[derive(Default)]
+struct Tally {
+    files_overwritten: u64,
+    files_may_be_recoverable: u64,
+    files_failed: u64,
+    files_not_started: u64,
+    directories_removed: u64,
+    links_removed: u64,
+    bytes_overwritten: u64,
+    write_check: Option<WriteCheckOutcome>,
+    reasons: BTreeMap<RecoverableReason, u64>,
+    failures: Vec<FileFailureDto>,
+    /// Stop left something of this root untouched, files or not.
+    stopped: bool,
+}
+
+impl Tally {
+    fn fail(&mut self, path: &Path, error: &ShredError, content_overwritten: bool) {
+        self.failures.push(FileFailureDto {
+            path: path.to_string_lossy().into_owned(),
+            reason: error.failure_reason(),
+            content_overwritten,
+            detail: error.to_string(),
+        });
+    }
+
+    fn recoverable(&mut self, reason: Option<RecoverableReason>) {
+        if let Some(reason) = reason {
+            *self.reasons.entry(reason).or_default() += 1;
+        }
+    }
+
+    fn finish(
+        self,
+        request: &ExecuteRootRequest,
+        root_removed: bool,
+        on_ssd: bool,
+        inherited: Option<RootStatus>,
+    ) -> RootResultDto {
+        let own = if !self.failures.is_empty() {
+            RootStatus::Failed
+        } else if self.stopped || self.files_not_started > 0 {
+            RootStatus::NotStarted
+        } else if !self.reasons.is_empty() {
+            RootStatus::MayBeRecoverable
+        } else {
+            RootStatus::Overwritten
+        };
+        RootResultDto {
+            target_id: request.target_id.clone(),
+            requested_path: request.path.clone(),
+            kind: request.kind,
+            status: inherited.map_or(own, |inherited| own.max(inherited)),
+            root_removed,
+            files_overwritten: self.files_overwritten,
+            files_may_be_recoverable: self.files_may_be_recoverable,
+            files_failed: self.files_failed,
+            files_not_started: self.files_not_started,
+            directories_removed: self.directories_removed,
+            links_removed: self.links_removed,
+            bytes_overwritten: self.bytes_overwritten,
+            write_check: self.write_check.unwrap_or(WriteCheckOutcome::NotRun),
+            recoverable_reasons: self
+                .reasons
+                .into_iter()
+                .map(|(reason, count)| ReasonCountDto { reason, count })
+                .collect(),
+            failures: self.failures,
+            on_ssd,
+        }
+    }
+}
+
+/// An inspected item and where it sits.
+struct Item<'a> {
+    parent: DirHandle,
+    node: NodeHandle,
+    identity: NodeIdentity,
+    path: &'a Path,
+    /// Directory depth below the root.
+    depth: usize,
+    /// False on FAT32 and exFAT: one handle is held to removal, nothing is
+    /// renamed and no journal record is written.
+    stable_ids: bool,
+    /// What the volume allows for entries without content to overwrite.
+    volume: Option<RecoverableReason>,
+}
+
+/// The name is gone, and whether its removal was confirmed durable.
+struct Removed {
+    gone: bool,
+    confirmed: bool,
+}
+
+struct Run<'a> {
     policy: DeletionPolicy,
-    media_cache: &mut HashMap<u64, (PathBuf, MediaType)>,
-    classify_media: &dyn Fn(&Path) -> Result<MediaType, ShredError>,
-) -> PreflightOutcome {
-    let path = PathBuf::from(&request.path);
-    if let Err(error) = validate_root_path(&path) {
-        return PreflightOutcome::Failed(RootFailure {
-            error: child_error(&path, ExecutionStage::Preflight, error),
-            request,
-        });
-    }
-    if requested_paths
-        .iter()
-        .any(|existing| roots_overlap(&path, existing))
-    {
-        return PreflightOutcome::Failed(RootFailure {
-            error: child_error(
-                &path,
-                ExecutionStage::Preflight,
-                ShredError::ValidationFailed("parent/child root overlap".to_string()),
-            ),
-            request,
-        });
-    }
+    io: &'a dyn SecureTreeIo,
+    file_shredder: &'a dyn OpenFileShredder,
+    journal: &'a JournalStore,
+    progress: &'a dyn ProgressReporter,
+    cancel: &'a CancellationToken,
+    classify_media: &'a dyn Fn(&Path) -> Result<MediaType, ShredError>,
+    media: HashMap<u64, MediaType>,
+    /// The last root's parent, kept so that consecutive file roots of one
+    /// folder open it once.
+    parent: Option<(PathBuf, DirHandle, NodeIdentity)>,
+    /// Roots selected inside the current one.
+    skip: HashSet<PathKey>,
+}
 
-    let handle = match io.open_root_nofollow(&path) {
-        Ok(handle) => handle,
-        Err(error) => {
-            return PreflightOutcome::Failed(RootFailure {
-                error: child_error(&path, ExecutionStage::Preflight, error),
-                request,
-            })
+impl Run<'_> {
+    fn release_parent(&mut self) {
+        if let Some((_, handle, _)) = self.parent.take() {
+            self.io.close(&handle.as_node());
         }
-    };
-    let node_handle = handle.as_node();
-    let identity = match io.identity(&node_handle) {
-        Ok(identity) => identity,
-        Err(error) => {
-            return PreflightOutcome::Failed(RootFailure {
-                error: child_error(&path, ExecutionStage::Preflight, error),
-                request,
-            })
+    }
+
+    fn open_parent(&mut self, path: &Path) -> Result<(DirHandle, NodeIdentity), ShredError> {
+        if let Some((cached, handle, identity)) = &self.parent {
+            if cached == path {
+                return Ok((*handle, *identity));
+            }
         }
-    };
-
-    if let Err(error) = validate_root_kind(request.kind, identity.kind()) {
-        return PreflightOutcome::Failed(RootFailure {
-            error: child_error(&path, ExecutionStage::Preflight, error),
-            request,
-        });
-    }
-    if !identities.insert(identity) {
-        return PreflightOutcome::Failed(RootFailure {
-            error: child_error(
-                &path,
-                ExecutionStage::Preflight,
-                ShredError::ValidationFailed("duplicate node identity".to_string()),
-            ),
-            request,
-        });
+        self.release_parent();
+        let handle = self.io.open_dir_nofollow(path)?;
+        let identity = match self.io.identity(&handle.as_node()) {
+            Ok(identity) if identity.kind() == NodeKind::Directory => identity,
+            other => {
+                self.io.close(&handle.as_node());
+                other?;
+                return Err(ShredError::refused(
+                    FailureReason::Changed,
+                    "file root parent is not a directory",
+                ));
+            }
+        };
+        self.parent = Some((path.to_path_buf(), handle, identity));
+        Ok((handle, identity))
     }
 
-    // M7: the Legacy 3-pass method is only permitted on confirmed magnetic
-    // HDD storage. One representative path per distinct volume (the first
-    // root path on that mount) is classified once per batch; any volume not
-    // confirmed Hdd — or any classifier error — fails this root's preflight
-    // (fail closed), which aborts the whole batch before mutation via the
-    // existing any-preflight-failure semantics. Automatic never classifies.
-    if policy.requires_hdd() {
-        let mount_id = identity.mount_id();
-        let media = match media_cache.get(&mount_id) {
-            Some((_, media)) => *media,
+    fn fail_root(&self, tally: &mut Tally, request: &ExecuteRootRequest, error: &ShredError) {
+        let path = Path::new(&request.path);
+        if request.kind == TargetKind::File {
+            self.fail_file(tally, path, error, false);
+        } else {
+            tally.fail(path, error, false);
+        }
+    }
+
+    fn fail_file(&self, tally: &mut Tally, path: &Path, error: &ShredError, overwritten: bool) {
+        tally.files_failed += 1;
+        tally.fail(path, error, overwritten);
+        self.progress.on_file_result(
+            path,
+            FileOutcome::Failed,
+            None,
+            Some(error.failure_reason()),
+        );
+    }
+
+    /// Open, check and delete one selected root. Returns whether the root was
+    /// removed and whether it lives on an SSD.
+    fn root(&mut self, request: &ExecuteRootRequest, tally: &mut Tally) -> (bool, bool) {
+        let path = PathBuf::from(&request.path);
+        let checked =
+            validate_root_path(&path).and_then(|()| match (path.parent(), path.file_name()) {
+                (Some(parent), Some(name)) => Ok((parent, name)),
+                _ => Err(ShredError::refused(
+                    FailureReason::InvalidPath,
+                    "execution target has no original basename",
+                )),
+            });
+        let (parent_path, name) = match checked {
+            Ok(parts) => parts,
+            Err(error) => {
+                self.fail_root(tally, request, &error);
+                return (false, false);
+            }
+        };
+        let (parent, parent_identity) = match self.open_parent(parent_path) {
+            Ok(parent) => parent,
+            Err(_) if self.cancel.is_cancelled() => {
+                tally.stopped = true;
+                return (false, false);
+            }
+            Err(error) => {
+                self.fail_root(tally, request, &error);
+                return (false, false);
+            }
+        };
+        if self.cancel.is_cancelled() {
+            tally.stopped = true;
+            tally.files_not_started +=
+                self.count(parent, parent_identity.mount_id(), name, &path, 0);
+            return (false, false);
+        }
+
+        let node = match self.io.inspect(&parent, name) {
+            Ok(node) => node,
+            Err(error) => {
+                self.fail_root(tally, request, &error);
+                return (false, false);
+            }
+        };
+        let checked = self.check_root(request, &path, &node, parent, parent_identity);
+        let outcome = match checked {
+            Ok((identity, on_ssd, stable_ids)) => {
+                let volume = self.io.volume_expectation(&parent);
+                let gone = self.item(
+                    &Item {
+                        parent,
+                        node,
+                        identity,
+                        path: &path,
+                        depth: 0,
+                        stable_ids,
+                        volume,
+                    },
+                    tally,
+                );
+                (gone, on_ssd)
+            }
+            Err(error) => {
+                self.fail_root(tally, request, &error);
+                (false, false)
+            }
+        };
+        self.io.close(&node);
+        outcome
+    }
+
+    fn check_root(
+        &mut self,
+        request: &ExecuteRootRequest,
+        path: &Path,
+        node: &NodeHandle,
+        parent: DirHandle,
+        parent_identity: NodeIdentity,
+    ) -> Result<(NodeIdentity, bool, bool), ShredError> {
+        let identity = self.io.identity(node)?;
+        validate_root_kind(request.kind, identity.kind())?;
+        if identity.mount_id() != parent_identity.mount_id() {
+            return Err(ShredError::refused(
+                FailureReason::OtherMount,
+                "mount crossing detected at the execution root",
+            ));
+        }
+        let on_ssd = self.check_media(path, identity.mount_id())?;
+        let stable_ids = self.io.has_stable_ids(&parent)?;
+        Ok((identity, on_ssd, stable_ids))
+    }
+
+    /// One classification per volume. The legacy 3-pass method needs a
+    /// confirmed HDD and fails closed; otherwise media only labels the result.
+    fn check_media(&mut self, path: &Path, mount_id: u64) -> Result<bool, ShredError> {
+        let media = match self.media.get(&mount_id) {
+            Some(media) => *media,
             None => {
-                let media = match classify_media(&path) {
+                let media = match (self.classify_media)(path) {
                     Ok(media) => media,
-                    Err(error) => {
-                        return PreflightOutcome::Failed(RootFailure {
-                            error: child_error(&path, ExecutionStage::Preflight, error),
-                            request,
-                        })
+                    Err(error) if self.policy.requires_hdd() => {
+                        return Err(ShredError::refused(
+                            FailureReason::UnsupportedMethod,
+                            error.to_string(),
+                        ))
                     }
+                    Err(_) => MediaType::Unknown,
                 };
-                media_cache.insert(mount_id, (path.clone(), media));
+                self.media.insert(mount_id, media);
                 media
             }
         };
-        // The pure rule reports an empty path; re-raise it with the root
-        // path so the structured error points at the real target (M11).
-        if let Err(ShredError::UnsupportedStorageForMethod { method, media, .. }) =
-            validate_storage_for_method(policy.method, media)
-        {
-            return PreflightOutcome::Failed(RootFailure {
-                error: child_error(
-                    &path,
-                    ExecutionStage::Preflight,
-                    ShredError::UnsupportedStorageForMethod {
-                        path: path.clone(),
-                        method,
-                        media,
-                    },
-                ),
-                request,
-            });
-        }
-    }
-
-    // M6 preflight: a regular-file root with more than one hard link is
-    // blocked before any mutation — shredding one name would silently leave
-    // the data reachable through the sibling. Query errors fail closed.
-    let kind = identity.kind();
-    if kind == NodeKind::RegularFile {
-        let count = match io.link_count(&node_handle) {
-            Ok(count) => count,
-            Err(error) => {
-                return PreflightOutcome::Failed(RootFailure {
-                    error: child_error(&path, ExecutionStage::Preflight, error),
-                    request,
-                })
-            }
-        };
-        if count > 1 {
-            return PreflightOutcome::Failed(RootFailure {
-                error: child_error(
-                    &path,
-                    ExecutionStage::Preflight,
-                    ShredError::HardLinkBlocked {
-                        path: path.clone(),
-                        count,
-                    },
-                ),
-                request,
-            });
-        }
-    }
-
-    let kind = identity.kind();
-    let root_name = match path.file_name().map(OsStr::to_os_string) {
-        Some(name) => name,
-        None => {
-            return PreflightOutcome::Failed(RootFailure {
-                error: child_error(
-                    &path,
-                    ExecutionStage::Preflight,
-                    ShredError::ValidationFailed(
-                        "execution target has no original basename".to_string(),
-                    ),
-                ),
-                request,
-            })
-        }
-    };
-    let trusted_parent = if kind == NodeKind::RegularFile {
-        let parent_path = match path.parent() {
-            Some(parent) => parent,
-            None => {
-                return PreflightOutcome::Failed(RootFailure {
-                    error: child_error(
-                        &path,
-                        ExecutionStage::Preflight,
-                        ShredError::ValidationFailed(
-                            "file root has no containing directory".to_string(),
-                        ),
-                    ),
-                    request,
-                })
-            }
-        };
-        let parent = match io.open_root_nofollow(parent_path) {
-            Ok(parent) => parent,
-            Err(error) => {
-                return PreflightOutcome::Failed(RootFailure {
-                    error: child_error(&path, ExecutionStage::Preflight, error),
-                    request,
-                })
-            }
-        };
-        let parent_identity = match io.identity(&parent.as_node()) {
-            Ok(identity) => identity,
-            Err(error) => {
-                return PreflightOutcome::Failed(RootFailure {
-                    error: child_error(&path, ExecutionStage::Preflight, error),
-                    request,
-                })
-            }
-        };
-        if parent_identity.kind() != NodeKind::Directory {
-            return PreflightOutcome::Failed(RootFailure {
-                error: child_error(
-                    &path,
-                    ExecutionStage::Preflight,
-                    ShredError::ValidationFailed("file root parent is not a directory".to_string()),
-                ),
-                request,
-            });
-        }
-        if parent_identity.mount_id() != identity.mount_id() {
-            return PreflightOutcome::Failed(RootFailure {
-                error: child_error(
-                    &path,
-                    ExecutionStage::Preflight,
-                    ShredError::ValidationFailed(
-                        "file root parent mount does not match the root".to_string(),
-                    ),
-                ),
-                request,
-            });
-        }
-        Some(parent)
-    } else {
-        None
-    };
-
-    let children = if kind == NodeKind::Directory {
-        match inspect_directory(&handle, &path, identity.mount_id(), 0, io, identities) {
-            Ok(children) => children,
-            Err(error) => {
-                return PreflightOutcome::Failed(RootFailure {
-                    error: child_error(&path, ExecutionStage::Preflight, error),
-                    request,
-                })
-            }
-        }
-    } else {
-        Vec::new()
-    };
-
-    PreflightOutcome::Ready(RootPlan {
-        request,
-        handle,
-        trusted_parent,
-        node: PlannedNode {
-            parent: trusted_parent.unwrap_or(handle),
-            handle: node_handle,
-            identity,
-            kind,
-            name: root_name,
-            trusted_parent_path: path.parent().map(Path::to_path_buf).unwrap_or_default(),
-            diagnostic_path: path,
-            children,
-        },
-    })
-}
-
-fn inspect_directory(
-    parent: &DirHandle,
-    diagnostic_path: &Path,
-    root_mount_id: u64,
-    depth: usize,
-    io: &dyn SecureTreeIo,
-    identities: &mut HashSet<NodeIdentity>,
-) -> Result<Vec<PlannedNode>, ShredError> {
-    if depth >= MAX_DEPTH {
-        return Err(ShredError::ValidationFailed(format!(
-            "directory depth limit ({MAX_DEPTH}) exceeded"
-        )));
-    }
-
-    let children = io.enumerate(parent)?;
-    let mut plans = Vec::with_capacity(children.len());
-    for child_name in children {
-        validate_child_name(child_name.as_os_str())?;
-        let node = io.open_child_nofollow(parent, child_name.as_os_str())?;
-        let identity = io.identity(&node)?;
-
-        if identity.mount_id() != root_mount_id {
-            return Err(ShredError::ValidationFailed(
-                "mount crossing detected".to_string(),
-            ));
-        }
-        if !identities.insert(identity) {
-            return Err(ShredError::ValidationFailed(
-                "duplicate node identity".to_string(),
-            ));
-        }
-
-        let child_path = diagnostic_path.join(child_name.as_os_str());
-        let kind = identity.kind();
-        // M6 preflight: a hard-linked regular file inside a directory root
-        // blocks the WHOLE batch before any mutation. Query errors fail
-        // closed. Hard links elsewhere in the tree are not an issue — only
-        // the data-bearing files are enumerated targets.
-        if kind == NodeKind::RegularFile {
-            let count = io.link_count(&node)?;
-            if count > 1 {
-                return Err(ShredError::HardLinkBlocked {
-                    path: child_path.clone(),
-                    count,
+        if self.policy.requires_hdd() {
+            // The pure rule reports an empty path; re-raise it with the root
+            // path so the structured error points at the real target (M11).
+            if let Err(ShredError::UnsupportedStorageForMethod { method, media, .. }) =
+                validate_storage_for_method(self.policy.method, media)
+            {
+                return Err(ShredError::UnsupportedStorageForMethod {
+                    path: path.to_path_buf(),
+                    method,
+                    media,
                 });
             }
         }
-        let nested = if kind == NodeKind::Directory {
-            let child_dir = node.as_dir();
-            inspect_directory(
-                &child_dir,
-                &child_path,
-                root_mount_id,
-                depth + 1,
-                io,
-                identities,
-            )?
-        } else {
-            if kind == NodeKind::Special {
-                return Err(ShredError::ValidationFailed(
-                    "special files are not safe execution targets".to_string(),
-                ));
+        Ok(media == MediaType::Ssd)
+    }
+
+    /// Delete one inspected item. Returns false when its name may still be
+    /// there.
+    fn item(&self, item: &Item<'_>, tally: &mut Tally) -> bool {
+        match item.identity.kind() {
+            NodeKind::RegularFile => self.file(item, tally),
+            NodeKind::Directory => self.directory(item, tally),
+            NodeKind::Link => self.link(item, tally),
+            NodeKind::Special => {
+                tally.fail(
+                    item.path,
+                    &ShredError::refused(
+                        FailureReason::SpecialFile,
+                        "special files are not safe execution targets",
+                    ),
+                    false,
+                );
+                false
             }
-            Vec::new()
+        }
+    }
+
+    fn link(&self, item: &Item<'_>, tally: &mut Tally) -> bool {
+        match self.io.unlink_leaf(&item.parent, &item.node) {
+            Ok(removal) => {
+                let gone = self.settle(item, removal, tally);
+                tally.links_removed += u64::from(gone);
+                gone
+            }
+            Err(error) => {
+                tally.fail(item.path, &error, false);
+                false
+            }
+        }
+    }
+
+    /// Note why a removed folder or link may be recoverable. Returns whether
+    /// its name is gone.
+    fn settle(&self, item: &Item<'_>, removal: Removal, tally: &mut Tally) -> bool {
+        let removed = self.confirm(&item.parent, removal);
+        tally.recoverable(if removed.confirmed {
+            item.volume
+        } else {
+            Some(RecoverableReason::RemovalNotConfirmed)
+        });
+        removed.gone
+    }
+
+    fn confirm(&self, parent: &DirHandle, removal: Removal) -> Removed {
+        let gone = removal == Removal::Confirmed;
+        let synced = self.io.sync_parent(parent).is_ok();
+        Removed {
+            gone,
+            confirmed: gone && synced,
+        }
+    }
+
+    fn directory(&self, item: &Item<'_>, tally: &mut Tally) -> bool {
+        if item.depth >= MAX_DEPTH {
+            tally.fail(
+                item.path,
+                &ShredError::refused(
+                    FailureReason::TooDeep,
+                    format!("directory depth limit ({MAX_DEPTH}) exceeded"),
+                ),
+                false,
+            );
+            return false;
+        }
+        let (dir, names) = match self.list(&item.node) {
+            Ok(listed) => listed,
+            Err(error) => {
+                tally.fail(item.path, &error, false);
+                return false;
+            }
         };
 
-        plans.push(PlannedNode {
-            parent: *parent,
-            handle: node,
-            identity,
-            kind,
-            name: child_name.0,
-            trusted_parent_path: diagnostic_path.to_path_buf(),
-            diagnostic_path: child_path,
-            children: nested,
-        });
+        let mut leftovers = false;
+        for name in names {
+            let name = name.as_os_str();
+            let path = item.path.join(name);
+            if !self.skip.is_empty() && self.skip.contains(&path_key(&path)) {
+                leftovers = true;
+                continue;
+            }
+            if self.cancel.is_cancelled() {
+                tally.stopped = true;
+                tally.files_not_started +=
+                    self.count(dir, item.identity.mount_id(), name, &path, item.depth + 1);
+                leftovers = true;
+                continue;
+            }
+            leftovers |= !self.child(item, dir, name, &path, tally);
+        }
+
+        // Its children already say why a folder stays; no extra line.
+        if leftovers {
+            return false;
+        }
+        if self.cancel.is_cancelled() {
+            tally.stopped = true;
+            return false;
+        }
+        match self.io.remove_empty_dir(&item.parent, &item.node) {
+            Ok(removal) => {
+                let gone = self.settle(item, removal, tally);
+                tally.directories_removed += u64::from(gone);
+                gone
+            }
+            Err(error) => {
+                tally.fail(item.path, &error, false);
+                false
+            }
+        }
     }
-    Ok(plans)
+
+    fn list(&self, node: &NodeHandle) -> Result<(DirHandle, Vec<ChildName>), ShredError> {
+        let dir = self.io.open_directory(node)?;
+        Ok((dir, self.io.enumerate(&dir)?))
+    }
+
+    /// Inspect and delete one directory entry. Returns false when it may still
+    /// be there.
+    fn child(
+        &self,
+        directory: &Item<'_>,
+        dir: DirHandle,
+        name: &OsStr,
+        path: &Path,
+        tally: &mut Tally,
+    ) -> bool {
+        let node = match validate_child_name(name).and_then(|()| self.io.inspect(&dir, name)) {
+            Ok(node) => node,
+            Err(error) => {
+                tally.fail(path, &error, false);
+                // A vanished entry does not keep its folder.
+                return error.failure_reason() == FailureReason::NotFound;
+            }
+        };
+        let gone = match self.io.identity(&node) {
+            Ok(identity) if identity.mount_id() == directory.identity.mount_id() => self.item(
+                &Item {
+                    parent: dir,
+                    node,
+                    identity,
+                    path,
+                    depth: directory.depth + 1,
+                    stable_ids: directory.stable_ids,
+                    volume: directory.volume,
+                },
+                tally,
+            ),
+            Ok(_) => {
+                tally.fail(
+                    path,
+                    &ShredError::refused(FailureReason::OtherMount, "mount crossing detected"),
+                    false,
+                );
+                false
+            }
+            Err(error) => {
+                tally.fail(path, &error, false);
+                false
+            }
+        };
+        self.io.close(&node);
+        gone
+    }
+
+    /// Count the files under one entry without changing anything.
+    fn count(
+        &self,
+        parent: DirHandle,
+        mount_id: u64,
+        name: &OsStr,
+        path: &Path,
+        depth: usize,
+    ) -> u64 {
+        if !self.skip.is_empty() && self.skip.contains(&path_key(path)) {
+            return 0;
+        }
+        let Ok(node) = self.io.inspect(&parent, name) else {
+            return 0;
+        };
+        let files = match self.io.identity(&node) {
+            Ok(identity) if identity.mount_id() != mount_id => 0,
+            Ok(identity) if identity.kind() == NodeKind::RegularFile => 1,
+            Ok(identity) if identity.kind() == NodeKind::Directory && depth < MAX_DEPTH => {
+                self.list(&node).map_or(0, |(dir, names)| {
+                    names
+                        .iter()
+                        .map(|child| {
+                            let child = child.as_os_str();
+                            self.count(dir, mount_id, child, &path.join(child), depth + 1)
+                        })
+                        .sum()
+                })
+            }
+            _ => 0,
+        };
+        self.io.close(&node);
+        files
+    }
+
+    /// Overwrite and remove one file. Every way out reports its outcome.
+    fn file(&self, item: &Item<'_>, tally: &mut Tally) -> bool {
+        let result = match self.overwrite(item) {
+            Ok(result) => result,
+            Err(error) => {
+                self.fail_file(tally, item.path, &error, false);
+                return false;
+            }
+        };
+        tally.bytes_overwritten += result.bytes_shredded;
+        if result.overwrite_state == OverwriteState::NotStarted {
+            let error = result.issues.into_iter().next().unwrap_or_else(|| {
+                ShredError::refused(FailureReason::Io, "the overwrite did not start")
+            });
+            self.fail_file(tally, item.path, &error, false);
+            return false;
+        }
+        tally.write_check = tally.write_check.max(Some(result.write_check_status));
+
+        let overwritten = result.bytes_shredded > 0;
+        let removed = match self.remove_file(item) {
+            Ok(removed) => removed,
+            Err(error) => {
+                self.fail_file(tally, item.path, &error, overwritten);
+                return false;
+            }
+        };
+        let reason = if !removed.confirmed {
+            Some(RecoverableReason::RemovalNotConfirmed)
+        } else if result.overwrite_state == OverwriteState::Partial {
+            Some(RecoverableReason::OverwriteIncomplete)
+        } else if result.write_check_status == WriteCheckOutcome::Failed {
+            Some(RecoverableReason::WriteCheckFailed)
+        } else {
+            result.recoverable
+        };
+        let outcome = match reason {
+            None => {
+                tally.files_overwritten += 1;
+                FileOutcome::Overwritten
+            }
+            Some(_) => {
+                tally.files_may_be_recoverable += 1;
+                FileOutcome::MayBeRecoverable
+            }
+        };
+        tally.recoverable(reason);
+        self.progress
+            .on_file_result(item.path, outcome, reason, None);
+        removed.gone
+    }
+
+    /// Everything up to and including the overwrite. An error here leaves the
+    /// content untouched.
+    fn overwrite(&self, item: &Item<'_>) -> Result<FileShredResult, ShredError> {
+        // Shredding one name of a hard-linked file would leave the data
+        // reachable through the others. A failed query fails closed.
+        let count = self.io.link_count(&item.node)?;
+        if count > 1 {
+            return Err(ShredError::HardLinkBlocked {
+                path: item.path.to_path_buf(),
+                count,
+            });
+        }
+        self.io.check_removable(&item.parent, &item.node)?;
+        let file = self.io.open_regular_for_shred(&item.node)?;
+        self.file_shredder.shred_open_file(
+            file,
+            item.identity,
+            &FileShredRequest::new(item.path.to_path_buf()),
+        )
+    }
+
+    /// journal -> rename -> sync -> unlink -> sync -> clear. Without stable
+    /// file identifiers the verified handle is unlinked directly.
+    fn remove_file(&self, item: &Item<'_>) -> Result<Removed, ShredError> {
+        let (parent, node) = (&item.parent, &item.node);
+        if !item.stable_ids {
+            let removal = self.io.unlink_leaf(parent, node)?;
+            return Ok(self.confirm(parent, removal));
+        }
+
+        let parent_path = item.path.parent().unwrap_or(item.path);
+        let new_name = OsString::from(format!(".knockknock-{:032x}", item.identity.id()));
+        let parent_identity = self.io.identity(&parent.as_node())?;
+        let journal_error = |error: crate::shredder::errors::JournalError| {
+            ShredError::refused(FailureReason::Io, error.to_string())
+        };
+        let entry = JournalEntry::for_root_rename(
+            parent_path,
+            parent_identity,
+            &new_name,
+            item.identity,
+            item.identity.kind(),
+        )
+        .map_err(journal_error)?;
+        self.journal.append(entry.clone()).map_err(journal_error)?;
+
+        self.io.rename_noreplace(parent, node, &new_name)?;
+        let removal = self
+            .io
+            .sync_parent(parent)
+            .map_err(|error| (error, "rename durability sync failed"))
+            .and_then(|()| {
+                self.io
+                    .unlink_leaf(parent, node)
+                    .map_err(|error| (error, "deletion failed"))
+            });
+        let removal = match removal {
+            Ok(removal) => removal,
+            Err((error, what)) => return Err(self.roll_back(item, error, what)),
+        };
+
+        let removed = self.confirm(parent, removal);
+        if removed.confirmed {
+            // The file is gone either way; the record stays for recovery.
+            if let Err(error) = self.journal.clear(&entry) {
+                self.progress.on_warning(item.path, &error.to_string());
+            }
+        }
+        Ok(removed)
+    }
+
+    /// Put the original name back after the removal of a renamed file failed.
+    fn roll_back(&self, item: &Item<'_>, error: ShredError, what: &str) -> ShredError {
+        let Some(name) = item.path.file_name() else {
+            return error;
+        };
+        let rollback = self
+            .io
+            .rename_noreplace(&item.parent, &item.node, name)
+            .and_then(|_| self.io.sync_parent(&item.parent));
+        match rollback {
+            Ok(()) => error,
+            Err(rollback_error) => ShredError::refused(
+                error.failure_reason(),
+                format!("{what}: {error}; rollback to original name failed: {rollback_error}"),
+            ),
+        }
+    }
 }
 
 fn validate_root_path(path: &Path) -> Result<(), ShredError> {
     if !path.is_absolute() {
-        return Err(ShredError::ValidationFailed(
-            "relative paths are not safe execution roots".to_string(),
+        return Err(ShredError::refused(
+            FailureReason::InvalidPath,
+            "relative paths are not safe execution roots",
         ));
     }
     if path.parent().is_none() {
-        return Err(ShredError::ValidationFailed(
-            "filesystem roots are not safe execution roots".to_string(),
+        return Err(ShredError::refused(
+            FailureReason::ProtectedMountRoot,
+            "filesystem roots are not safe execution roots",
         ));
     }
     if path
         .components()
         .any(|component| component == Component::ParentDir)
     {
-        return Err(ShredError::ValidationFailed(
-            "parent traversal is not safe for execution roots".to_string(),
+        return Err(ShredError::refused(
+            FailureReason::InvalidPath,
+            "parent traversal is not safe for execution roots",
         ));
     }
     if crate::shredder::validation::is_network_drive(path) {
@@ -667,43 +984,30 @@ fn validate_root_path(path: &Path) -> Result<(), ShredError> {
     let home = std::env::home_dir()
         .ok_or_else(|| ShredError::ValidationFailed("home directory is unavailable".to_string()))?;
     if path == home {
-        return Err(ShredError::ValidationFailed(
-            "the home directory is not a safe execution root".to_string(),
+        return Err(ShredError::refused(
+            FailureReason::ProtectedHome,
+            "the home directory is not a safe execution root",
         ));
     }
     if !path.starts_with(&home) {
-        return Err(ShredError::ValidationFailed(
-            "execution roots must be inside the home directory".to_string(),
+        return Err(ShredError::refused(
+            FailureReason::ProtectedSystem,
+            "execution roots must be inside the home directory",
         ));
     }
     Ok(())
 }
 
-fn roots_overlap(left: &Path, right: &Path) -> bool {
-    #[cfg(windows)]
-    {
-        let left = left.to_string_lossy().to_ascii_lowercase();
-        let right = right.to_string_lossy().to_ascii_lowercase();
-        let left = left.trim_end_matches(['\\', '/']);
-        let right = right.trim_end_matches(['\\', '/']);
-        left == right
-            || left
-                .strip_prefix(right)
-                .is_some_and(|suffix| suffix.starts_with('\\') || suffix.starts_with('/'))
-            || right
-                .strip_prefix(left)
-                .is_some_and(|suffix| suffix.starts_with('\\') || suffix.starts_with('/'))
-    }
-    #[cfg(not(windows))]
-    {
-        left == right || left.starts_with(right) || right.starts_with(left)
-    }
-}
-
 fn validate_root_kind(requested: TargetKind, actual: NodeKind) -> Result<(), ShredError> {
     if matches!(actual, NodeKind::Link | NodeKind::Special) {
-        return Err(ShredError::ValidationFailed(
-            "links and special files are not safe execution roots".to_string(),
+        let reason = if actual == NodeKind::Link {
+            FailureReason::Link
+        } else {
+            FailureReason::SpecialFile
+        };
+        return Err(ShredError::refused(
+            reason,
+            "links and special files are not safe execution roots",
         ));
     }
 
@@ -716,8 +1020,9 @@ fn validate_root_kind(requested: TargetKind, actual: NodeKind) -> Result<(), Shr
     if valid {
         Ok(())
     } else {
-        Err(ShredError::ValidationFailed(
-            "execution root kind does not match the opened node".to_string(),
+        Err(ShredError::refused(
+            FailureReason::KindMismatch,
+            "execution root kind does not match the opened node",
         ))
     }
 }
@@ -730,504 +1035,5 @@ fn validate_child_name(name: &OsStr) -> Result<(), ShredError> {
         _ => Err(ShredError::ValidationFailed(
             "adapter returned an unsafe child name".to_string(),
         )),
-    }
-}
-
-/// Failure mode of one root's execution walk (D7).
-enum ExecuteError {
-    /// Stop-after-current-file cancellation observed at a node boundary.
-    /// The current file's destructive lifecycle already completed; remaining
-    /// nodes and roots are not started. No error is reported.
-    Cancelled,
-    /// Hard node-level failure (journal/rename/unlink/sync) that aborts this
-    /// file's cleanup and stops the walk (M2 rule 4).
-    Failed(ChildErrorDto),
-}
-
-struct RootExecution {
-    handle: DirHandle,
-    node: PlannedNode,
-    status: RootStatus,
-    root_removed: bool,
-    files_destroyed: u64,
-    directories_removed: u64,
-    bytes_shredded: u64,
-    partial_destruction: bool,
-    write_check_failed_any: bool,
-    write_check_passed_any: bool,
-    errors: Vec<ChildErrorDto>,
-}
-
-impl RootExecution {
-    fn new(
-        _request: ExecuteRootRequest,
-        handle: DirHandle,
-        trusted_parent: Option<DirHandle>,
-        mut node: PlannedNode,
-    ) -> Self {
-        if let Some(parent) = trusted_parent {
-            node.parent = parent;
-        }
-        Self {
-            handle,
-            node,
-            status: RootStatus::Destroyed,
-            root_removed: false,
-            files_destroyed: 0,
-            directories_removed: 0,
-            bytes_shredded: 0,
-            partial_destruction: false,
-            write_check_failed_any: false,
-            write_check_passed_any: false,
-            errors: Vec::new(),
-        }
-    }
-
-    fn execute(
-        &mut self,
-        io: &dyn SecureTreeIo,
-        file_shredder: &dyn OpenFileShredder,
-        journal: &JournalStore,
-        progress: &dyn ProgressReporter,
-        cancel: &CancellationToken,
-    ) -> Result<(), ExecuteError> {
-        let root = std::mem::replace(
-            &mut self.node,
-            PlannedNode {
-                parent: self.handle,
-                handle: self.handle.as_node(),
-                identity: NodeIdentity::new(0, 0, NodeKind::Special),
-                kind: NodeKind::Special,
-                name: OsString::new(),
-                trusted_parent_path: PathBuf::new(),
-                diagnostic_path: PathBuf::new(),
-                children: Vec::new(),
-            },
-        );
-        // A file root is removed only when its own file was destroyed; a
-        // directory root is removed when the walk completed its cleanup.
-        let root_removed =
-            self.execute_node(&root, io, file_shredder, journal, progress, cancel)?;
-        self.root_removed = root_removed;
-        Ok(())
-    }
-
-    fn execute_node(
-        &mut self,
-        node: &PlannedNode,
-        io: &dyn SecureTreeIo,
-        file_shredder: &dyn OpenFileShredder,
-        journal: &JournalStore,
-        progress: &dyn ProgressReporter,
-        cancel: &CancellationToken,
-    ) -> Result<bool, ExecuteError> {
-        // Stop-after-current-file (D7): cancellation is only observed at node
-        // boundaries. The previous file completed its destructive lifecycle;
-        // this node and everything after it is not started.
-        if cancel.is_cancelled() {
-            return Err(ExecuteError::Cancelled);
-        }
-
-        match node.kind {
-            NodeKind::RegularFile => self.execute_file(node, io, file_shredder, journal, progress),
-            NodeKind::Link => self.execute_link(node, io),
-            NodeKind::Directory => {
-                for child in &node.children {
-                    self.execute_node(child, io, file_shredder, journal, progress, cancel)?;
-                }
-                // A stop may have been requested while the final child
-                // completed its full lifecycle. Directory removal is a later
-                // safe boundary and must not begin after that stop.
-                if cancel.is_cancelled() {
-                    return Err(ExecuteError::Cancelled);
-                }
-                io.remove_empty_dir(&node.parent, &node.handle)
-                    .map_err(|error| {
-                        ExecuteError::Failed(child_error(
-                            &node.diagnostic_path,
-                            ExecutionStage::DirectoryRemove,
-                            error,
-                        ))
-                    })?;
-                io.sync_parent(&node.parent).map_err(|error| {
-                    ExecuteError::Failed(child_error(
-                        &node.diagnostic_path,
-                        ExecutionStage::Sync,
-                        error,
-                    ))
-                })?;
-                self.directories_removed += 1;
-                Ok(true)
-            }
-            NodeKind::Special => Err(ExecuteError::Failed(child_error(
-                &node.diagnostic_path,
-                ExecutionStage::Preflight,
-                ShredError::ValidationFailed(
-                    "special files are not safe execution targets".to_string(),
-                ),
-            ))),
-        }
-    }
-
-    /// Shred one planned regular file and remove it. Returns `Ok(true)` when
-    /// the file was removed, `Ok(false)` when a per-file issue left the
-    /// target intact (the walk continues — per-file issues never stop the
-    /// batch, ora-2 amendment 2), and `Err` only for hard node-level failures
-    /// (journal/rename/unlink/sync) that abort this file's cleanup and stop
-    /// the walk (M2 rule 4).
-    fn execute_file(
-        &mut self,
-        node: &PlannedNode,
-        io: &dyn SecureTreeIo,
-        file_shredder: &dyn OpenFileShredder,
-        journal: &JournalStore,
-        _progress: &dyn ProgressReporter,
-    ) -> Result<bool, ExecuteError> {
-        let file = match io.open_regular_for_shred(&node.handle) {
-            Ok(file) => file,
-            Err(error) => {
-                // Open failure is a PER-FILE issue, not a batch abort
-                // (ORACLE-2 SHOULD-FIX 1): the target could not be opened
-                // before any byte was written — it is intact and must not be
-                // journaled, renamed, or unlinked. Report the Overwrite-stage
-                // issue and continue the walk (same mechanism as the
-                // shredder-Err NotStarted arm below).
-                self.errors.push(child_error(
-                    &node.diagnostic_path,
-                    ExecutionStage::Overwrite,
-                    error,
-                ));
-                return Ok(false);
-            }
-        };
-        let request = FileShredRequest::new(node.diagnostic_path.clone());
-        let shred_result = match file_shredder.shred_open_file(file, node.identity, &request) {
-            Ok(result) => result,
-            Err(error) => {
-                // Hard shredder error (identity/kind rejection, execution-time
-                // hard-link recheck): the handle was refused before any byte
-                // was written — the target is intact. Report the issue and
-                // continue the walk.
-                self.errors.push(child_error(
-                    &node.diagnostic_path,
-                    ExecutionStage::Overwrite,
-                    error,
-                ));
-                return Ok(false);
-            }
-        };
-        self.bytes_shredded += shred_result.bytes_shredded;
-
-        match (
-            shred_result.overwrite_state,
-            shred_result.write_check_status,
-        ) {
-            // Failure before any byte was modified (M2 rule 1): the target is
-            // intact — it must not be journaled, renamed, or unlinked. The
-            // issue is reported and the walk continues.
-            (OverwriteState::NotStarted, _) => {
-                for error in shred_result.issues {
-                    self.errors.push(child_error(
-                        &node.diagnostic_path,
-                        ExecutionStage::Overwrite,
-                        error,
-                    ));
-                }
-                return Ok(false);
-            }
-            // At least one byte was written but the overwrite did not
-            // complete: best-effort cleanup below; the root is never a clean
-            // Destroyed (M2 rule 2).
-            (OverwriteState::Partial, _) => {
-                self.partial_destruction = true;
-                for error in shred_result.issues {
-                    self.errors.push(child_error(
-                        &node.diagnostic_path,
-                        ExecutionStage::Overwrite,
-                        error,
-                    ));
-                }
-            }
-            // Overwrite completed; the final read-back failed. Removal
-            // continues, but write_check reports Failed and the root is not
-            // a clean success (M2 rule 3).
-            (OverwriteState::Completed, WriteCheckOutcome::Failed) => {
-                self.write_check_failed_any = true;
-                for error in shred_result.issues {
-                    self.errors.push(child_error(
-                        &node.diagnostic_path,
-                        ExecutionStage::Verify,
-                        error,
-                    ));
-                }
-            }
-            (OverwriteState::Completed, WriteCheckOutcome::Passed) => {
-                self.write_check_passed_any = true;
-                // The engine produces no issues on this path; surface any a
-                // shredder reports instead of silently dropping them.
-                for error in shred_result.issues {
-                    self.errors.push(child_error(
-                        &node.diagnostic_path,
-                        ExecutionStage::Overwrite,
-                        error,
-                    ));
-                }
-            }
-            // Zero-length vacuous completion or Off write check: nothing to
-            // report beyond the state.
-            (OverwriteState::Completed, WriteCheckOutcome::NotRun) => {
-                for error in shred_result.issues {
-                    self.errors.push(child_error(
-                        &node.diagnostic_path,
-                        ExecutionStage::Overwrite,
-                        error,
-                    ));
-                }
-            }
-        }
-
-        // Best-effort cleanup — journal → rename → unlink → sync parent →
-        // clear (M4 lifecycle; no truncate). Runs for Partial and Completed
-        // outcomes regardless of write-check status. Journal/rename/unlink/
-        // sync failures at the node level remain hard errors that abort this
-        // file's cleanup and stop the walk (M2 rule 4).
-        let new_name = OsString::from(format!(".knockknock-{:032x}", node.identity.id()));
-        let parent_path = &node.trusted_parent_path;
-        let parent = node.parent;
-        let parent_identity = io.identity(&parent.as_node()).map_err(|error| {
-            ExecuteError::Failed(child_error(
-                &node.diagnostic_path,
-                ExecutionStage::Journal,
-                error,
-            ))
-        })?;
-        let entry = JournalEntry::for_root_rename(
-            parent_path,
-            parent_identity,
-            &new_name,
-            node.identity,
-            node.kind,
-        )
-        .map_err(|error| ExecuteError::Failed(journal_child_error(&node.diagnostic_path, error)))?;
-        journal.append(entry.clone()).map_err(|error| {
-            ExecuteError::Failed(journal_child_error(&node.diagnostic_path, error))
-        })?;
-
-        io.rename_noreplace(&parent, &node.handle, &new_name)
-            .map_err(|error| {
-                ExecuteError::Failed(child_error(
-                    &node.diagnostic_path,
-                    ExecutionStage::Rename,
-                    error,
-                ))
-            })?;
-
-        if let Err(error) = io.sync_parent(&parent) {
-            return Err(ExecuteError::Failed(self.rollback_after_failure(
-                node,
-                &parent,
-                io,
-                error,
-                ExecutionStage::Sync,
-                "rename durability sync failed",
-            )));
-        }
-
-        if let Err(error) = io.unlink_leaf(&parent, &node.handle) {
-            return Err(ExecuteError::Failed(self.rollback_after_failure(
-                node,
-                &parent,
-                io,
-                error,
-                ExecutionStage::Delete,
-                "deletion failed",
-            )));
-        }
-        self.files_destroyed += 1;
-
-        io.sync_parent(&parent).map_err(|error| {
-            ExecuteError::Failed(child_error(
-                &node.diagnostic_path,
-                ExecutionStage::Sync,
-                error,
-            ))
-        })?;
-
-        journal.clear(&entry).map_err(|error| {
-            ExecuteError::Failed(journal_child_error(&node.diagnostic_path, error))
-        })?;
-        Ok(true)
-    }
-
-    fn rollback_after_failure(
-        &self,
-        node: &PlannedNode,
-        parent: &DirHandle,
-        io: &dyn SecureTreeIo,
-        error: ShredError,
-        stage: ExecutionStage,
-        description: &str,
-    ) -> ChildErrorDto {
-        let rollback = io
-            .rename_noreplace(parent, &node.handle, &node.name)
-            .and_then(|_| io.sync_parent(parent));
-        let error = match rollback {
-            Ok(()) => error,
-            Err(rollback_error) => ShredError::ValidationFailed(format!(
-                "{description}: {error}; rollback to original name failed: {rollback_error}"
-            )),
-        };
-        child_error(&node.diagnostic_path, stage, error)
-    }
-
-    fn execute_link(
-        &mut self,
-        node: &PlannedNode,
-        io: &dyn SecureTreeIo,
-    ) -> Result<bool, ExecuteError> {
-        io.unlink_leaf(&node.parent, &node.handle)
-            .map_err(|error| {
-                ExecuteError::Failed(child_error(
-                    &node.diagnostic_path,
-                    ExecutionStage::Delete,
-                    error,
-                ))
-            })?;
-        io.sync_parent(&node.parent).map_err(|error| {
-            ExecuteError::Failed(child_error(
-                &node.diagnostic_path,
-                ExecutionStage::Sync,
-                error,
-            ))
-        })?;
-        self.files_destroyed += 1;
-        Ok(true)
-    }
-
-    fn finish(mut self, request: ExecuteRootRequest) -> RootResultDto {
-        // A root with any per-file issue is not a clean Destroyed: downgrade
-        // so the frontend never renders plain success for a degraded
-        // operation (ora-2 amendment 2). `root_removed` is preserved — the
-        // entry may still have been removed.
-        if self.status == RootStatus::Destroyed && !self.errors.is_empty() {
-            self.status = RootStatus::Failed;
-        }
-        let write_check = if self.write_check_failed_any {
-            WriteCheckOutcome::Failed
-        } else if self.write_check_passed_any {
-            WriteCheckOutcome::Passed
-        } else {
-            WriteCheckOutcome::NotRun
-        };
-        RootResultDto {
-            target_id: request.target_id,
-            requested_path: request.path,
-            kind: request.kind,
-            status: self.status,
-            root_removed: self.root_removed,
-            files_destroyed: self.files_destroyed,
-            directories_removed: self.directories_removed,
-            bytes_shredded: self.bytes_shredded,
-            write_check,
-            errors: self.errors,
-        }
-    }
-}
-
-fn failed_result(request: ExecuteRootRequest, errors: Vec<ChildErrorDto>) -> RootResultDto {
-    RootResultDto {
-        target_id: request.target_id,
-        requested_path: request.path,
-        kind: request.kind,
-        status: RootStatus::Failed,
-        root_removed: false,
-        files_destroyed: 0,
-        directories_removed: 0,
-        bytes_shredded: 0,
-        write_check: WriteCheckOutcome::NotRun,
-        errors,
-    }
-}
-
-fn skipped_result(request: ExecuteRootRequest) -> RootResultDto {
-    RootResultDto {
-        target_id: request.target_id,
-        requested_path: request.path,
-        kind: request.kind,
-        status: RootStatus::Skipped,
-        root_removed: false,
-        files_destroyed: 0,
-        directories_removed: 0,
-        bytes_shredded: 0,
-        write_check: WriteCheckOutcome::NotRun,
-        errors: Vec::new(),
-    }
-}
-
-fn cancelled_result(request: ExecuteRootRequest) -> RootResultDto {
-    RootResultDto {
-        target_id: request.target_id,
-        requested_path: request.path,
-        kind: request.kind,
-        status: RootStatus::Cancelled,
-        root_removed: false,
-        files_destroyed: 0,
-        directories_removed: 0,
-        bytes_shredded: 0,
-        write_check: WriteCheckOutcome::NotRun,
-        errors: Vec::new(),
-    }
-}
-
-fn child_error(path: &Path, stage: ExecutionStage, error: ShredError) -> ChildErrorDto {
-    ChildErrorDto {
-        path: path.to_string_lossy().into_owned(),
-        stage,
-        error_type: error_type(&error).to_string(),
-        message: error.to_string(),
-        actionable: actionable(stage).to_string(),
-    }
-}
-
-fn journal_child_error(path: &Path, error: JournalError) -> ChildErrorDto {
-    ChildErrorDto {
-        path: path.to_string_lossy().into_owned(),
-        stage: ExecutionStage::Journal,
-        error_type: "journal_error".to_string(),
-        message: error.to_string(),
-        actionable: "Journal durability or recovery failed; preserve the containing directory and investigate before retrying".to_string(),
-    }
-}
-
-fn error_type(error: &ShredError) -> &'static str {
-    match error {
-        ShredError::FileNotFound(_) => "file_not_found",
-        ShredError::PermissionDenied(_) => "permission_denied",
-        ShredError::IoError { .. } => "io_error",
-        ShredError::HardLinkBlocked { .. } => "hard_link_blocked",
-        ShredError::UnsupportedStorageForMethod { .. } => "unsupported_storage_for_method",
-        ShredError::WriteCheckFailed { .. } => "write_check_failed",
-        ShredError::BrowserCollectionFailed { .. } => "browser_collection_failed",
-        ShredError::NetworkDrive(_) => "network_drive",
-        ShredError::SystemFile(_) => "system_file",
-        ShredError::ShortcutDetected { .. } => "shortcut_detected",
-        ShredError::InvalidPathType(_) => "invalid_path_type",
-        ShredError::EmptyPath => "empty_path",
-        ShredError::ValidationFailed(_) => "validation_failed",
-    }
-}
-
-fn actionable(stage: ExecutionStage) -> &'static str {
-    match stage {
-        ExecutionStage::Preflight => "Fix the target validation errors and retry",
-        ExecutionStage::Overwrite | ExecutionStage::Verify => {
-            "The target may be partially destroyed; inspect it before retrying"
-        }
-        ExecutionStage::Rename | ExecutionStage::Delete => {
-            "The target may be partially destroyed; do not assume cleanup completed"
-        }
-        ExecutionStage::DirectoryRemove | ExecutionStage::Journal | ExecutionStage::Sync => {
-            "Containing directories were preserved; resolve the error before retrying"
-        }
     }
 }

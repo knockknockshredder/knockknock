@@ -10,7 +10,6 @@ import {
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import type {
-  ChildErrorDto,
   DeletionMethod,
   ExecuteRootsRequest,
   FileMetadata,
@@ -85,8 +84,8 @@ function toError(reason: unknown): Error {
 }
 
 function formatRootResultError(result: RootResultDto): string {
-  const details = result.errors
-    .map((error) => `${error.stage}: ${error.message}`)
+  const details = result.failures
+    .map((failure) => `${failure.reason}: ${failure.detail}`)
     .join("; ");
   return details ? `${result.status}: ${details}` : result.status;
 }
@@ -623,7 +622,11 @@ export function ShredProvider({ children }: { children: ReactNode }) {
             (candidate) => candidate.target_id === file.id
           );
           if (!result) return file;
-          if (result.status === "destroyed" && result.root_removed) {
+          if (
+            result.root_removed &&
+            (result.status === "overwritten" ||
+              result.status === "may_be_recoverable")
+          ) {
             removedIds.add(file.id);
             return null;
           }
@@ -633,7 +636,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
             error: formatRootResultError(result),
             root_status: result.status,
             write_check: result.write_check,
-            child_errors: result.errors as ChildErrorDto[],
+            failures: result.failures,
           };
         })
         .filter((file): file is ShredFile => file !== null);
@@ -654,8 +657,8 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       try {
         await flushRevision(pinEpochRef.current, revision);
       } catch (reason) {
-        // The vault still lists the destroyed targets on disk. Restore them
-        // in memory so the UI never silently drops a destroyed target: it
+        // The vault still lists the deleted targets on disk. Restore them
+        // in memory so the UI never silently drops a deleted target: it
         // stays visible until a successful save (on reload it validates as
         // missing/blocked — safe either way).
         const error = toError(reason);
@@ -668,13 +671,13 @@ export function ShredProvider({ children }: { children: ReactNode }) {
             return {
               ...file,
               status: "error" as const,
-              error: `Destroyed but vault save failed: ${error.message}`,
-              root_status: "destroyed" as const,
+              error: `Deleted but vault save failed: ${error.message}`,
+              root_status: result?.status,
               write_check: result?.write_check,
-              child_errors: [] as ChildErrorDto[],
+              failures: [],
             };
           });
-        // The destroyed roots' kind entries were dropped above; restore them
+        // The deleted roots' kind entries were dropped above; restore them
         // so `targetKindsRef` and the visible model stay in agreement when
         // the rollback triggers the next snapshot.
         for (const file of restored) {
