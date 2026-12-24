@@ -783,7 +783,6 @@ mod platform {
     use std::fs::File;
     use std::mem::MaybeUninit;
     use std::os::fd::AsRawFd;
-    use std::os::unix::fs::OpenOptionsExt;
 
     pub(super) fn volume_facts(file: &File) -> Option<VolumeFacts> {
         let mut stat = MaybeUninit::<libc::statfs>::zeroed();
@@ -804,6 +803,11 @@ mod platform {
             data_journaling: false,
             unproven_layer: false,
         })
+    }
+
+    /// Only Windows keeps a file's content in another form elsewhere.
+    pub(super) fn external_backing(_file: &File) -> Option<super::RecoverableReason> {
+        None
     }
 
     /// No macOS filesystem is on the allowlist, so no file is ever asked about.
