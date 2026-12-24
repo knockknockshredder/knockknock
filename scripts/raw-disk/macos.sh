@@ -178,7 +178,7 @@ prepare() {
   local owner
   owner=$(stat -f '%u:%g' "$mount")
   trap on_exit EXIT
-  hdiutil create -size 128m -format UDRW -fs APFS -volname KnockKnockRaw "$image" >/dev/null
+  hdiutil create -size 128m -type UDIF -fs APFS -volname KnockKnockRaw "$image" >/dev/null
   [ -f "$image" ] && [ ! -L "$image" ] || die "hdiutil did not create $image"
   attach_ours "$owner"
   trap - EXIT
