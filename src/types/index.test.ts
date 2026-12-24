@@ -43,6 +43,7 @@ describe("root execution contract", () => {
       | "stream_overwrite_failed"
       | "removal_not_confirmed"
       | "encrypted"
+      | "download_note_in_metadata"
     >();
     expectTypeOf<FailureReason>().toEqualTypeOf<
       | "not_found"

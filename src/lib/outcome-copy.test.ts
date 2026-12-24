@@ -37,6 +37,7 @@ const RECOVERABLE_REASONS: RecoverableReason[] = [
   "stream_overwrite_failed",
   "removal_not_confirmed",
   "encrypted",
+  "download_note_in_metadata",
 ];
 
 const FAILURE_REASONS: FailureReason[] = [
@@ -118,6 +119,8 @@ describe("outcome copy", () => {
       stream_overwrite_failed: "Named data stream was not overwritten",
       removal_not_confirmed: "Removal could not be confirmed",
       encrypted: "File is encrypted",
+      download_note_in_metadata:
+        "Only the small \"downloaded from\" note may remain",
     });
   });
 

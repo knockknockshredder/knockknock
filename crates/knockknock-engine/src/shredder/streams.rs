@@ -8,7 +8,7 @@ use crate::shredder::progress::NoopProgressReporter;
 use crate::shredder::storage::{
     lacks_named_streams, record_before_write, Backing, OverwriteExpectation,
 };
-use crate::shredder::types::{DeletionPolicy, WriteCheckOutcome};
+use crate::shredder::types::{DeletionPolicy, RecoverableReason, WriteCheckOutcome};
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
@@ -29,12 +29,48 @@ use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, IO_STATUS_BLOCK_0};
 const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 
+/// A named stream's full name (`:name:$DATA`) and size.
+type Listed = (Vec<u16>, u64);
+
+/// The named streams of one node, after they were overwritten. The answer for
+/// them is only available from [`Self::confirm`].
+#[derive(Debug)]
+#[must_use]
+pub struct OverwrittenStreams {
+    listed: Vec<Listed>,
+    expectation: OverwriteExpectation,
+}
+
+impl OverwrittenStreams {
+    /// How many there were.
+    pub fn count(&self) -> u64 {
+        self.listed.len() as u64
+    }
+
+    /// The answer for the node and its streams. Call it just before the node is
+    /// removed. `main` is the answer for the main content, `InPlace` for a
+    /// folder; anything else it says comes back unchanged.
+    ///
+    /// A stream that was added, removed, renamed or resized since the overwrite
+    /// is [`RecoverableReason::OverwriteIncomplete`].
+    pub fn confirm(self, node: BorrowedHandle, main: OverwriteExpectation) -> OverwriteExpectation {
+        use OverwriteExpectation::{InPlace, NotInPlace};
+        if main != InPlace {
+            return main;
+        }
+        match list_streams(node) {
+            Ok(now) if now == self.listed => self.expectation,
+            Ok(_) => NotInPlace(RecoverableReason::OverwriteIncomplete),
+            Err(_) => NotInPlace(RecoverableReason::AllocationUnknown),
+        }
+    }
+}
+
 /// Overwrite every named stream of `node` (a file or a folder) with `policy`.
 ///
-/// Returns how many there were and whether all of them were overwritten in
-/// place: `InPlace`, or the first reason against it. A stream that cannot be
-/// overwritten or fails its write check is an error; the other streams are
-/// still overwritten first. The main stream is not touched.
+/// A stream that cannot be overwritten or fails its write check is an error;
+/// the other streams are still overwritten first. The main stream is not
+/// touched.
 ///
 /// The caller refuses network targets, and inspects the main file through
 /// `storage::open_for_overwrite` before this: opening the file or a stream
@@ -42,29 +78,56 @@ const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 pub fn overwrite_named_streams(
     node: BorrowedHandle,
     policy: DeletionPolicy,
-) -> Result<(u64, OverwriteExpectation), ShredError> {
-    // Such a volume (FAT, exFAT) has nothing to overwrite and may fail the
-    // listing query.
-    if lacks_named_streams(node) {
-        return Ok((0, OverwriteExpectation::InPlace));
-    }
-    let names = named_streams(node)?;
-    let mut expectation = OverwriteExpectation::InPlace;
+) -> Result<OverwrittenStreams, ShredError> {
+    let listed = list_streams(node)?;
+    let mut found = Vec::new();
     let mut failure = None;
-    for name in &names {
+    for (name, _) in &listed {
         match overwrite_stream(node, name, policy) {
-            Ok(found) => {
-                if expectation == OverwriteExpectation::InPlace {
-                    expectation = found;
-                }
-            }
+            Ok(expectation) => found.push((name.as_slice(), expectation)),
             Err(error) => failure = failure.or(Some(error)),
         }
     }
+    let expectation = combine(&found);
     match failure {
         Some(error) => Err(error),
-        None => Ok((names.len() as u64, expectation)),
+        None => Ok(OverwrittenStreams {
+            listed,
+            expectation,
+        }),
     }
+}
+
+/// One answer for all streams: `InPlace`, or the first reason against it. The
+/// "downloaded from" note that browsers attach is small enough to live in the
+/// MFT record; it gets its own reason, which any other reason outranks.
+fn combine(found: &[(&[u16], OverwriteExpectation)]) -> OverwriteExpectation {
+    use OverwriteExpectation::{InPlace, NotInPlace};
+    let mut answer = InPlace;
+    for &(name, expectation) in found {
+        match expectation {
+            InPlace => {}
+            NotInPlace(RecoverableReason::StoredInMetadata)
+                if String::from_utf16_lossy(name)
+                    .eq_ignore_ascii_case(":Zone.Identifier:$DATA") =>
+            {
+                answer = NotInPlace(RecoverableReason::DownloadNoteInMetadata);
+            }
+            other => return other,
+        }
+    }
+    answer
+}
+
+/// The named streams as they are now, in a fixed order.
+fn list_streams(node: BorrowedHandle) -> Result<Vec<Listed>, ShredError> {
+    // Such a volume (FAT, exFAT) has none and may fail the listing query.
+    if lacks_named_streams(node) {
+        return Ok(Vec::new());
+    }
+    let mut streams = named_streams(node)?;
+    streams.sort();
+    Ok(streams)
 }
 
 fn overwrite_stream(
@@ -95,8 +158,8 @@ fn overwrite_stream(
     Ok(before.after_sync(&stream))
 }
 
-/// Full names (`:name:$DATA`) of the streams other than the main one.
-fn named_streams(node: BorrowedHandle) -> Result<Vec<Vec<u16>>, ShredError> {
+/// The streams other than the main one.
+fn named_streams(node: BorrowedHandle) -> Result<Vec<Listed>, ShredError> {
     let listing_error = |error| ShredError::from_io_error(PathBuf::from("<named streams>"), error);
     // u64 for the structure's alignment; the buffer grows until the list fits.
     let mut buffer = vec![0u64; 1024];
@@ -128,7 +191,7 @@ fn named_streams(node: BorrowedHandle) -> Result<Vec<Vec<u16>>, ShredError> {
 
 /// Walk the `FILE_STREAM_INFO` chain: next-entry offset (u32), name length in
 /// bytes (u32), size and allocation size (i64 each), then the name.
-fn parse_streams(buffer: &[u64]) -> Option<Vec<Vec<u16>>> {
+fn parse_streams(buffer: &[u64]) -> Option<Vec<Listed>> {
     const NAME: usize = 24;
     let bytes: Vec<u8> = buffer.iter().flat_map(|word| word.to_le_bytes()).collect();
     let field = |at: usize| Some(u32::from_le_bytes(bytes.get(at..at + 4)?.try_into().ok()?));
@@ -143,8 +206,9 @@ fn parse_streams(buffer: &[u64]) -> Option<Vec<Vec<u16>>> {
             .chunks_exact(2)
             .map(|unit| u16::from_le_bytes([unit[0], unit[1]]))
             .collect();
+        let size = u64::from_le_bytes(bytes.get(entry + 8..entry + 16)?.try_into().ok()?);
         if name != main {
-            names.push(name);
+            names.push((name, size));
         }
         if next == 0 {
             return Some(names);
@@ -215,6 +279,7 @@ mod tests {
             let mut entry = vec![0u8; words * 8];
             entry[0..4].copy_from_slice(&(next as u32).to_le_bytes());
             entry[4..8].copy_from_slice(&(units.len() as u32 * 2).to_le_bytes());
+            entry[8..16].copy_from_slice(&(index as u64 + 10).to_le_bytes());
             for (i, unit) in units.iter().enumerate() {
                 entry[24 + i * 2..26 + i * 2].copy_from_slice(&unit.to_le_bytes());
             }
@@ -231,11 +296,17 @@ mod tests {
     fn lists_every_stream_but_the_main_one() {
         let parsed = parse_streams(&listing(&["::$DATA", ":a:$DATA", ":second name:$DATA"]))
             .expect("well-formed listing");
-        let parsed: Vec<String> = parsed
+        let parsed: Vec<(String, u64)> = parsed
             .iter()
-            .map(|name| String::from_utf16(name).unwrap())
+            .map(|(name, size)| (String::from_utf16(name).unwrap(), *size))
             .collect();
-        assert_eq!(parsed, [":a:$DATA", ":second name:$DATA"]);
+        assert_eq!(
+            parsed,
+            [
+                (":a:$DATA".to_string(), 11),
+                (":second name:$DATA".to_string(), 12)
+            ]
+        );
     }
 
     #[test]
@@ -243,6 +314,99 @@ mod tests {
         let mut buffer = listing(&[":a:$DATA"]);
         buffer[0] |= 4096 << 32; // name length
         assert_eq!(parse_streams(&buffer), None);
+    }
+
+    fn not_in_place(reason: RecoverableReason) -> OverwriteExpectation {
+        OverwriteExpectation::NotInPlace(reason)
+    }
+
+    #[test]
+    fn a_small_download_note_has_its_own_reason_which_others_outrank() {
+        let name = |name: &str| name.encode_utf16().collect::<Vec<u16>>();
+        let note = name(":Zone.Identifier:$DATA");
+        let other_case = name(":zone.identifier:$DATA");
+        let secret = name(":secret:$DATA");
+        let small = not_in_place(RecoverableReason::StoredInMetadata);
+        let in_place = OverwriteExpectation::InPlace;
+        let download_note = not_in_place(RecoverableReason::DownloadNoteInMetadata);
+        let compressed = not_in_place(RecoverableReason::Compressed);
+        for (found, expected) in [
+            (vec![], in_place),
+            (vec![(&secret, in_place)], in_place),
+            (vec![(&note, small), (&secret, in_place)], download_note),
+            (vec![(&other_case, small)], download_note),
+            (vec![(&note, small), (&secret, small)], small),
+            (vec![(&secret, compressed), (&note, small)], compressed),
+            // Only a note that stayed in the record is the small one.
+            (vec![(&note, compressed)], compressed),
+        ] {
+            let found: Vec<_> = found
+                .iter()
+                .map(|(name, expectation)| (name.as_slice(), *expectation))
+                .collect();
+            assert_eq!(combine(&found), expected, "{found:?}");
+        }
+    }
+
+    fn open_node(path: &std::path::Path) -> File {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        File::options()
+            .read(true)
+            .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+            .open(path)
+            .unwrap()
+    }
+
+    /// Nothing is overwritten here: the streams are listed, then changed.
+    #[test]
+    fn a_stream_set_that_changed_is_not_in_place() {
+        use std::os::windows::io::AsHandle;
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("file");
+        std::fs::write(&path, b"main content").unwrap();
+        let stream = |name: &str| format!("{}:{name}", path.display());
+        std::fs::write(stream("first"), b"12345").unwrap();
+        let node = open_node(&path);
+        let overwritten = || OverwrittenStreams {
+            listed: list_streams(node.as_handle()).unwrap(),
+            expectation: OverwriteExpectation::InPlace,
+        };
+        let incomplete = not_in_place(RecoverableReason::OverwriteIncomplete);
+        let confirm = |streams: OverwrittenStreams| {
+            streams.confirm(node.as_handle(), OverwriteExpectation::InPlace)
+        };
+
+        let before = overwritten();
+        assert_eq!(before.count(), 1);
+        assert_eq!(confirm(before), OverwriteExpectation::InPlace);
+
+        // Added.
+        let before = overwritten();
+        std::fs::write(stream("second"), b"x").unwrap();
+        assert_eq!(confirm(before), incomplete);
+
+        // Renamed: the same number and sizes of streams.
+        let before = overwritten();
+        std::fs::remove_file(stream("second")).unwrap();
+        std::fs::write(stream("third"), b"x").unwrap();
+        assert_eq!(confirm(before), incomplete);
+
+        // Grown.
+        let before = overwritten();
+        std::fs::write(stream("first"), b"123456").unwrap();
+        assert_eq!(confirm(before), incomplete);
+
+        // The main content's reason wins over anything about the streams.
+        let before = overwritten();
+        std::fs::write(stream("fourth"), b"x").unwrap();
+        assert_eq!(
+            before.confirm(
+                node.as_handle(),
+                not_in_place(RecoverableReason::Compressed)
+            ),
+            not_in_place(RecoverableReason::Compressed)
+        );
     }
 }
 
@@ -275,6 +439,17 @@ mod real_disk_tests {
             .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
             .open(path)
             .unwrap()
+    }
+
+    /// How many streams were overwritten, and the answer when nothing changed
+    /// them since.
+    fn overwrite(path: &Path) -> (u64, OverwriteExpectation) {
+        let node = node(path);
+        let streams = overwrite_named_streams(node.as_handle(), POLICY).unwrap();
+        (
+            streams.count(),
+            streams.confirm(node.as_handle(), OverwriteExpectation::InPlace),
+        )
     }
 
     /// The new data is random, so one run can leave a byte equal to the old
@@ -318,8 +493,7 @@ mod real_disk_tests {
         for path in [&file, &folder] {
             let streams = [stream(path, "large"), stream(path, "second name")];
             assert_no_byte_survives(&streams, &large, || {
-                let outcome = overwrite_named_streams(node(path).as_handle(), POLICY).unwrap();
-                assert_eq!(outcome, (2, OverwriteExpectation::InPlace));
+                assert_eq!(overwrite(path), (2, OverwriteExpectation::InPlace));
             });
         }
         assert_eq!(std::fs::read(&file).unwrap(), b"main content");
@@ -333,10 +507,7 @@ mod real_disk_tests {
         std::fs::write(&file, b"main content").unwrap();
 
         for path in [file.as_path(), dir.path()] {
-            assert_eq!(
-                overwrite_named_streams(node(path).as_handle(), POLICY).unwrap(),
-                (0, OverwriteExpectation::InPlace)
-            );
+            assert_eq!(overwrite(path), (0, OverwriteExpectation::InPlace));
         }
     }
 
@@ -349,13 +520,34 @@ mod real_disk_tests {
 
         assert_no_byte_survives(&[stream(&file, "small")], b"secret", || {
             assert_eq!(
-                overwrite_named_streams(node(&file).as_handle(), POLICY).unwrap(),
+                overwrite(&file),
                 (
                     1,
                     OverwriteExpectation::NotInPlace(RecoverableReason::StoredInMetadata)
                 )
             );
         });
+    }
+
+    #[test]
+    fn a_small_download_note_is_reported_as_such() {
+        crate::test_support::require_disposable();
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("file");
+        std::fs::write(&file, b"main content").unwrap();
+        std::fs::write(
+            stream(&file, "Zone.Identifier"),
+            b"[ZoneTransfer]\r\nZoneId=3\r\n",
+        )
+        .unwrap();
+
+        assert_eq!(
+            overwrite(&file),
+            (
+                1,
+                OverwriteExpectation::NotInPlace(RecoverableReason::DownloadNoteInMetadata)
+            )
+        );
     }
 
     #[test]
@@ -397,10 +589,7 @@ mod real_disk_tests {
                 let node = node(path);
                 let listing = named_streams(node.as_handle());
                 println!("{}: FileStreamInfo: {listing:?}", path.display());
-                assert_eq!(
-                    overwrite_named_streams(node.as_handle(), POLICY).unwrap(),
-                    (0, OverwriteExpectation::InPlace)
-                );
+                assert_eq!(overwrite(path), (0, OverwriteExpectation::InPlace));
             }
         }
     }

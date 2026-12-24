@@ -31,6 +31,7 @@ export const RECOVERABLE_REASON_COPY: Record<RecoverableReason, string> = {
   stream_overwrite_failed: "Named data stream was not overwritten",
   removal_not_confirmed: "Removal could not be confirmed",
   encrypted: "File is encrypted",
+  download_note_in_metadata: "Only the small \"downloaded from\" note may remain",
 };
 
 export const FAILURE_REASON_COPY: Record<FailureReason, string> = {

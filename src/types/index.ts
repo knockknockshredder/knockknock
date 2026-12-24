@@ -186,7 +186,8 @@ export type RecoverableReason =
   | "write_check_failed"
   | "stream_overwrite_failed"
   | "removal_not_confirmed"
-  | "encrypted";
+  | "encrypted"
+  | "download_note_in_metadata";
 
 export type FailureReason =
   | "not_found"

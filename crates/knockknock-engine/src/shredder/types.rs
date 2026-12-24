@@ -35,6 +35,8 @@ pub enum RecoverableReason {
     StreamOverwriteFailed,
     RemovalNotConfirmed,
     Encrypted,
+    /// Only the small "downloaded from" stream stayed in the MFT record.
+    DownloadNoteInMetadata,
 }
 
 /// Why an item is still there.
@@ -297,6 +299,7 @@ mod tests {
             (StreamOverwriteFailed, "stream_overwrite_failed"),
             (RemovalNotConfirmed, "removal_not_confirmed"),
             (Encrypted, "encrypted"),
+            (DownloadNoteInMetadata, "download_note_in_metadata"),
         ] {
             assert_snake_case_round_trip(reason, expected);
         }
