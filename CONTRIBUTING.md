@@ -89,7 +89,7 @@ Rust workspace checks:
 
 ```bash
 cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
-cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --features knockknock-engine/disposable-tests -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
 ```
 
@@ -114,6 +114,57 @@ KNOCKKNOCK_DISPOSABLE=1 cargo test --manifest-path src-tauri/Cargo.toml --worksp
 `pnpm test` and plain `cargo test` leave these tests out. The remaining tests
 still write to temporary folders and to a `KnockKnock-data` folder that belongs
 to the test build.
+
+### Raw-disk and storage-image tests
+
+The engine's raw-disk test
+(`crates/knockknock-engine/tests/raw_disk.rs`) is ignored by default. It writes
+test cases to a disposable filesystem image, unmounts it, and scans the image
+file for leftover content and file-name markers. The platform script in
+`scripts/raw-disk/` creates, formats, mounts, and removes its own image under
+the paths you give it.
+
+Set `KNOCKKNOCK_RAW_FS`, `KNOCKKNOCK_RAW_IMAGE`, and `KNOCKKNOCK_RAW_MOUNT` to a
+fresh image and mount directory, then run it on a disposable machine:
+
+```bash
+cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine --test raw_disk -- --ignored --nocapture --test-threads=1
+```
+
+Paths must be absolute. The image name must start with `raw-disk` (and end in
+`.vhdx` on Windows or `.dmg` on macOS); on Unix the mount directory name must
+start with `raw-disk`. On Windows, `KNOCKKNOCK_RAW_MOUNT` is a free drive letter
+from M to Z.
+
+Supported filesystems and requirements:
+
+* Linux (`ext4`, `xfs`, `btrfs`, `fat32`, `exfat`): `xfsprogs`, `btrfs-progs`,
+  `dosfstools`, `exfatprogs`, `util-linux`, and passwordless `sudo`; the test
+  runs `scripts/raw-disk/linux.sh` through `sudo -n`.
+* macOS (`apfs`): passwordless `sudo`; the test runs
+  `scripts/raw-disk/macos.sh` through `sudo -n`.
+* Windows (`ntfs`, `fat32`, `exfat`): an elevated PowerShell session; the test
+  runs `scripts/raw-disk/windows.ps1`.
+
+The raw-disk test's engine deletion assertions are currently disabled
+(`RUN_ENGINE_ASSERTIONS` in `crates/knockknock-engine/tests/raw_disk.rs`);
+until they are enabled, the test runs only its image preparation, marker scan,
+and cleanup self-check.
+
+The engine's `on_prepared_images` tests write to mounted filesystems backed by
+loop devices, LVM, and other disposable storage. On Linux, prepare them in a
+new directory on a disposable ext4 filesystem with `KNOCKKNOCK_DISPOSABLE=1`:
+
+```bash
+KNOCKKNOCK_DISPOSABLE=1 bash scripts/storage-images.sh <new directory>
+KNOCKKNOCK_DISPOSABLE=1 KNOCKKNOCK_IMAGES=<new directory>/mnt \
+  cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine \
+  --features disposable-tests --lib on_prepared_images \
+  -- --ignored --test-threads=1
+KNOCKKNOCK_DISPOSABLE=1 bash scripts/storage-images.sh --teardown <new directory>
+```
+
+These tests need passwordless `sudo` and must not run against real disks.
 
 ## Destructive-Code Testing
 
