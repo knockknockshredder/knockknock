@@ -36,13 +36,9 @@ use windows::Win32::System::Ioctl::{
 };
 use windows::Win32::System::IO::DeviceIoControl;
 
-const DRIVE_UNKNOWN: u32 = 0;
-const DRIVE_NO_ROOT_DIR: u32 = 1;
 const DRIVE_REMOVABLE: u32 = 2;
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
-const DRIVE_CDROM: u32 = 5;
-const DRIVE_RAMDISK: u32 = 6;
 
 /// Query whether a physical drive has seek penalty via
 /// `IOCTL_STORAGE_QUERY_PROPERTY` + `StorageDeviceSeekPenaltyProperty`.
@@ -213,7 +209,7 @@ pub fn detect_drive_info(path: &Path) -> Result<DriveInfo, String> {
                 None => DriveType::Unknown,
             }
         }
-        DRIVE_CDROM | DRIVE_RAMDISK | DRIVE_UNKNOWN | DRIVE_NO_ROOT_DIR | _ => DriveType::Unknown,
+        _ => DriveType::Unknown,
     };
 
     Ok(DriveInfo {

@@ -343,7 +343,7 @@ impl SecureTreeIo for UnixSecureTreeIo {
                     names.push(ChildName::new(OsString::from_vec(bytes.to_vec())));
                 }
             }
-            return Ok(names);
+            Ok(names)
         }
 
         #[cfg(not(target_os = "linux"))]
@@ -508,7 +508,6 @@ impl SecureTreeIo for UnixSecureTreeIo {
         })?;
 
         let mutation_parent_id = target.mutation_parent_id;
-        drop(target);
         let node_entry = table.entries.get_mut(&node.id()).ok_or_else(|| {
             ShredError::ValidationFailed("renamed secure node handle disappeared".to_string())
         })?;
@@ -527,7 +526,6 @@ impl SecureTreeIo for UnixSecureTreeIo {
         }
         rustix::fs::unlinkat(target.parent_fd, &target.node_entry.name, AtFlags::empty())
             .map_err(|error| io_error("unlink leaf", error))?;
-        drop(target);
         table.entries.remove(&node.id());
         Ok(())
     }
@@ -547,7 +545,6 @@ impl SecureTreeIo for UnixSecureTreeIo {
         )
         .map_err(|error| io_error("remove empty directory", error))?;
         let retain_root_handle = parent.id() == node.id();
-        drop(target);
         if retain_root_handle {
             let node_entry = table.entries.get_mut(&node.id()).ok_or_else(|| {
                 ShredError::ValidationFailed("removed root handle disappeared".to_string())
@@ -731,6 +728,9 @@ fn validate_component(name: &OsStr) -> Result<(), ShredError> {
     }
 }
 
+// `st_dev` is u64 on Linux and i32 on macOS; keeping the Unix adapter shared
+// requires the cast even where it is a no-op.
+#[cfg_attr(target_os = "linux", allow(clippy::unnecessary_cast))]
 fn identity_from_stat(stat: &rustix::fs::Stat) -> NodeIdentity {
     let kind = match FileType::from_raw_mode(stat.st_mode) {
         FileType::RegularFile => NodeKind::RegularFile,
@@ -748,6 +748,7 @@ fn volume_from_identity(identity: NodeIdentity) -> VolumeIdentity {
     VolumeIdentity::new(identity.mount_id())
 }
 
+#[cfg_attr(target_os = "linux", allow(clippy::unnecessary_cast))]
 fn volume_from_stat(stat: &rustix::fs::Stat) -> VolumeIdentity {
     VolumeIdentity::new(stat.st_dev as u64)
 }
@@ -759,11 +760,11 @@ fn is_directory(kind: NodeKind) -> bool {
 fn ensure_local_volume(path: &Path) -> Result<(), ShredError> {
     #[cfg(target_os = "linux")]
     {
-        return crate::shredder::platform::linux::ensure_local_volume(path);
+        crate::shredder::platform::linux::ensure_local_volume(path)
     }
     #[cfg(target_os = "macos")]
     {
-        return crate::shredder::platform::macos::ensure_local_volume(path);
+        crate::shredder::platform::macos::ensure_local_volume(path)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
@@ -783,16 +784,13 @@ fn io_error(operation: &str, error: Errno) -> ShredError {
 }
 
 fn is_unsupported_noreplace(error: Errno) -> bool {
-    if matches!(error, Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) {
-        return true;
-    }
     #[cfg(target_os = "macos")]
     {
-        return error == Errno::NOTSUP;
+        matches!(error, Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP) || error == Errno::NOTSUP
     }
     #[cfg(not(target_os = "macos"))]
     {
-        false
+        matches!(error, Errno::NOSYS | Errno::INVAL | Errno::OPNOTSUPP)
     }
 }
 

@@ -102,18 +102,22 @@ impl NodeIdentity {
         Self { id, mount_id, kind }
     }
 
+    #[cfg(test)]
     pub(crate) fn regular(id: u128, mount_id: u64) -> Self {
         Self::new(id, mount_id, NodeKind::RegularFile)
     }
 
+    #[cfg(test)]
     pub(crate) fn directory(id: u128, mount_id: u64) -> Self {
         Self::new(id, mount_id, NodeKind::Directory)
     }
 
+    #[cfg(test)]
     pub(crate) fn link(id: u128, mount_id: u64) -> Self {
         Self::new(id, mount_id, NodeKind::Link)
     }
 
+    #[cfg(test)]
     pub(crate) fn special(id: u128, mount_id: u64) -> Self {
         Self::new(id, mount_id, NodeKind::Special)
     }
@@ -680,8 +684,8 @@ fn roots_overlap(left: &Path, right: &Path) -> bool {
     {
         let left = left.to_string_lossy().to_ascii_lowercase();
         let right = right.to_string_lossy().to_ascii_lowercase();
-        let left = left.trim_end_matches(|character| character == '\\' || character == '/');
-        let right = right.trim_end_matches(|character| character == '\\' || character == '/');
+        let left = left.trim_end_matches(['\\', '/']);
+        let right = right.trim_end_matches(['\\', '/']);
         left == right
             || left
                 .strip_prefix(right)
@@ -829,11 +833,7 @@ impl RootExecution {
             NodeKind::Link => self.execute_link(node, io),
             NodeKind::Directory => {
                 for child in &node.children {
-                    if let Err(error) =
-                        self.execute_node(child, io, file_shredder, journal, progress, cancel)
-                    {
-                        return Err(error);
-                    }
+                    self.execute_node(child, io, file_shredder, journal, progress, cancel)?;
                 }
                 // A stop may have been requested while the final child
                 // completed its full lifecycle. Directory removal is a later

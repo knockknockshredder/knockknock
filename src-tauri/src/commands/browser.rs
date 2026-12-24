@@ -16,7 +16,7 @@ use tauri::AppHandle;
 #[tauri::command]
 pub async fn detect_browsers() -> Result<Vec<DetectedBrowser>, String> {
     eprintln!("[detect_browsers command] called");
-    let result = tokio::task::spawn_blocking(|| browser::detection::detect_browsers())
+    let result = tokio::task::spawn_blocking(browser::detection::detect_browsers)
         .await
         .map_err(|e| format!("Detection panicked: {:?}", e))?;
     eprintln!(
@@ -97,11 +97,9 @@ pub(crate) fn browser_running_states(requests: &[BrowserRunningCheck]) -> Vec<Br
 pub async fn check_browser_running_states(
     requests: Vec<BrowserRunningCheck>,
 ) -> Result<Vec<BrowserRunningState>, String> {
-    Ok(
-        tokio::task::spawn_blocking(move || browser_running_states(&requests))
-            .await
-            .map_err(|e| format!("Task failed: {}", e))?,
-    )
+    tokio::task::spawn_blocking(move || browser_running_states(&requests))
+        .await
+        .map_err(|e| format!("Task failed: {}", e))
 }
 
 /// Command core without the `AppHandle` (testable without a Tauri runtime).
@@ -408,6 +406,7 @@ fn fixed_metadata_from_result(
 ///   recursed into;
 /// - normal nested directory → recursed into;
 /// - regular file → collected.
+///
 /// A root that does not exist yields an empty collection (callers gate the
 /// root with `is_dir_nofollow`).
 fn collect_files_recursive_nofollow(
@@ -660,7 +659,7 @@ mod tests {
             "the link itself must remain"
         );
         assert_eq!(
-            std::fs::read(&outside.join("secret.txt")).expect("outside readable"),
+            std::fs::read(outside.join("secret.txt")).expect("outside readable"),
             b"secret payload",
             "the link target must be untouched"
         );
@@ -704,7 +703,7 @@ mod tests {
         write(&profile.join("Network/Cookies"), b"network cookies");
         write(&outside.join("secret.txt"), b"secret payload");
         let linked_candidate = profile.join("cookies.txt");
-        std::os::unix::fs::symlink(&outside.join("secret.txt"), &linked_candidate)
+        std::os::unix::fs::symlink(outside.join("secret.txt"), &linked_candidate)
             .expect("create file symlink");
 
         assert!(
@@ -721,7 +720,7 @@ mod tests {
             "the cookies.txt symlink must not be collected"
         );
         assert_eq!(
-            std::fs::read(&outside.join("secret.txt")).expect("outside readable"),
+            std::fs::read(outside.join("secret.txt")).expect("outside readable"),
             b"secret payload",
             "the link target must be untouched"
         );
@@ -880,7 +879,7 @@ mod tests {
             "the link itself must remain"
         );
         assert_eq!(
-            std::fs::read(&outside.join("secret.txt")).expect("outside readable"),
+            std::fs::read(outside.join("secret.txt")).expect("outside readable"),
             b"secret payload",
             "the link target must be byte-for-byte unchanged"
         );
@@ -957,6 +956,7 @@ mod tests {
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .share_mode(0)
                 .open(profile.join("lockfile"))
                 .expect("create exclusive Chromium lock")
@@ -985,6 +985,7 @@ mod tests {
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .share_mode(0)
                 .open(profile.join("parent.lock"))
                 .expect("create exclusive Tor lock")
@@ -1020,6 +1021,7 @@ mod tests {
             std::fs::OpenOptions::new()
                 .write(true)
                 .create(true)
+                .truncate(false)
                 .share_mode(0)
                 .open(running_profile.join("lockfile"))
                 .expect("create exclusive Chromium lock")

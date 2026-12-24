@@ -1,7 +1,7 @@
 use super::crypto;
-use super::storage::{
-    FaultInjectingVaultIo, ProductionVaultIo, VaultIo, VaultIoFailure, VaultPayloadV2, VaultStore,
-};
+#[cfg(windows)]
+use super::storage::ProductionVaultIo;
+use super::storage::{FaultInjectingVaultIo, VaultIo, VaultIoFailure, VaultPayloadV2, VaultStore};
 use crate::commands::shred::validate_targets;
 use crate::shredder::root_execution::types::{
     TargetAvailability, TargetKind, VaultError, VaultSchemaSource, VaultTarget,
@@ -23,7 +23,7 @@ fn write_encrypted<T: Serialize>(store: &VaultStore, pin: &str, payload: &T) {
 }
 
 fn write_encrypted_bytes(store: &VaultStore, pin: &str, plaintext: &[u8]) {
-    let encrypted = crypto::encrypt(&plaintext, pin).expect("encrypt payload");
+    let encrypted = crypto::encrypt(plaintext, pin).expect("encrypt payload");
     let file = json!({
         "version": encrypted.version,
         "salt": encrypted.salt,

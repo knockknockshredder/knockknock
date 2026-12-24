@@ -59,10 +59,12 @@ impl VaultStore {
         })
     }
 
+    #[cfg(test)]
     pub fn at(vault_path: PathBuf) -> Self {
         Self { vault_path }
     }
 
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &std::path::Path {
         &self.vault_path
     }
@@ -238,6 +240,7 @@ fn is_already_exists(error: &VaultError) -> bool {
     )
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VaultIoFailure {
     CreateTemp,

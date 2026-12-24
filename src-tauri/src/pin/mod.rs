@@ -138,7 +138,7 @@ pub fn setup_pin(old_pin: Option<&str>, new_pin: &str) -> Result<(), String> {
 /// Verify a PIN attempt. Returns:
 /// - `Ok(true)` on correct PIN (also resets the failure counter)
 /// - `Ok(false)` on incorrect PIN (also increments the counter and
-///    may trigger a lockout)
+///   may trigger a lockout)
 /// - `Err(_)` if locked out, format invalid, or PIN not set
 pub fn verify_pin(pin: &str) -> Result<bool, String> {
     // Lockout check runs BEFORE format validation to avoid leaking
@@ -305,10 +305,7 @@ pub fn is_pin_enabled() -> bool {
         Ok(None) => false,
         Err(_) => true, // fail closed — treat unreadable hash as protected
     };
-    let enabled = match config::load_pin_enabled() {
-        Ok(b) => b,
-        Err(_) => true, // fail closed
-    };
+    let enabled = config::load_pin_enabled().unwrap_or(true); // fail closed
     hash_present && enabled
 }
 
@@ -559,8 +556,8 @@ mod tests {
 
         assert!(change_pin("000000".to_string(), "222222".to_string()).is_err());
         // Original PIN still works
-        assert_eq!(verify_pin("111111").unwrap(), true);
-        assert_eq!(verify_pin("222222").unwrap(), false);
+        assert!(verify_pin("111111").unwrap());
+        assert!(!verify_pin("222222").unwrap());
 
         reset_state();
     }
@@ -629,8 +626,8 @@ mod tests {
         setup_pin(None, "111111").unwrap();
         change_pin("111111".to_string(), "222222".to_string()).unwrap();
 
-        assert_eq!(verify_pin("222222").unwrap(), true);
-        assert_eq!(verify_pin("111111").unwrap(), false);
+        assert!(verify_pin("222222").unwrap());
+        assert!(!verify_pin("111111").unwrap());
 
         reset_state();
     }
@@ -642,8 +639,8 @@ mod tests {
         assert!(setup_pin(Some("123456"), "654321").is_ok());
 
         // New PIN works, old does not
-        assert_eq!(verify_pin("654321").unwrap(), true);
-        assert_eq!(verify_pin("123456").unwrap(), false);
+        assert!(verify_pin("654321").unwrap());
+        assert!(!verify_pin("123456").unwrap());
 
         reset_state();
     }
@@ -655,8 +652,8 @@ mod tests {
 
         // Wrong old PIN -> error, original PIN still works
         assert!(setup_pin(Some("000000"), "654321").is_err());
-        assert_eq!(verify_pin("123456").unwrap(), true);
-        assert_eq!(verify_pin("654321").unwrap(), false);
+        assert!(verify_pin("123456").unwrap());
+        assert!(!verify_pin("654321").unwrap());
 
         reset_state();
     }
@@ -669,7 +666,7 @@ mod tests {
         // Missing old PIN -> error
         assert!(setup_pin(None, "654321").is_err());
         // Original PIN still works
-        assert_eq!(verify_pin("123456").unwrap(), true);
+        assert!(verify_pin("123456").unwrap());
 
         reset_state();
     }

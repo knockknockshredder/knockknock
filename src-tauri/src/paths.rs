@@ -54,10 +54,9 @@ fn app_root_dir() -> Result<PathBuf, String> {
             // Data written here is destroyed on app exit.
             let path_str = exe_dir.to_string_lossy();
             if path_str.starts_with("/tmp/.mount_") {
-                return Err(format!(
-                    "AppImage is not running from a mounted location.\n\
+                return Err("AppImage is not running from a mounted location.\n\
                      Set APPIMAGE=/path/to/file.AppImage and relaunch."
-                ));
+                    .to_string());
             }
         }
         Ok(exe_dir.to_path_buf())

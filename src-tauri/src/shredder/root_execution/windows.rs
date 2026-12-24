@@ -438,7 +438,6 @@ impl SecureTreeIo for WindowsSecureTreeIo {
 
         let parent_id = target.parent_id;
         let parent_identity = target.parent.identity;
-        drop(target);
         let node_entry = table.entries.get_mut(&node.id()).ok_or_else(|| {
             ShredError::ValidationFailed("renamed secure node handle disappeared".to_string())
         })?;

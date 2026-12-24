@@ -309,15 +309,15 @@ mod tests {
             VaultError::Decode("invalid payload".to_string()),
             VaultError::UnsupportedSchema(3),
             VaultError::Replace {
-                source: std::io::Error::new(std::io::ErrorKind::Other, "replace failed"),
+                source: std::io::Error::other("replace failed"),
             },
             VaultError::Sync {
                 path: PathBuf::from("C:\\vault.json"),
-                source: std::io::Error::new(std::io::ErrorKind::Other, "sync failed"),
+                source: std::io::Error::other("sync failed"),
             },
             VaultError::Committed {
                 path: PathBuf::from("C:\\vault.json"),
-                source: std::io::Error::new(std::io::ErrorKind::Other, "durability sync failed"),
+                source: std::io::Error::other("durability sync failed"),
             },
         ];
 

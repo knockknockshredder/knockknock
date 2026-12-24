@@ -7,17 +7,12 @@ use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum JournalOperation {
     RootFileRename,
+    #[default]
     LegacyPathOnly,
-}
-
-impl Default for JournalOperation {
-    fn default() -> Self {
-        Self::LegacyPathOnly
-    }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -104,7 +99,7 @@ impl JournalEntry {
                 })?;
         Ok(Self::identity_bound(
             parent_path.to_path_buf(),
-            JournalNodeIdentity::new(parent_identity.id() as u128, parent_identity.mount_id()),
+            JournalNodeIdentity::new(parent_identity.id(), parent_identity.mount_id()),
             basename,
             JournalNodeIdentity::new(node_identity.id(), node_identity.mount_id()),
             match node_kind {
@@ -262,6 +257,7 @@ impl JournalStore {
         }
     }
 
+    #[cfg(test)]
     pub(crate) fn with_io(path: impl Into<PathBuf>, io: Arc<dyn JournalIo>) -> Self {
         Self {
             path: path.into(),
@@ -335,7 +331,7 @@ impl JournalStore {
             }
             self.recover_entry(entry)?;
         }
-        Ok(self.read()?)
+        self.read()
     }
 
     fn recover_entry(&self, entry: &JournalEntry) -> Result<(), JournalError> {
@@ -526,6 +522,8 @@ fn metadata_kind(metadata: &std::fs::Metadata) -> JournalNodeKind {
 }
 
 fn metadata_identity(path: &Path, metadata: &std::fs::Metadata) -> Option<JournalNodeIdentity> {
+    #[cfg(unix)]
+    let _ = path;
     #[cfg(windows)]
     let _ = metadata;
 

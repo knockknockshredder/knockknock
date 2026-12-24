@@ -17,7 +17,7 @@ pub mod verification;
 mod tests;
 
 use std::fs::File;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 
 use crate::shredder::engine::OverwriteState;
@@ -59,19 +59,14 @@ impl PolicyFileShredder {
     fn report_completion(
         &self,
         path: &std::path::Path,
-        overwrite_state: OverwriteState,
-        write_check_status: WriteCheckOutcome,
         passes_completed: u32,
         bytes_shredded: u64,
     ) {
         self.progress.on_file_complete(
             path,
             &ShredResult {
-                success: overwrite_state == OverwriteState::Completed
-                    && write_check_status != WriteCheckOutcome::Failed,
                 passes_completed,
                 bytes_written: bytes_shredded,
-                errors: Vec::new(),
             },
             self.policy.total_passes(),
         );
@@ -168,13 +163,7 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
                     bytes_shredded: 0,
                     issues: vec![error],
                 };
-                self.report_completion(
-                    path,
-                    result.overwrite_state,
-                    result.write_check_status,
-                    0,
-                    0,
-                );
+                self.report_completion(path, 0, 0);
                 return Ok(result);
             }
         };
@@ -184,13 +173,7 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
             bytes_shredded: outcome.bytes_written,
             issues: outcome.issues,
         };
-        self.report_completion(
-            path,
-            result.overwrite_state,
-            result.write_check_status,
-            outcome.passes_completed,
-            result.bytes_shredded,
-        );
+        self.report_completion(path, outcome.passes_completed, result.bytes_shredded);
         Ok(result)
     }
 }
@@ -208,7 +191,7 @@ fn windows_link_count(handle: std::os::windows::io::RawHandle) -> Result<u64, Sh
     // and the handle is owned by the caller for the duration of the call.
     if unsafe { GetFileInformationByHandle(handle as _, information.as_mut_ptr()) } == 0 {
         return Err(ShredError::from_io_error(
-            PathBuf::from("<open-handle>"),
+            std::path::PathBuf::from("<open-handle>"),
             std::io::Error::last_os_error(),
         ));
     }

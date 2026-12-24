@@ -128,11 +128,7 @@ impl ProgressReporter for TauriProgressReporter {
         } else {
             0
         };
-        let remaining = if speed > 0 {
-            (total - bytes_written) / speed
-        } else {
-            0
-        };
+        let remaining = (total - bytes_written).checked_div(speed).unwrap_or(0);
 
         self.emit_throttled(ProgressEvent {
             file_path,

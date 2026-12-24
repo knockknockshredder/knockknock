@@ -9,24 +9,24 @@ use std::path::{Path, PathBuf};
 /// already reflects `FILE_ATTRIBUTE_REPARSE_POINT`, but the attribute is
 /// checked explicitly so junction detection does not depend on that mapping.
 pub(crate) fn is_link_metadata(metadata: &std::fs::Metadata) -> bool {
-    if metadata.file_type().is_symlink() {
-        return true;
-    }
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
         const FILE_ATTRIBUTE_REPARSE_POINT: u32 = 0x0400;
-        metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
+        metadata.file_type().is_symlink()
+            || metadata.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT != 0
     }
     #[cfg(not(windows))]
     {
-        false
+        metadata.file_type().is_symlink()
     }
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ProfileLayout {
     Direct,
+    // Firefox uses this layout on Windows and macOS; every platform compiles the shared enum.
+    #[cfg_attr(target_os = "linux", allow(dead_code))]
     Subdirectory(&'static str),
 }
 
@@ -196,7 +196,7 @@ pub fn get_browser_base_paths(browser: &BrowserPath) -> Vec<PathBuf> {
 
     // macOS: paths are relative to ~/Library/Application Support.
     {
-        if let Some(home) = std::env::var("HOME").ok() {
+        if let Ok(home) = std::env::var("HOME") {
             for mac_path in browser.macos_paths {
                 paths.push(
                     PathBuf::from(&home)
@@ -215,12 +215,11 @@ pub fn get_browser_base_paths(browser: &BrowserPath) -> Vec<PathBuf> {
         });
 
         for linux_path in browser.linux_paths {
-            if linux_path.starts_with('.') {
-                if let Some(home) = std::env::var("HOME").ok() {
-                    paths.push(PathBuf::from(home).join(linux_path));
-                }
-            } else if linux_path.starts_with("snap/") || linux_path.starts_with(".var/") {
-                if let Some(home) = std::env::var("HOME").ok() {
+            if linux_path.starts_with('.')
+                || linux_path.starts_with("snap/")
+                || linux_path.starts_with(".var/")
+            {
+                if let Ok(home) = std::env::var("HOME") {
                     paths.push(PathBuf::from(home).join(linux_path));
                 }
             } else {
@@ -318,6 +317,7 @@ fn lock_candidate_present(path: &Path) -> Result<bool, std::io::Error> {
     }
 }
 
+#[cfg(not(windows))]
 fn lock_present_in(directories: &[&Path], names: &[&str]) -> BrowserRunningStatus {
     let mut unknown = false;
     for directory in directories {
@@ -357,11 +357,11 @@ fn chromium_running_state(profile_path: &Path) -> BrowserRunningStatus {
                 Err(_) => unknown = true,
             }
         }
-        return if unknown {
+        if unknown {
             BrowserRunningStatus::Unknown
         } else {
             BrowserRunningStatus::Closed
-        };
+        }
     }
 
     #[cfg(not(windows))]
@@ -375,7 +375,7 @@ fn gecko_running_state(profile_path: &Path) -> BrowserRunningStatus {
     #[cfg(windows)]
     {
         let lock_path = profile_path.join("parent.lock");
-        return match lock_candidate_present(&lock_path) {
+        match lock_candidate_present(&lock_path) {
             Ok(false) => BrowserRunningStatus::Closed,
             Ok(true) => match std::fs::OpenOptions::new().write(true).open(lock_path) {
                 Ok(_) => BrowserRunningStatus::Closed,
@@ -383,7 +383,7 @@ fn gecko_running_state(profile_path: &Path) -> BrowserRunningStatus {
                 Err(_) => BrowserRunningStatus::Unknown,
             },
             Err(_) => BrowserRunningStatus::Unknown,
-        };
+        }
     }
 
     #[cfg(not(windows))]

@@ -109,19 +109,10 @@ pub fn remove_pin_hash() -> Result<(), String> {
 
 /// Persisted lockout state. Survives app restarts so attackers cannot simply
 /// relaunch the app to reset failed-attempt counters.
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, Default)]
 pub struct LockoutState {
     pub failed_attempts: u32,
     pub lockout_until_unix: Option<u64>,
-}
-
-impl Default for LockoutState {
-    fn default() -> Self {
-        Self {
-            failed_attempts: 0,
-            lockout_until_unix: None,
-        }
-    }
 }
 
 pub fn save_lockout_state(state: &LockoutState) -> Result<(), String> {

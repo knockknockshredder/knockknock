@@ -171,11 +171,9 @@ fn validate_path_inner(path: &Path) -> Result<(), ShredError> {
 
     // Protect app's own binary
     if let Ok(app_exe) = std::env::current_exe() {
-        if let Ok(app_dir) = app_exe.parent().map(|p| p.canonicalize()).transpose() {
-            if let Some(app_dir) = app_dir {
-                if canonical.starts_with(&app_dir) {
-                    return Err(ShredError::SystemFile(canonical));
-                }
+        if let Ok(Some(app_dir)) = app_exe.parent().map(|p| p.canonicalize()).transpose() {
+            if canonical.starts_with(&app_dir) {
+                return Err(ShredError::SystemFile(canonical));
             }
         }
     }

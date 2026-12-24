@@ -219,7 +219,7 @@ fn collect_file_metadata(
 #[tauri::command]
 pub fn validate_paths(paths: Vec<String>) -> Result<(Vec<FileMetadata>, Vec<String>), String> {
     let mut valid = Vec::new();
-    let mut errors = Vec::new();
+    let errors = Vec::new();
     for path_str in paths {
         let path = std::path::Path::new(&path_str);
 

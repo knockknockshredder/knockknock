@@ -6,8 +6,7 @@ use std::path::PathBuf;
 
 pub use crate::shredder::root_execution::types::{
     BatchRootResult, ChildErrorDto, ExecuteRootRequest, ExecuteRootsRequest, ExecutionStage,
-    RootResultDto, RootStatus, TargetAvailability, TargetKind, TargetMetadataDto, VaultError,
-    VaultSchemaSource, VaultTarget,
+    RootResultDto, RootStatus, TargetAvailability, TargetKind, TargetMetadataDto, VaultTarget,
 };
 
 /// Byte patterns for overwriting
@@ -44,23 +43,14 @@ pub enum ShredStatus {
 /// Result of a single file shredding operation
 #[derive(Debug)]
 pub struct ShredResult {
-    pub success: bool,
     pub passes_completed: u32,
     pub bytes_written: u64,
-    pub errors: Vec<ShredError>,
 }
 
 /// Result of verification
 #[derive(Debug)]
 pub struct VerificationResult {
     pub passed: bool,
-}
-
-/// Information about a process holding a file lock
-#[derive(Debug, Clone, Serialize)]
-pub struct ProcessInfo {
-    pub pid: u32,
-    pub name: String,
 }
 
 /// Progress event sent to frontend

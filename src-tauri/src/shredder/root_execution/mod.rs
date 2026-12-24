@@ -5,12 +5,6 @@ pub(crate) mod unix;
 #[cfg(windows)]
 pub(crate) mod windows;
 
-pub use types::{
-    BatchRootResult, ChildErrorDto, ExecuteRootRequest, ExecuteRootsRequest, ExecutionStage,
-    RootResultDto, RootStatus, TargetAvailability, TargetKind, TargetMetadataDto, VaultError,
-    VaultSchemaSource, VaultTarget,
-};
-
 pub(crate) use plan::{
     execute_roots, ChildName, DirHandle, FileShredRequest, FileShredResult, NodeHandle,
     NodeIdentity, NodeKind, RenamedNode,
