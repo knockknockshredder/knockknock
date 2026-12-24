@@ -40,18 +40,25 @@ pub async fn shred_browser_data(
             .to_string()
     })?;
 
+    // A new run starts here, so any cleanup record from an older run is gone
+    // before this run can fail or finish.
+    knockknock_engine::cleanup::discard_run();
+
     let progress: Arc<dyn ProgressReporter> =
         Arc::new(TauriProgressReporter::new(app, LogObfuscation::None));
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
 
     tokio::task::spawn_blocking(move || {
-        browser::cleanup::shred_browser_core(
+        let protection = crate::commands::shred::protection()?;
+        let result = browser::cleanup::shred_browser_core(
             request,
-            &crate::commands::shred::protection()?,
+            &protection,
             progress,
             &cancel,
             &journal,
-        )
+        )?;
+        knockknock_engine::cleanup::store_run(knockknock_engine::shredder::cleanup_run(&result));
+        Ok(result)
     })
     .await
     .map_err(|e| format!("Task failed: {}", e))?
