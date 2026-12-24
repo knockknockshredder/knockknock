@@ -22,7 +22,8 @@ pub struct DeviceReader {
 const CHUNK: usize = 1024 * 1024;
 
 /// A reader for `file`'s content that cannot be served from the OS cache, or
-/// `None` where that cannot be had. Call after the content was synced.
+/// `None` where that cannot be had. Call after the content was synced. The
+/// caller refuses network targets first.
 pub fn open_for_device_read(file: &File) -> Option<DeviceReader> {
     let (uncached, align) = platform::reopen_uncached(file)?;
     let mut reader = DeviceReader::new(uncached, align);
@@ -230,6 +231,45 @@ mod tests {
             .is_err());
     }
 
+    #[cfg(all(feature = "disposable-tests", target_os = "linux"))]
+    fn bypasses_the_cache(file: &File) -> bool {
+        rustix::fs::fcntl_getfl(file)
+            .unwrap()
+            .contains(rustix::fs::OFlags::DIRECT)
+    }
+
+    /// The mode the I/O manager holds for the handle.
+    #[cfg(all(feature = "disposable-tests", windows))]
+    fn bypasses_the_cache(file: &File) -> bool {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Wdk::Storage::FileSystem::{
+            FileModeInformation, NtQueryInformationFile, FILE_MODE_INFORMATION,
+            FILE_NO_INTERMEDIATE_BUFFERING,
+        };
+        let mut mode = FILE_MODE_INFORMATION { Mode: 0 };
+        // SAFETY: all-zero is a valid IO_STATUS_BLOCK.
+        let mut status = unsafe { std::mem::zeroed() };
+        // SAFETY: the output is the structure this information class fills,
+        // passed with its own size, and the handle is open.
+        let result = unsafe {
+            NtQueryInformationFile(
+                file.as_raw_handle() as _,
+                &mut status,
+                (&mut mode as *mut FILE_MODE_INFORMATION).cast(),
+                std::mem::size_of::<FILE_MODE_INFORMATION>() as u32,
+                FileModeInformation,
+            )
+        };
+        assert!(result >= 0, "NTSTATUS {result:#x}");
+        mode.Mode & FILE_NO_INTERMEDIATE_BUFFERING != 0
+    }
+
+    /// The test returns before asking on macOS.
+    #[cfg(all(feature = "disposable-tests", target_os = "macos"))]
+    fn bypasses_the_cache(_file: &File) -> bool {
+        false
+    }
+
     /// Needs a filesystem that offers the bypass, so it runs only on the
     /// disposable CI machines.
     #[cfg(feature = "disposable-tests")]
@@ -252,6 +292,16 @@ mod tests {
         let mut read_back = Vec::new();
         reader.read_to_end(&mut read_back).unwrap();
         assert!(read_back == content);
+
+        // A cached reader would pass everything else here.
+        assert!(bypasses_the_cache(&reader.file));
+        assert!(!bypasses_the_cache(&file));
+        for (offset, len) in [(1, 1), (4095, 2), (CHUNK - 1, 4098), (content.len() - 3, 3)] {
+            let mut out = vec![0u8; len];
+            reader.seek(SeekFrom::Start(offset as u64)).unwrap();
+            reader.read_exact(&mut out).unwrap();
+            assert!(out == content[offset..offset + len], "{offset}+{len}");
+        }
 
         const BAD: usize = 8192;
         file.seek(SeekFrom::Start(BAD as u64)).unwrap();
