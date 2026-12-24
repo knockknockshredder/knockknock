@@ -1,5 +1,7 @@
 // src-tauri/src/browser/paths.rs
 
+#[cfg(unix)]
+use crate::browser::process;
 use crate::browser::types::BrowserRunningStatus;
 use std::path::{Path, PathBuf};
 
@@ -303,7 +305,9 @@ impl BrowserPath {
         }
 
         match self.running_detection {
-            BrowserRunningDetection::ChromiumUserData => chromium_running_state(profile_path),
+            BrowserRunningDetection::ChromiumUserData => {
+                chromium_running_state(self.id, profile_path)
+            }
             BrowserRunningDetection::GeckoProfile => gecko_running_state(profile_path),
         }
     }
@@ -317,26 +321,132 @@ fn lock_candidate_present(path: &Path) -> Result<bool, std::io::Error> {
     }
 }
 
-#[cfg(not(windows))]
-fn lock_present_in(directories: &[&Path], names: &[&str]) -> BrowserRunningStatus {
-    let mut unknown = false;
-    for directory in directories {
-        for name in names {
-            match lock_candidate_present(&directory.join(name)) {
-                Ok(true) => return BrowserRunningStatus::Running,
-                Ok(false) => {}
-                Err(_) => unknown = true,
+/// `Running` outranks `Unknown`, which outranks `Closed`.
+pub(crate) fn combine(
+    states: impl IntoIterator<Item = BrowserRunningStatus>,
+) -> BrowserRunningStatus {
+    let mut combined = BrowserRunningStatus::Closed;
+    for state in states {
+        match state {
+            BrowserRunningStatus::Closed => {}
+            BrowserRunningStatus::Running => return state,
+            BrowserRunningStatus::Unknown => combined = state,
+        }
+    }
+    combined
+}
+
+#[cfg(unix)]
+fn host_name() -> Vec<u8> {
+    rustix::system::uname().nodename().to_bytes().to_vec()
+}
+
+/// Chromium's `SingletonLock` links to `<host>-<pid>` and stays behind after a
+/// crash. It is stale only if it was written here and that process is gone or
+/// is no longer this browser.
+#[cfg(unix)]
+fn singleton_lock_state(browser_id: &str, lock: &Path) -> BrowserRunningStatus {
+    let metadata = match std::fs::symlink_metadata(lock) {
+        Ok(metadata) => metadata,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {
+            return BrowserRunningStatus::Closed
+        }
+        Err(_) => return BrowserRunningStatus::Unknown,
+    };
+    if !metadata.file_type().is_symlink() {
+        return BrowserRunningStatus::Running;
+    }
+    // Flatpak has its own PID namespace: the recorded PID means nothing here.
+    let flatpak = lock
+        .components()
+        .zip(lock.components().skip(1))
+        .any(|(first, second)| first.as_os_str() == ".var" && second.as_os_str() == "app");
+    if flatpak {
+        return BrowserRunningStatus::Unknown;
+    }
+    let Ok(target) = std::fs::read_link(lock) else {
+        return BrowserRunningStatus::Unknown;
+    };
+    let owner = target
+        .to_str()
+        .and_then(|target| target.rsplit_once('-'))
+        .and_then(|(host, pid)| Some((host, pid.parse::<i32>().ok().filter(|pid| *pid > 0)?)));
+    let Some((host, pid)) = owner else {
+        return BrowserRunningStatus::Unknown;
+    };
+    // A host name ending in `-` means the PID was written with a minus sign.
+    if host.as_bytes() != host_name() {
+        return BrowserRunningStatus::Unknown;
+    }
+    match process::holder(pid) {
+        process::Holder::Gone => BrowserRunningStatus::Closed,
+        process::Holder::Unreadable => BrowserRunningStatus::Unknown,
+        process::Holder::Executable(executable) => {
+            let name = executable.file_name().and_then(|name| name.to_str());
+            // Linux marks a replaced executable, which an update does.
+            let name = name.map(|name| name.strip_suffix(" (deleted)").unwrap_or(name));
+            if name.is_some_and(|name| process::executable_names(browser_id).contains(&name)) {
+                BrowserRunningStatus::Running
+            } else {
+                BrowserRunningStatus::Closed
             }
         }
     }
-    if unknown {
-        BrowserRunningStatus::Unknown
-    } else {
-        BrowserRunningStatus::Closed
+}
+
+/// Whether another process holds an `fcntl` lock on `path`; `None` if the file
+/// does not exist. This process must not hold a lock on it itself.
+#[cfg(unix)]
+fn fcntl_lock_held(path: &Path) -> Result<Option<bool>, std::io::Error> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::fs::OpenOptionsExt;
+
+    let file = match std::fs::OpenOptions::new()
+        .read(true)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(error),
+    };
+    // SAFETY: `flock` is plain integers, so all zeroes is a valid value; the
+    // zero start and length mean the whole file.
+    let mut lock: libc::flock = unsafe { std::mem::zeroed() };
+    lock.l_type = libc::F_WRLCK as _;
+    lock.l_whence = libc::SEEK_SET as _;
+    // SAFETY: the descriptor is open and `lock` outlives the call.
+    if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_GETLK, &mut lock) } == -1 {
+        return Err(std::io::Error::last_os_error());
+    }
+    Ok(Some(lock.l_type != libc::F_UNLCK as libc::c_short))
+}
+
+/// Firefox and Tor hold an `fcntl` lock on `.parentlock` while running and
+/// leave the file behind. The `lock` link is `<ip>:+<pid>` when that lock is
+/// also held, so without the `+` the link itself is the only lock.
+#[cfg(unix)]
+fn parentlock_state(profile_path: &Path) -> BrowserRunningStatus {
+    let held = match fcntl_lock_held(&profile_path.join(".parentlock")) {
+        Ok(held) => held,
+        Err(_) => return BrowserRunningStatus::Unknown,
+    };
+    if held == Some(true) {
+        return BrowserRunningStatus::Running;
+    }
+    match std::fs::read_link(profile_path.join("lock")) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => BrowserRunningStatus::Closed,
+        Ok(target) if held.is_some() && target.to_string_lossy().contains(":+") => {
+            BrowserRunningStatus::Closed
+        }
+        _ => BrowserRunningStatus::Unknown,
     }
 }
 
-fn chromium_running_state(profile_path: &Path) -> BrowserRunningStatus {
+fn chromium_running_state(
+    #[cfg_attr(windows, allow(unused_variables))] browser_id: &str,
+    profile_path: &Path,
+) -> BrowserRunningStatus {
     #[cfg(windows)]
     {
         let mut unknown = false;
@@ -364,10 +474,14 @@ fn chromium_running_state(profile_path: &Path) -> BrowserRunningStatus {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
         let directories = [profile_path, profile_path.parent().unwrap_or(profile_path)];
-        lock_present_in(&directories, &["SingletonLock"])
+        combine(
+            directories.map(|directory| {
+                singleton_lock_state(browser_id, &directory.join("SingletonLock"))
+            }),
+        )
     }
 }
 
@@ -386,8 +500,14 @@ fn gecko_running_state(profile_path: &Path) -> BrowserRunningStatus {
         }
     }
 
-    #[cfg(not(windows))]
+    #[cfg(unix)]
     {
-        lock_present_in(&[profile_path], &[".parentlock", "lock", "parent.lock"])
+        // `parent.lock` is the Windows lock; its presence here is unexplained.
+        let windows_lock = match lock_candidate_present(&profile_path.join("parent.lock")) {
+            Ok(false) => BrowserRunningStatus::Closed,
+            Ok(true) => BrowserRunningStatus::Running,
+            Err(_) => BrowserRunningStatus::Unknown,
+        };
+        combine([parentlock_state(profile_path), windows_lock])
     }
 }

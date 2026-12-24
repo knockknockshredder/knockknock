@@ -185,3 +185,93 @@ fn test_estimate_directory_size_nonexistent_is_zero() {
     let total = estimate_directory_size(std::path::Path::new("/nonexistent/zzz/yyy"));
     assert_eq!(total, 0);
 }
+
+#[cfg(unix)]
+mod lock_state {
+    use crate::browser::paths::browser_running_state;
+    use crate::browser::types::BrowserRunningStatus::{self, Closed, Unknown};
+    use std::fs;
+    use std::os::unix::fs::symlink;
+    use std::path::{Path, PathBuf};
+    use tempfile::TempDir;
+
+    fn profile(root: &Path, relative: &str) -> PathBuf {
+        let profile = root.join(relative);
+        fs::create_dir_all(&profile).expect("create profile");
+        profile
+    }
+
+    fn host() -> String {
+        rustix::system::uname()
+            .nodename()
+            .to_string_lossy()
+            .into_owned()
+    }
+
+    fn chromium_with_lock(relative: &str, target: &str) -> BrowserRunningStatus {
+        let tmp = TempDir::new().expect("temporary directory");
+        let profile = profile(tmp.path(), relative);
+        symlink(target, profile.join("SingletonLock")).expect("create lock link");
+        browser_running_state("chrome", &profile)
+    }
+
+    /// Larger than any PID Linux or macOS hands out.
+    const DEAD_PID: i32 = i32::MAX - 1;
+
+    #[test]
+    fn chromium_lock_of_a_gone_local_process_is_stale() {
+        let target = format!("{}-{DEAD_PID}", host());
+        assert_eq!(chromium_with_lock("Default", &target), Closed);
+    }
+
+    #[test]
+    fn chromium_lock_of_a_local_process_that_is_not_the_browser_is_stale() {
+        let target = format!("{}-{}", host(), std::process::id());
+        assert_eq!(chromium_with_lock("Default", &target), Closed);
+    }
+
+    #[test]
+    fn chromium_lock_of_another_host_or_unparsable_is_unknown() {
+        for target in [
+            format!("elsewhere-{DEAD_PID}"),
+            "no-pid-here".to_string(),
+            "nodash".to_string(),
+            format!("{}--5", host()),
+        ] {
+            assert_eq!(chromium_with_lock("Default", &target), Unknown, "{target}");
+        }
+    }
+
+    #[test]
+    fn chromium_lock_inside_flatpak_data_is_never_stale_by_pid() {
+        let target = format!("{}-{DEAD_PID}", host());
+        assert_eq!(
+            chromium_with_lock(".var/app/org.example/config/Default", &target),
+            Unknown
+        );
+    }
+
+    fn gecko(files: &[&str], lock_link: Option<&str>) -> BrowserRunningStatus {
+        let tmp = TempDir::new().expect("temporary directory");
+        let profile = profile(tmp.path(), "abc.default");
+        for name in files {
+            fs::write(profile.join(name), b"").expect("write lock file");
+        }
+        if let Some(target) = lock_link {
+            symlink(target, profile.join("lock")).expect("create lock link");
+        }
+        browser_running_state("firefox", &profile)
+    }
+
+    #[test]
+    fn gecko_parentlock_left_after_exit_is_closed() {
+        assert_eq!(gecko(&[".parentlock"], None), Closed);
+        assert_eq!(gecko(&[".parentlock"], Some("127.0.0.1:+123")), Closed);
+    }
+
+    #[test]
+    fn gecko_link_lock_without_fcntl_is_unknown() {
+        assert_eq!(gecko(&[".parentlock"], Some("127.0.0.1:123")), Unknown);
+        assert_eq!(gecko(&[], Some("127.0.0.1:+123")), Unknown);
+    }
+}
