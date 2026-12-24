@@ -183,6 +183,15 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y xfsprogs btrfs-progs dosfstools exfatprogs util-linux
 
+      - name: Load exfat kernel driver (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04' && matrix.fs == 'exfat'
+        run: |
+          if ! sudo modprobe exfat; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe exfat
+          fi
+          grep -qw exfat /proc/filesystems
+
       - name: Report Windows runner rights
         if: matrix.platform == 'windows-latest'
         shell: pwsh
