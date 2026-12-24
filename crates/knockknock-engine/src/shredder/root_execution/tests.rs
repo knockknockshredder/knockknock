@@ -1486,6 +1486,44 @@ fn a_differently_cased_sibling_is_not_skipped_in_a_case_sensitive_folder() {
 
 #[cfg(windows)]
 #[test]
+fn a_walked_nested_root_typed_in_another_case_is_left_to_its_own_result() {
+    let outer = home_child("walk-case-nested");
+    let typed = outer.join("INNER");
+    let io = FakeIo::new()
+        .root(
+            outer.clone(),
+            1,
+            directory(1, vec![(2, "Inner"), (3, "file")]),
+        )
+        .root(typed.clone(), 2, regular(2))
+        .block_removal(2)
+        .add_node(3, regular(3));
+    let shredder = FakeShredder::new();
+
+    let result = run(
+        request(&[(&outer, TargetKind::Directory), (&typed, TargetKind::File)]),
+        &io,
+        &shredder,
+    );
+
+    assert_eq!(
+        failed(&result.roots[1]),
+        vec![(typed, FailureReason::PermissionDenied, false)]
+    );
+    assert!(
+        result.roots[0].failures.is_empty(),
+        "{:?}",
+        result.roots[0].failures
+    );
+    // The blocked nested root ran once, and the folder's own sibling once; the
+    // old walk tried the blocked root a second time under its on-disk name.
+    assert_eq!(io.count("check_removable"), 2);
+    assert_eq!(io.count("unlink"), 1, "only the sibling file");
+    assert!(!result.roots[0].root_removed);
+}
+
+#[cfg(windows)]
+#[test]
 fn two_spellings_of_one_item_are_not_both_reported_as_removed() {
     let parent = home_child("walk-case-spelling");
     let first = parent.join("File");

@@ -205,9 +205,10 @@ pub(crate) fn execute_roots(
         media: HashMap::new(),
         parent: None,
         skip: HashSet::new(),
+        skip_identities: HashSet::new(),
     };
     let mut results: Vec<Option<RootResultDto>> = roots.iter().map(|_| None).collect();
-    let mut walked = vec![false; roots.len()];
+    let mut walked: Vec<Option<NodeIdentity>> = vec![None; roots.len()];
     for &index in &order.run {
         let request = &roots[index];
         let mut tally = Tally::default();
@@ -221,20 +222,24 @@ pub(crate) fn execute_roots(
             continue;
         }
         // Roots selected inside this one that really ran are left alone by the
-        // walk, which takes over their worst status.
+        // walk, which takes over their worst status. The path spelling and
+        // the item identity both find them, so another case on a
+        // case-insensitive folder does not make the walk try them again.
         run.skip = order.nested[index]
             .iter()
-            .filter(|&&nested| walked[nested])
+            .filter(|&&nested| walked[nested].is_some())
             .map(|&nested| order.keys[nested].clone())
+            .collect();
+        run.skip_identities = order.nested[index]
+            .iter()
+            .filter_map(|&nested| walked[nested])
             .collect();
         let inherited = order.nested[index]
             .iter()
             .filter_map(|&nested| results[nested].as_ref().map(|result| result.status))
             .max();
         let outcome = run.root(request, &mut tally);
-        if outcome.walked {
-            walked[index] = true;
-        }
+        walked[index] = outcome.identity;
         results[index] =
             Some(tally.finish(request, outcome.root_removed, outcome.on_ssd, inherited));
     }
@@ -456,8 +461,9 @@ struct FailedRemoval {
 /// What one selected root's run established.
 struct RootOutcome {
     root_removed: bool,
-    /// The root reached the walk that handles an item, not a refusal before it.
-    walked: bool,
+    /// The identity of the root's own item, None when it was refused before
+    /// the walk handled it.
+    identity: Option<NodeIdentity>,
     on_ssd: bool,
 }
 
@@ -486,7 +492,7 @@ impl RootOutcome {
     fn not_walked() -> Self {
         Self {
             root_removed: false,
-            walked: false,
+            identity: None,
             on_ssd: false,
         }
     }
@@ -505,8 +511,10 @@ struct Run<'a> {
     /// The last root's parent, kept so that consecutive file roots of one
     /// folder open it once.
     parent: Option<(PathBuf, DirHandle, NodeIdentity, Place)>,
-    /// Roots selected inside the current one.
+    /// Roots selected inside the current one, by requested path.
     skip: HashSet<PathKey>,
+    /// The same roots by item identity, for another spelling of the name.
+    skip_identities: HashSet<NodeIdentity>,
 }
 
 impl Run<'_> {
@@ -674,7 +682,7 @@ impl Run<'_> {
                 ) == Presence::Gone;
                 RootOutcome {
                     root_removed: gone,
-                    walked: true,
+                    identity: Some(identity),
                     on_ssd,
                 }
             }
@@ -889,6 +897,7 @@ impl Run<'_> {
             }
         };
         let presence = match self.io.identity(&node) {
+            Ok(identity) if self.skip_identities.contains(&identity) => Presence::Left,
             Ok(identity) if identity.mount_id() == directory.identity.mount_id() => {
                 match self.check_protection(
                     &node,
@@ -957,6 +966,7 @@ impl Run<'_> {
             return 0;
         };
         let files = match self.io.identity(&node) {
+            Ok(identity) if self.skip_identities.contains(&identity) => 0,
             Ok(identity) if identity.mount_id() != mount_id => 0,
             Ok(identity) if identity.kind() == NodeKind::RegularFile => 1,
             Ok(identity) if identity.kind() == NodeKind::Directory && depth < MAX_DEPTH => {
