@@ -370,6 +370,12 @@ mod tests {
     // thread, which deadlocks on Windows.
 
     fn reset_state() {
+        // With APPIMAGE set, the data folder is the one beside that AppImage,
+        // which can hold a real vault and PIN.
+        assert!(
+            std::env::var_os("APPIMAGE").is_none(),
+            "unset APPIMAGE before running these tests"
+        );
         if let Ok(mut g) = PIN_STATE.lock() {
             *g = PinState::new();
         }
