@@ -5,7 +5,9 @@
 use crate::shredder::engine::{self, OverwriteState};
 use crate::shredder::errors::ShredError;
 use crate::shredder::progress::NoopProgressReporter;
-use crate::shredder::storage::{file_expectation, OverwriteExpectation};
+use crate::shredder::storage::{
+    lacks_named_streams, record_before_write, Backing, OverwriteExpectation,
+};
 use crate::shredder::types::{DeletionPolicy, RecoverableReason, WriteCheckOutcome};
 use std::ffi::OsString;
 use std::fs::File;
@@ -33,10 +35,19 @@ const FILE_OPEN_REPARSE_POINT: u32 = 0x0020_0000;
 /// place: `InPlace`, or the first reason against it. A stream that cannot be
 /// overwritten or fails its write check is an error; the other streams are
 /// still overwritten first. The main stream is not touched.
+///
+/// The caller refuses network targets, and calls `storage::inspect_backing`
+/// on the file before this: opening a stream for writing may change how the
+/// file is stored.
 pub fn overwrite_named_streams(
     node: BorrowedHandle,
     policy: DeletionPolicy,
 ) -> Result<(u64, OverwriteExpectation), ShredError> {
+    // Such a volume (FAT, exFAT) has nothing to overwrite and may fail the
+    // listing query.
+    if lacks_named_streams(node) {
+        return Ok((0, OverwriteExpectation::InPlace));
+    }
     let names = named_streams(node)?;
     let mut expectation = OverwriteExpectation::InPlace;
     let mut failure = None;
@@ -65,7 +76,7 @@ fn overwrite_stream(
     let label = PathBuf::from(OsString::from_wide(name));
     let io_error = |error| ShredError::from_io_error(label.clone(), error);
     let mut stream = open_stream(node, name).map_err(io_error)?;
-    let expectation = file_expectation(&stream);
+    let before = record_before_write(&stream, Backing::named_stream());
     let size = stream.metadata().map_err(io_error)?.len();
     let mut outcome =
         engine::overwrite_file(&mut stream, size, policy, &NoopProgressReporter, &label)?;
@@ -82,7 +93,7 @@ fn overwrite_stream(
             RecoverableReason::OverwriteIncomplete,
         ));
     }
-    Ok(expectation)
+    Ok(before.after_sync(&stream))
 }
 
 /// Full names (`:name:$DATA`) of the streams other than the main one.
@@ -267,10 +278,32 @@ mod real_disk_tests {
             .unwrap()
     }
 
-    fn assert_overwritten(path: &Path, original: &[u8]) {
-        let now = std::fs::read(path).unwrap();
-        assert_eq!(now.len(), original.len(), "{}", path.display());
-        assert!(now != original, "{}", path.display());
+    /// The new data is random, so one run can leave a byte equal to the old
+    /// one by chance. A position that stays equal in every one of these runs
+    /// was never written.
+    const RUNS: usize = 5;
+
+    /// Writes `original` to every stream, lets `overwrite` run, and requires
+    /// every byte of every stream to have changed in some run.
+    fn assert_no_byte_survives(streams: &[PathBuf], original: &[u8], mut overwrite: impl FnMut()) {
+        let mut survived = vec![vec![true; original.len()]; streams.len()];
+        for _ in 0..RUNS {
+            for path in streams {
+                std::fs::write(path, original).unwrap();
+            }
+            overwrite();
+            for (path, survived) in streams.iter().zip(&mut survived) {
+                let now = std::fs::read(path).unwrap();
+                assert_eq!(now.len(), original.len(), "{}", path.display());
+                for ((survived, new), old) in survived.iter_mut().zip(&now).zip(original) {
+                    *survived &= new == old;
+                }
+            }
+        }
+        for (path, survived) in streams.iter().zip(survived) {
+            let first = survived.iter().position(|&survived| survived);
+            assert_eq!(first, None, "old data left in {}", path.display());
+        }
     }
 
     #[test]
@@ -282,16 +315,13 @@ mod real_disk_tests {
         std::fs::write(&file, b"main content").unwrap();
         std::fs::create_dir(&folder).unwrap();
         let large = vec![0x5A; LARGE];
-        for path in [&file, &folder] {
-            std::fs::write(stream(path, "large"), &large).unwrap();
-            std::fs::write(stream(path, "second name"), &large).unwrap();
-        }
 
         for path in [&file, &folder] {
-            let outcome = overwrite_named_streams(node(path).as_handle(), POLICY).unwrap();
-            assert_eq!(outcome, (2, OverwriteExpectation::InPlace));
-            assert_overwritten(&stream(path, "large"), &large);
-            assert_overwritten(&stream(path, "second name"), &large);
+            let streams = [stream(path, "large"), stream(path, "second name")];
+            assert_no_byte_survives(&streams, &large, || {
+                let outcome = overwrite_named_streams(node(path).as_handle(), POLICY).unwrap();
+                assert_eq!(outcome, (2, OverwriteExpectation::InPlace));
+            });
         }
         assert_eq!(std::fs::read(&file).unwrap(), b"main content");
     }
@@ -317,16 +347,16 @@ mod real_disk_tests {
         let dir = tempfile::tempdir().unwrap();
         let file = dir.path().join("file");
         std::fs::write(&file, b"main content").unwrap();
-        std::fs::write(stream(&file, "small"), b"secret").unwrap();
 
-        assert_eq!(
-            overwrite_named_streams(node(&file).as_handle(), POLICY).unwrap(),
-            (
-                1,
-                OverwriteExpectation::NotInPlace(RecoverableReason::StoredInMetadata)
-            )
-        );
-        assert_overwritten(&stream(&file, "small"), b"secret");
+        assert_no_byte_survives(&[stream(&file, "small")], b"secret", || {
+            assert_eq!(
+                overwrite_named_streams(node(&file).as_handle(), POLICY).unwrap(),
+                (
+                    1,
+                    OverwriteExpectation::NotInPlace(RecoverableReason::StoredInMetadata)
+                )
+            );
+        });
     }
 
     #[test]
@@ -337,18 +367,42 @@ mod real_disk_tests {
         std::fs::write(&file, b"main content").unwrap();
         let large = vec![0x5A; LARGE];
         std::fs::write(stream(&file, "a-locked"), &large).unwrap();
-        std::fs::write(stream(&file, "b-free"), &large).unwrap();
         let lock = File::options()
             .read(true)
             .share_mode(0)
             .open(stream(&file, "a-locked"))
             .unwrap();
 
-        overwrite_named_streams(node(&file).as_handle(), POLICY)
-            .expect_err("the locked stream cannot be overwritten");
+        assert_no_byte_survives(&[stream(&file, "b-free")], &large, || {
+            overwrite_named_streams(node(&file).as_handle(), POLICY)
+                .expect_err("the locked stream cannot be overwritten");
+        });
 
         drop(lock);
         assert_eq!(std::fs::read(stream(&file, "a-locked")).unwrap(), large);
-        assert_overwritten(&stream(&file, "b-free"), &large);
+    }
+
+    /// `KNOCKKNOCK_FAT_DIRS` lists the roots of the FAT32 and exFAT volumes
+    /// that CI creates on disk images.
+    #[test]
+    #[ignore = "needs FAT volumes on disk images"]
+    fn a_volume_without_streams_has_none_to_overwrite() {
+        crate::test_support::require_disposable();
+        let roots = std::env::var("KNOCKKNOCK_FAT_DIRS").expect("KNOCKKNOCK_FAT_DIRS");
+        for root in roots.split(';') {
+            let dir = tempfile::tempdir_in(root).unwrap();
+            let file = dir.path().join("file");
+            std::fs::write(&file, b"main content").unwrap();
+
+            for path in [file.as_path(), dir.path()] {
+                let node = node(path);
+                let listing = named_streams(node.as_handle());
+                println!("{}: FileStreamInfo: {listing:?}", path.display());
+                assert_eq!(
+                    overwrite_named_streams(node.as_handle(), POLICY).unwrap(),
+                    (0, OverwriteExpectation::InPlace)
+                );
+            }
+        }
     }
 }
