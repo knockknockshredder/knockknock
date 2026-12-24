@@ -1067,7 +1067,8 @@ describe("ShredSection policy wiring", () => {
     await user.click(await screen.findByRole("button", { name: "DELETE" }));
 
     await waitFor(() => expect(latest.isShredding).toBe(false));
-    expect(latest.files).toHaveLength(0);
+    expect(latest.files).toHaveLength(1);
+    expect(latest.files[0].root_result?.status).toBe("may_be_recoverable");
     expect(
       latest.logEntries.some((entry) => entry.message.includes("status unavailable"))
     ).toBe(true);

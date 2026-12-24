@@ -83,11 +83,17 @@ function toError(reason: unknown): Error {
   return reason instanceof Error ? reason : new Error(String(reason));
 }
 
-function formatRootResultError(result: RootResultDto): string {
-  const details = result.failures
-    .map((failure) => `${failure.reason}: ${failure.detail}`)
-    .join("; ");
-  return details ? `${result.status}: ${details}` : result.status;
+/**
+ * Finished roots stay visible until the user clears them, but leave the saved
+ * target list as before (failed and not started targets stay in it).
+ */
+function leavesSavedList(file: ShredFile): boolean {
+  const result = file.root_result;
+  return (
+    result !== undefined &&
+    result.root_removed &&
+    (result.status === "overwritten" || result.status === "may_be_recoverable")
+  );
 }
 
 function readQueuedSnapshot(ref: { current: VaultSnapshot | null }): VaultSnapshot | null {
@@ -188,10 +194,12 @@ export function ShredProvider({ children }: { children: ReactNode }) {
   const createSnapshot = useCallback(
     (pin: string, pinEpoch: number, revision: number, source = filesRef.current) => {
       const targets = Object.freeze(
-        source.map((file) => ({
-          path: file.path,
-          kind: targetKindsRef.current.get(file.path) ?? file.kind,
-        }))
+        source
+          .filter((file) => !leavesSavedList(file))
+          .map((file) => ({
+            path: file.path,
+            kind: targetKindsRef.current.get(file.path) ?? file.kind,
+          }))
       );
       return Object.freeze({ revision, pinEpoch, pin, targets });
     },
@@ -616,34 +624,28 @@ export function ShredProvider({ children }: { children: ReactNode }) {
     async (results: RootResultDto[]): Promise<void> => {
       const previous = filesRef.current;
       const removedIds = new Set<string>();
-      const next = previous
-        .map((file) => {
-          const result = results.find(
-            (candidate) => candidate.target_id === file.id
-          );
-          if (!result) return file;
-          if (
-            result.root_removed &&
-            (result.status === "overwritten" ||
-              result.status === "may_be_recoverable")
-          ) {
-            removedIds.add(file.id);
-            return null;
-          }
-          return {
-            ...file,
-            status: "error" as const,
-            error: formatRootResultError(result),
-            root_status: result.status,
-            write_check: result.write_check,
-            failures: result.failures,
-          };
-        })
-        .filter((file): file is ShredFile => file !== null);
-      for (const id of removedIds) {
-        const removed = previous.find((file) => file.id === id);
-        if (removed) targetKindsRef.current.delete(removed.path);
-      }
+      const next = previous.map((file) => {
+        const result = results.find(
+          (candidate) => candidate.target_id === file.id
+        );
+        if (!result) return file;
+        if (
+          result.root_removed &&
+          (result.status === "overwritten" ||
+            result.status === "may_be_recoverable")
+        ) {
+          removedIds.add(file.id);
+        }
+        const finished =
+          result.status === "overwritten" ||
+          result.status === "may_be_recoverable";
+        return {
+          ...file,
+          status: finished ? ("done" as const) : ("error" as const),
+          error: undefined,
+          root_result: result,
+        };
+      });
       filesRef.current = next;
       setFiles(next);
 
@@ -657,35 +659,20 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       try {
         await flushRevision(pinEpochRef.current, revision);
       } catch (reason) {
-        // The vault still lists the deleted targets on disk. Restore them
-        // in memory so the UI never silently drops a deleted target: it
-        // stays visible until a successful save (on reload it validates as
-        // missing/blocked — safe either way).
+        // The vault still lists the deleted targets on disk. The finished
+        // items stay visible; surface the failed save on them.
         const error = toError(reason);
-        const restored = previous
-          .filter((file) => removedIds.has(file.id))
-          .map((file) => {
-            const result = results.find(
-              (candidate) => candidate.target_id === file.id
-            );
-            return {
-              ...file,
-              status: "error" as const,
-              error: `Deleted but vault save failed: ${error.message}`,
-              root_status: result?.status,
-              write_check: result?.write_check,
-              failures: [],
-            };
-          });
-        // The deleted roots' kind entries were dropped above; restore them
-        // so `targetKindsRef` and the visible model stay in agreement when
-        // the rollback triggers the next snapshot.
-        for (const file of restored) {
-          targetKindsRef.current.set(file.path, file.kind);
-        }
-        const rolledBack = [...next, ...restored];
-        filesRef.current = rolledBack;
-        setFiles(rolledBack);
+        const withSaveError = next.map((file) =>
+          removedIds.has(file.id)
+            ? {
+                ...file,
+                status: "error" as const,
+                error: `Deleted but vault save failed: ${error.message}`,
+              }
+            : file
+        );
+        filesRef.current = withSaveError;
+        setFiles(withSaveError);
         throw error;
       }
     },

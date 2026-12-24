@@ -1,76 +1,226 @@
 // src/components/shred/FileListItem.tsx
-import { useState } from "react";
+import { useId, useState, type ReactNode } from "react";
 import {
-  X,
+  Check,
   CheckCircle,
   Folder,
+  Minus,
   Spinner,
+  Warning,
   WarningCircle,
+  X,
 } from "@phosphor-icons/react";
 import { useShred } from "@/contexts/ShredContext";
+import {
+  FAILURE_REASON_COPY,
+  RECOVERABLE_REASON_COPY,
+  ROOT_STATUS_COPY,
+  WRITE_CHECK_OUTCOME_COPY,
+} from "@/lib/outcome-copy";
 import type { ShredFile } from "@/types";
 import { ElevationPrompt } from "@/components/settings/ElevationPrompt";
 
-function StatusIcon({ status }: { status: ShredFile["status"] }) {
-  switch (status) {
+function StatusGlyph({
+  label,
+  children,
+}: {
+  label: string;
+  children: ReactNode;
+}) {
+  return (
+    <span
+      role="img"
+      aria-label={label}
+      className="inline-flex shrink-0 items-center justify-center"
+    >
+      {children}
+    </span>
+  );
+}
+
+function StatusIcon({ file }: { file: ShredFile }) {
+  const result = file.root_result;
+  if (result) {
+    switch (result.status) {
+      case "overwritten":
+        return (
+          <StatusGlyph label={ROOT_STATUS_COPY.overwritten}>
+            <Check
+              size={16}
+              aria-hidden="true"
+              className="text-green-500"
+            />
+          </StatusGlyph>
+        );
+      case "may_be_recoverable":
+        return (
+          <StatusGlyph label={ROOT_STATUS_COPY.may_be_recoverable}>
+            <Warning
+              size={16}
+              aria-hidden="true"
+              className="text-amber-500"
+            />
+          </StatusGlyph>
+        );
+      case "failed":
+        return (
+          <StatusGlyph label={ROOT_STATUS_COPY.failed}>
+            <X size={16} aria-hidden="true" className="text-red-500" />
+          </StatusGlyph>
+        );
+      case "not_started":
+        return (
+          <StatusGlyph label={ROOT_STATUS_COPY.not_started}>
+            <Minus
+              size={16}
+              aria-hidden="true"
+              className="text-muted-foreground"
+            />
+          </StatusGlyph>
+        );
+    }
+  }
+  switch (file.status) {
     case "pending":
-      return <span className="text-muted-foreground">—</span>;
+      return (
+        <StatusGlyph label="Pending">
+          <span aria-hidden="true" className="text-muted-foreground">
+            —
+          </span>
+        </StatusGlyph>
+      );
     case "shredding":
-      return <Spinner size={16} className="animate-spin text-accent" />;
+      return (
+        <StatusGlyph label="Shredding">
+          <Spinner
+            size={16}
+            aria-hidden="true"
+            className="animate-spin text-accent"
+          />
+        </StatusGlyph>
+      );
     case "done":
-      return <CheckCircle size={16} className="text-green-500" />;
+      return (
+        <StatusGlyph label="Done">
+          <CheckCircle
+            size={16}
+            aria-hidden="true"
+            className="text-green-500"
+          />
+        </StatusGlyph>
+      );
     case "error":
-      return <WarningCircle size={16} className="text-red-500" />;
+      return (
+        <StatusGlyph label="Error">
+          <WarningCircle
+            size={16}
+            aria-hidden="true"
+            className="text-red-500"
+          />
+        </StatusGlyph>
+      );
   }
 }
 
-/**
- * Detect whether an execution error is a permission/ACL denial that may
- * benefit from re-launching the app as administrator. File-lock errors are
- * intentionally excluded: elevation does not release handles held by another
- * process.
- */
-function isPermissionDeniedError(error: string | undefined): boolean {
-  if (!error) return false;
+function OutcomeDetails({ id, file }: { id: string; file: ShredFile }) {
+  const result = file.root_result;
+  if (!result) return null;
+  const showSsdNote = result.status === "overwritten" && result.on_ssd;
   return (
-    error.includes("permission_denied") ||
-    error.includes("Permission denied") ||
-    error.includes("PermissionDenied") ||
-    error.includes("Access is denied")
+    <div
+      id={id}
+      role="region"
+      aria-label={`Details for ${file.name}`}
+      className="border-t border-border bg-elevated/40 px-4 py-2 text-xs"
+    >
+      {file.error && <p className="text-red-500">{file.error}</p>}
+      <p className="font-medium text-foreground">
+        {ROOT_STATUS_COPY[result.status]}
+      </p>
+      <p className="text-muted-foreground">
+        {WRITE_CHECK_OUTCOME_COPY[result.write_check]}
+      </p>
+      <ul aria-label="Counts" className="mt-1 text-muted-foreground">
+        <li>Files overwritten: {result.files_overwritten}</li>
+        <li>Files may be recoverable: {result.files_may_be_recoverable}</li>
+        <li>Files failed: {result.files_failed}</li>
+        <li>Files not started: {result.files_not_started}</li>
+        <li>Folders removed: {result.directories_removed}</li>
+        <li>Links removed: {result.links_removed}</li>
+        <li>Bytes overwritten: {result.bytes_overwritten}</li>
+      </ul>
+      {result.recoverable_reasons.length > 0 && (
+        <ul aria-label="Reasons" className="mt-1 text-muted-foreground">
+          {result.recoverable_reasons.map((entry) => (
+            <li key={entry.reason}>
+              {`${RECOVERABLE_REASON_COPY[entry.reason]}: ${entry.count}`}
+            </li>
+          ))}
+        </ul>
+      )}
+      {result.failures.length > 0 && (
+        <ul
+          aria-label="Failed items"
+          className="mt-1 max-h-48 overflow-y-auto font-mono text-muted-foreground"
+        >
+          {result.failures.map((failure, index) => (
+            <li
+              key={`${failure.path}:${index}`}
+              className="border-t border-border/50 py-1 first:border-t-0"
+            >
+              <p className="break-all text-foreground">{failure.path}</p>
+              <p>{FAILURE_REASON_COPY[failure.reason]}</p>
+              {failure.content_overwritten && (
+                <p>Content was already overwritten</p>
+              )}
+              {failure.detail && <p className="break-all">{failure.detail}</p>}
+            </li>
+          ))}
+        </ul>
+      )}
+      {showSsdNote && (
+        <p className="mt-1 text-muted-foreground">
+          This drive is an SSD; the drive itself may keep older copies.
+        </p>
+      )}
+    </div>
   );
 }
 
 export function FileListItem({ file }: { file: ShredFile }) {
   const { removeFile } = useShred();
   const [elevationOpen, setElevationOpen] = useState(false);
+  const [detailsOpen, setDetailsOpen] = useState(false);
+  const detailsId = useId();
 
+  const result = file.root_result;
+  const hasExecutionResult = result !== undefined;
   const isDirectory = file.kind === "directory";
-  // Retained failed roots carry a root_status from applyRootResults. A
-  // blocked or missing target was never executed, so elevation cannot fix
-  // it — the Retry-as-admin offer is only valid for execution failures.
-  const hasExecutionResult = file.root_status !== undefined;
+  // Retained failed roots carry a typed result. A blocked or missing target
+  // was never executed, so elevation cannot fix it — the Retry-as-admin offer
+  // is only valid for execution failures.
+  const permissionDeniedFailure = result?.failures.find(
+    (failure) => failure.reason === "permission_denied"
+  );
   const showElevation =
-    file.status === "error" &&
-    hasExecutionResult &&
-    isPermissionDeniedError(file.error);
+    result?.status === "failed" && permissionDeniedFailure !== undefined;
+  const canRemove = file.status !== "shredding";
 
-  const firstFailure = file.failures?.[0];
-
-  // A root whose final write check did not pass is not a clean success: it
-  // was removed, so this is a warning — never a plain "Success" and never an
-  // execution error (M3). A failure takes precedence over that warning.
-  const writeCheckFailed =
-    hasExecutionResult && file.write_check === "failed" && !firstFailure;
-
-  return (
-    <div className="flex items-center gap-3 border-b border-border bg-surface px-4 py-2 hover:bg-elevated">
-      <StatusIcon status={file.status} />
-      <div className="min-w-0 flex-1">
-        <div className="flex items-center gap-1 min-w-0">
+  const content = (
+    <>
+      <StatusIcon file={file} />
+      <span className="min-w-0 flex-1">
+        <span className="flex items-center gap-1 min-w-0">
           {isDirectory && (
-            <Folder size={14} className="shrink-0 text-muted-foreground" />
+            <Folder
+              size={14}
+              aria-hidden="true"
+              className="shrink-0 text-muted-foreground"
+            />
           )}
-          <p className="truncate font-mono text-sm text-foreground">{file.name}</p>
+          <span className="truncate font-mono text-sm text-foreground">
+            {file.name}
+          </span>
           {file.is_shortcut && (
             <span
               title={
@@ -83,65 +233,77 @@ export function FileListItem({ file }: { file: ShredFile }) {
               ⚠️
             </span>
           )}
-        </div>
-        <div className="flex items-center gap-2">
+        </span>
+        <span className="flex items-center gap-2">
           {isDirectory ? (
-            <p className="font-mono text-xs text-muted-foreground">folder</p>
+            <span className="font-mono text-xs text-muted-foreground">
+              folder
+            </span>
           ) : (
-            <p className="font-mono text-xs text-muted-foreground">
+            <span className="font-mono text-xs text-muted-foreground">
               {file.size > 0
                 ? file.size > 1073741824
                   ? `${(file.size / 1073741824).toFixed(2)} GB`
                   : `${(file.size / 1048576).toFixed(1)} MB`
                 : "—"}
-            </p>
+            </span>
           )}
           {file.status === "error" && !hasExecutionResult && file.error && (
-            <p className="truncate text-xs font-medium text-red-500">
+            <span className="truncate text-xs font-medium text-red-500">
               {file.error}
-            </p>
+            </span>
           )}
-          {file.status === "error" &&
-            hasExecutionResult &&
-            (writeCheckFailed ? (
-              <p className="truncate text-xs font-medium text-amber-500">
-                Deletion completed, but the requested write check did not pass.
-              </p>
-            ) : firstFailure ? (
-              <p className="truncate text-xs text-red-500">
-                <span className="font-medium uppercase">{file.root_status}</span>
-                : {firstFailure.detail}
-              </p>
-            ) : (
-              file.error && (
-                <p className="truncate text-xs text-red-500">{file.error}</p>
-              )
-            ))}
-          {showElevation && (
-            <button
-              type="button"
-              onClick={() => setElevationOpen(true)}
-              className="shrink-0 font-mono text-xs uppercase tracking-wider text-amber-500 transition-colors hover:text-amber-400"
-            >
-              Retry as admin
-            </button>
-          )}
-        </div>
+        </span>
+      </span>
+    </>
+  );
+
+  return (
+    <div className="flex flex-col border-b border-border bg-surface">
+      <div className="flex items-center gap-3 px-4 py-2 hover:bg-elevated">
+        {result ? (
+          <button
+            type="button"
+            onClick={() => setDetailsOpen((open) => !open)}
+            aria-expanded={detailsOpen}
+            aria-controls={detailsId}
+            aria-label={`${ROOT_STATUS_COPY[result.status]} details for ${file.name}`}
+            className="flex min-w-0 flex-1 items-center gap-3 text-left"
+          >
+            {content}
+          </button>
+        ) : (
+          <div className="flex min-w-0 flex-1 items-center gap-3">
+            {content}
+          </div>
+        )}
+        {showElevation && (
+          <button
+            type="button"
+            onClick={() => setElevationOpen(true)}
+            className="shrink-0 font-mono text-xs uppercase tracking-wider text-amber-500 transition-colors hover:text-amber-400"
+          >
+            Retry as admin
+          </button>
+        )}
+        {canRemove && (
+          <button
+            type="button"
+            onClick={() => removeFile(file.id)}
+            aria-label={`Remove ${file.name}`}
+            className="p-1 text-muted-foreground hover:bg-elevated hover:text-foreground"
+          >
+            <X size={14} aria-hidden="true" />
+          </button>
+        )}
       </div>
-      {(file.status === "pending" || file.status === "error") && (
-        <button
-          type="button"
-          onClick={() => removeFile(file.id)}
-          aria-label={`Remove ${file.name}`}
-          className="p-1 text-muted-foreground hover:bg-elevated hover:text-foreground"
-        >
-          <X size={14} />
-        </button>
+      {result && detailsOpen && (
+        <OutcomeDetails id={detailsId} file={file} />
       )}
       <ElevationPrompt
         open={elevationOpen}
         onOpenChange={setElevationOpen}
-        errorMessage={file.error}
+        errorMessage={permissionDeniedFailure?.detail ?? file.error}
       />
     </div>
   );

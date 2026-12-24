@@ -12,12 +12,8 @@ export interface ShredFile {
   kind: TargetKind;
   is_shortcut: boolean;
   shortcut_target: string | null;
-  /** Per-root status from the last typed execution result (retained targets only). */
-  root_status?: RootStatus;
-  /** Aggregate write-check outcome from the last typed execution result (retained targets only). */
-  write_check?: WriteCheckOutcome;
-  /** Failures from the last typed execution result (retained targets only). */
-  failures?: FileFailureDto[];
+  /** Per-root result from the last typed execution result. */
+  root_result?: RootResultDto;
 }
 
 /**
