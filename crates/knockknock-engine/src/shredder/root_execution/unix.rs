@@ -597,14 +597,24 @@ fn is_write_protected(
 /// FAT32 and exFAT make up inode numbers, so they do not identify a file
 /// across a rename or a close.
 #[cfg(target_os = "linux")]
-fn has_stable_ids(dir: &OwnedFd) -> Result<bool, ShredError> {
+fn unstable_filesystem_magic(magic: u64) -> bool {
     // Linux filesystem magic numbers, from statfs(2).
     const MSDOS_SUPER_MAGIC: u64 = 0x4d44;
     const EXFAT_SUPER_MAGIC: u64 = 0x2011_BAB0;
+    matches!(magic, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC)
+}
+
+#[cfg(target_os = "linux")]
+fn has_stable_ids(dir: &OwnedFd) -> Result<bool, ShredError> {
     let stat = rustix::fs::fstatfs(dir).map_err(|error| io_error("query filesystem", error))?;
     #[allow(clippy::unnecessary_cast)]
     let magic = stat.f_type as u64;
-    Ok(!matches!(magic, MSDOS_SUPER_MAGIC | EXFAT_SUPER_MAGIC))
+    Ok(!unstable_filesystem_magic(magic))
+}
+
+#[cfg(target_os = "macos")]
+fn unstable_filesystem_name(name: &[u8]) -> bool {
+    name == b"msdos" || name == b"exfat"
 }
 
 #[cfg(target_os = "macos")]
@@ -616,7 +626,7 @@ fn has_stable_ids(dir: &OwnedFd) -> Result<bool, ShredError> {
         .take_while(|&&byte| byte != 0)
         .map(|&byte| byte as u8)
         .collect();
-    Ok(name != b"msdos" && name != b"exfat")
+    Ok(!unstable_filesystem_name(&name))
 }
 
 #[cfg(not(any(target_os = "linux", target_os = "macos")))]
@@ -743,7 +753,7 @@ mod tests {
     #[cfg(feature = "disposable-tests")]
     use std::os::unix::fs::symlink;
     #[cfg(feature = "disposable-tests")]
-    use std::path::Path;
+    use std::path::{Path, PathBuf};
 
     #[cfg(feature = "disposable-tests")]
     fn assert_error_contains<T: std::fmt::Debug>(
@@ -928,5 +938,247 @@ mod tests {
         io.sync_parent(&parent).expect("sync containing directory");
 
         assert!(!root_path.exists());
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    fn sudo(arguments: &[&OsStr]) {
+        let status = std::process::Command::new("sudo")
+            .arg("-n")
+            .args(arguments)
+            .status()
+            .expect("run sudo");
+        assert!(status.success(), "{arguments:?}");
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn reopen_refuses_a_name_replaced_after_inspection() {
+        let fixture = fixture_dir();
+        let root_path = fixture.path().join("root");
+        fs::create_dir(&root_path).expect("root");
+        let path = root_path.join("entry");
+        fs::write(&path, b"original").expect("entry");
+
+        let io = UnixSecureTreeIo::new();
+        let root = io.open_dir_nofollow(&root_path).expect("open root");
+        let entry = io
+            .inspect(&root, OsStr::new("entry"))
+            .expect("inspect entry");
+        fs::remove_file(&path).expect("remove original");
+        fs::write(&path, b"replacement").expect("replacement");
+
+        let error = io
+            .open_regular_for_shred(&entry)
+            .expect_err("identity check on reopen must refuse");
+        assert!(error.to_string().contains("identity"), "{error}");
+        assert_eq!(
+            fs::read(&path).expect("replacement remains"),
+            b"replacement"
+        );
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn a_sticky_folder_refuses_removal_of_a_file_owned_by_someone_else() {
+        let fixture = fixture_dir();
+        let dir = fixture.path().join("sticky");
+        fs::create_dir(&dir).expect("sticky directory");
+        let file = dir.join("root-owned");
+        fs::write(&file, b"keep").expect("root-owned file");
+        sudo(&[OsStr::new("chown"), OsStr::new("root"), dir.as_os_str()]);
+        sudo(&[OsStr::new("chmod"), OsStr::new("1777"), dir.as_os_str()]);
+        sudo(&[OsStr::new("chown"), OsStr::new("root"), file.as_os_str()]);
+        struct Cleanup {
+            dir: PathBuf,
+            file: PathBuf,
+        }
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                let _ = std::process::Command::new("sudo")
+                    .args(["-n", "rm", "-f"])
+                    .arg(&self.file)
+                    .status();
+                let _ = std::process::Command::new("sudo")
+                    .args(["-n", "rmdir"])
+                    .arg(&self.dir)
+                    .status();
+            }
+        }
+        let _cleanup = Cleanup {
+            dir: dir.clone(),
+            file: file.clone(),
+        };
+
+        let io = UnixSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(&dir).expect("open sticky directory");
+        let node = io
+            .inspect(&parent, OsStr::new("root-owned"))
+            .expect("inspect file");
+        let error = io
+            .check_removable(&parent, &node)
+            .expect_err("a sticky directory must refuse the removal");
+        assert_eq!(
+            error.failure_reason(),
+            crate::shredder::types::FailureReason::PermissionDenied
+        );
+        assert_eq!(fs::read(&file).expect("file remains"), b"keep");
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn an_immutable_file_is_refused_before_the_overwrite() {
+        let fixture = fixture_dir();
+        let dir = fixture.path().join("immutable");
+        fs::create_dir(&dir).expect("immutable directory");
+        let file = dir.join("locked");
+        fs::write(&file, b"keep").expect("immutable file");
+        #[cfg(target_os = "linux")]
+        sudo(&[OsStr::new("chattr"), OsStr::new("+i"), file.as_os_str()]);
+        #[cfg(target_os = "macos")]
+        {
+            let status = std::process::Command::new("chflags")
+                .arg("uchg")
+                .arg(&file)
+                .status()
+                .expect("run chflags");
+            assert!(status.success(), "chflags uchg");
+        }
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = std::process::Command::new("sudo")
+                        .args(["-n", "chattr", "-i"])
+                        .arg(&self.0)
+                        .status();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("chflags")
+                        .arg("nouchg")
+                        .arg(&self.0)
+                        .status();
+                }
+            }
+        }
+        let _cleanup = Cleanup(file.clone());
+
+        let io = UnixSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(&dir).expect("open directory");
+        let node = io
+            .inspect(&parent, OsStr::new("locked"))
+            .expect("inspect file");
+        let error = io
+            .check_removable(&parent, &node)
+            .expect_err("an immutable file must be refused");
+        assert_eq!(
+            error.failure_reason(),
+            crate::shredder::types::FailureReason::PermissionDenied
+        );
+        assert_eq!(fs::read(&file).expect("file remains"), b"keep");
+    }
+
+    #[cfg(all(feature = "disposable-tests", target_os = "linux"))]
+    #[test]
+    fn a_same_device_bind_mount_is_not_crossed() {
+        use std::process::Command;
+
+        let fixture = fixture_dir();
+        let root_path = fixture.path().join("root");
+        let outside = fixture.path().join("outside");
+        fs::create_dir(&root_path).expect("root");
+        fs::create_dir(&outside).expect("outside");
+        let mount_point = root_path.join("bound");
+        fs::create_dir(&mount_point).expect("mount point");
+        let status = Command::new("sudo")
+            .args(["-n", "mount", "--bind"])
+            .arg(&outside)
+            .arg(&mount_point)
+            .status()
+            .expect("run sudo mount");
+        assert!(status.success(), "bind mount fixture");
+        struct Unmount(PathBuf);
+        impl Drop for Unmount {
+            fn drop(&mut self) {
+                let _ = Command::new("sudo")
+                    .args(["-n", "umount"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let _unmount = Unmount(mount_point);
+
+        let io = UnixSecureTreeIo::new();
+        let root = io.open_dir_nofollow(&root_path).expect("open root");
+        let error = io
+            .inspect(&root, OsStr::new("bound"))
+            .expect_err("a same-device bind mount must not be crossed");
+        assert_eq!(
+            error.failure_reason(),
+            crate::shredder::types::FailureReason::OtherMount
+        );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn fat_magic_numbers_have_no_stable_ids() {
+        assert!(super::unstable_filesystem_magic(0x4d44), "FAT");
+        assert!(super::unstable_filesystem_magic(0x2011_BAB0), "exFAT");
+        assert!(!super::unstable_filesystem_magic(0xEF53), "ext4");
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn fat_filesystem_names_have_no_stable_ids() {
+        assert!(super::unstable_filesystem_name(b"msdos"));
+        assert!(super::unstable_filesystem_name(b"exfat"));
+        assert!(!super::unstable_filesystem_name(b"apfs"));
+    }
+
+    #[cfg(all(feature = "disposable-tests", target_os = "linux"))]
+    #[test]
+    fn a_fat_filesystem_has_no_stable_ids() {
+        use std::process::Command;
+
+        let fixture = fixture_dir();
+        let image = fixture.path().join("fat.img");
+        std::fs::File::create(&image)
+            .and_then(|file| file.set_len(16 << 20))
+            .expect("create image");
+        let status = Command::new("mkfs.vfat")
+            .arg(&image)
+            .stdout(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .status()
+            .expect("run mkfs.vfat");
+        assert!(status.success(), "mkfs.vfat must create the fixture");
+
+        let mount_point = fixture.path().join("fat");
+        fs::create_dir(&mount_point).expect("mount point");
+        sudo(&[
+            OsStr::new("mount"),
+            OsStr::new("-o"),
+            OsStr::new("loop"),
+            image.as_os_str(),
+            mount_point.as_os_str(),
+        ]);
+        struct Unmount(PathBuf);
+        impl Drop for Unmount {
+            fn drop(&mut self) {
+                let _ = Command::new("sudo")
+                    .args(["-n", "umount"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let _unmount = Unmount(mount_point.clone());
+
+        let mount = std::fs::File::open(&mount_point).expect("open mount point");
+        let mount_fd: std::os::fd::OwnedFd = mount.into();
+        assert!(!super::has_stable_ids(&mount_fd).expect("query FAT"));
+        let ext4 = std::fs::File::open(fixture.path()).expect("open ext4 folder");
+        let ext4_fd: std::os::fd::OwnedFd = ext4.into();
+        assert!(super::has_stable_ids(&ext4_fd).expect("query ext4"));
     }
 }

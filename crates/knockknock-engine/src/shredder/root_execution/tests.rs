@@ -480,7 +480,7 @@ enum FakeShredOutcome {
     PartialPostWriteError,
     /// Zero-length vacuous completion or Off write check: nothing to report.
     CompletedNoCheck,
-    /// Hard shredder error before any byte was written (NotStarted
+    /// Overwrite that stopped before any byte was written (NotStarted
     /// semantics): the target stays intact and must not be renamed.
     NotStarted,
 }
@@ -569,9 +569,16 @@ impl OpenFileShredder for FakeShredder {
                 issues: Vec::new(),
                 recoverable: self.recoverable,
             }),
-            FakeShredOutcome::NotStarted => Err(ShredError::ValidationFailed(
-                "injected child failure".to_string(),
-            )),
+            FakeShredOutcome::NotStarted => Ok(FileShredResult {
+                overwrite_state: OverwriteState::NotStarted,
+                write_check_status: WriteCheckOutcome::NotRun,
+                bytes_shredded: 0,
+                issues: vec![ShredError::refused(
+                    FailureReason::PermissionDenied,
+                    "injected not started",
+                )],
+                recoverable: self.recoverable,
+            }),
         }
     }
 }
@@ -1826,11 +1833,23 @@ fn a_file_that_was_not_overwritten_is_left_alone() {
 
     assert_eq!(
         failed(&result.roots[0]),
-        vec![(root.clone(), FailureReason::Io, false)]
+        vec![(root.clone(), FailureReason::PermissionDenied, false)]
     );
+    assert_eq!(result.roots[0].status, RootStatus::Failed);
+    assert_eq!(result.roots[0].files_failed, 1);
+    assert_eq!(io.count("rename"), 0);
     assert_eq!(io.count("unlink"), 0);
+    assert_eq!(io.count("remove_dir"), 0);
     assert!(journal.ops().is_empty());
-    assert_eq!(progress.results.lock().unwrap()[0].1, FileOutcome::Failed);
+    assert_eq!(
+        progress.results.lock().unwrap()[0],
+        (
+            root,
+            FileOutcome::Failed,
+            None,
+            Some(FailureReason::PermissionDenied)
+        )
+    );
 }
 
 #[test]
