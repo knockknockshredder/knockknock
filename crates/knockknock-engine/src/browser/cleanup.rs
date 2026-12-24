@@ -13,9 +13,9 @@ use std::path::PathBuf;
 use std::sync::Arc;
 use std::time::Duration;
 
-/// How long a browser may take to quit before it is ended. Freshly started
-/// Chrome, Edge and Firefox were gone within 1.6 s on hosted CI runners; the
-/// margin is for profiles with far more open than a fresh one.
+/// How long a browser may take to quit before it is ended. Closing freshly
+/// started Chrome, Edge and Firefox took at most 5.1 s on hosted CI runners;
+/// this is about twice that.
 const QUIT_WAIT: Duration = Duration::from_secs(10);
 
 fn still_running(browser_name: &str) -> String {
