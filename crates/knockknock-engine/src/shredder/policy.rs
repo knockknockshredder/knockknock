@@ -2176,6 +2176,13 @@ mod tests {
 
     #[test]
     fn macos_system_paths_keep_other_user_folders_cores_and_volumes_protected() {
+        // macOS temp dirs live under /private/var, which is a protected
+        // system path: a home below it would make the home rule win there.
+        #[cfg(target_os = "macos")]
+        let directory = tempfile::Builder::new()
+            .tempdir_in("/private/tmp")
+            .expect("temporary directory");
+        #[cfg(not(target_os = "macos"))]
         let directory = tempfile::tempdir().expect("temporary directory");
         let users = directory.path();
         let home = users.join("me");
