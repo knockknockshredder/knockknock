@@ -6,7 +6,7 @@
 
 use crate::shredder::errors::ShredError;
 use crate::shredder::root_execution::{
-    ChildName, DirHandle, NodeHandle, NodeIdentity, Removal, RenamedNode, SecureTreeIo,
+    ChildName, DirHandle, NodeHandle, NodeIdentity, NodeKind, Removal, RenamedNode, SecureTreeIo,
 };
 use crate::shredder::types::{FailureReason, RecoverableReason};
 use std::ffi::OsStr;
@@ -53,8 +53,11 @@ impl SecureTreeIo for ClosedIo<'_> {
     fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
         self.io.open_dir_nofollow(path)
     }
+    // For a file `check_removable` has just asked; a folder has no such call.
     fn clear_read_only(&self, node: &NodeHandle) -> Result<bool, ShredError> {
-        self.require_closed()?;
+        if self.io.identity(node)?.kind() == NodeKind::Directory {
+            self.require_closed()?;
+        }
         self.io.clear_read_only(node)
     }
     // Putting a mode back must happen even when the browser runs again.
