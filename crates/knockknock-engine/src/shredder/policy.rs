@@ -263,8 +263,13 @@ impl ProtectedLocations {
                 set(identities.entry(identity).or_default());
                 Ok(())
             }
-            // What does not exist cannot be reached by another name.
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
+            // What does not exist cannot be reached by another name, and
+            // neither can what lies on a volume that cannot be read.
+            Err(error)
+                if error.kind() == io::ErrorKind::NotFound || is_unreadable_volume(&error) =>
+            {
+                Ok(())
+            }
             Err(error) => Err(io::Error::new(
                 error.kind(),
                 format!("{}: {error}", path.display()),
@@ -517,9 +522,19 @@ fn resolve_system(path: &Path) -> io::Result<PathBuf> {
 /// not be openable by this account; its reported path stays protected.
 #[cfg(windows)]
 fn resolve_system(path: &Path) -> io::Result<PathBuf> {
+    resolve_system_with(path, resolve)
+}
+
+#[cfg(windows)]
+fn resolve_system_with(
+    path: &Path,
+    resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
+) -> io::Result<PathBuf> {
     match resolve(path) {
         Ok(resolved) => Ok(resolved),
-        Err(error) if is_unopenable(&error) => Ok(path.to_path_buf()),
+        Err(error) if is_unopenable(&error) || is_unreadable_volume(&error) => {
+            Ok(path.to_path_buf())
+        }
         Err(error) => Err(error),
     }
 }
@@ -529,6 +544,23 @@ fn is_unopenable(error: &io::Error) -> bool {
     use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
     error.kind() == io::ErrorKind::PermissionDenied
         || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
+}
+
+/// An unformatted drive or an empty removable one has no readable file
+/// system, so nothing on it can be reached; its reported paths stay
+/// protected by name.
+#[cfg(windows)]
+fn is_unreadable_volume(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::{ERROR_NOT_READY, ERROR_UNRECOGNIZED_VOLUME};
+    matches!(
+        error.raw_os_error(),
+        Some(code) if code == ERROR_NOT_READY as i32 || code == ERROR_UNRECOGNIZED_VOLUME as i32
+    )
+}
+
+#[cfg(not(windows))]
+fn is_unreadable_volume(_error: &io::Error) -> bool {
+    false
 }
 
 fn detection_error(error: io::Error) -> ShredError {
@@ -1356,6 +1388,52 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, [PathBuf::from("mine"), PathBuf::from("other")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_volume_that_cannot_be_read_keeps_its_reported_paths_protected() {
+        use windows_sys::Win32::Foundation::{ERROR_NOT_READY, ERROR_UNRECOGNIZED_VOLUME};
+
+        for code in [ERROR_UNRECOGNIZED_VOLUME, ERROR_NOT_READY] {
+            let path = Path::new(r"Z:\Boot");
+            assert_eq!(
+                resolve_system_with(path, |_| Err(io::Error::from_raw_os_error(code as i32)))
+                    .expect("the reported path is kept"),
+                path
+            );
+            let unreadable = |_: &Path| -> io::Result<Identity> {
+                Err(io::Error::from_raw_os_error(code as i32))
+            };
+            let at = ProtectedLocations {
+                system: paths(&[r"Z:\Boot"]),
+                ..ProtectedLocations::default()
+            }
+            .record(Vec::new(), &[], &unreadable)
+            .expect("an unreadable volume has no identity to record");
+            for (candidate, expected) in [
+                (r"Z:\Boot\x", SYSTEM),
+                (r"Z:\Bootleg", TargetDecision::Allowed),
+            ] {
+                assert_eq!(classify(candidate, &at), expected, "{candidate}");
+            }
+            assert_eq!(
+                at.check_requested(Path::new(r"Z:\Boot"), true),
+                Err(FailureReason::ProtectedSystem)
+            );
+            assert_eq!(at.check_requested(Path::new(r"Z:\Boot"), false), Ok(()));
+        }
+
+        // Any other failure still fails the detection.
+        let path = Path::new(r"Z:\Boot");
+        assert!(resolve_system_with(path, |_| Err(io::Error::from_raw_os_error(1))).is_err());
+        let broken = |_: &Path| -> io::Result<Identity> { Err(io::Error::from_raw_os_error(1)) };
+        assert!(ProtectedLocations {
+            system: paths(&[r"Z:\Boot"]),
+            ..ProtectedLocations::default()
+        }
+        .record(Vec::new(), &[], &broken)
+        .is_err());
     }
 
     #[cfg(windows)]
