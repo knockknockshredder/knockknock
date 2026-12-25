@@ -879,9 +879,7 @@ fn system_paths(home: &Path, points: &[(PathBuf, bool)]) -> io::Result<Vec<PathB
     let windows = known_folder(&FOLDERID_Windows)?;
     // Unknown, every drive counts as another one, which protects more.
     let system_drive = windows.parent().map(Path::to_path_buf).unwrap_or_default();
-    if let Some(system_drive) = windows.parent() {
-        paths.push(system_drive.join("Windows.old"));
-    }
+    paths.extend(windows.parent().map(|drive| drive.join("Windows.old")));
     paths.push(windows);
     for folder in [
         &FOLDERID_ProgramFiles,
@@ -902,9 +900,10 @@ fn system_paths(home: &Path, points: &[(PathBuf, bool)]) -> io::Result<Vec<PathB
 fn drive_system_paths(drives: Vec<PathBuf>, system_drive: &Path) -> Vec<PathBuf> {
     let mut paths = Vec::new();
     for drive in drives {
-        let apps = match key(&drive, true) == key(system_drive, true) {
-            true => &[][..],
-            false => OTHER_DRIVE_APP_NAMES,
+        let apps = if key(&drive, IGNORES_CASE) == key(system_drive, IGNORES_CASE) {
+            &[][..]
+        } else {
+            OTHER_DRIVE_APP_NAMES
         };
         paths.extend(
             ROOT_SYSTEM_NAMES
