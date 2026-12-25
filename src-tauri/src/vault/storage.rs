@@ -257,16 +257,22 @@ impl VaultStore {
         Ok((!erased).then_some(EraseWarning::SavedListEraseFailed))
     }
 
-    /// Finish what an interrupted save or erase left behind.
-    pub fn recover(&self) -> Option<EraseWarning> {
+    /// Finish what an interrupted save or erase left behind. `Err` means a
+    /// list waits to be restored and could not be.
+    pub fn recover(&self) -> Result<Option<EraseWarning>, VaultError> {
         let _lock = lock();
         self.recover_with_io(&ProductionVaultIo)
     }
 
-    pub(crate) fn recover_with_io(&self, io: &dyn VaultIo) -> Option<EraseWarning> {
-        let Ok(mut leftovers) = erase::leftovers(&self.vault_path) else {
-            return Some(EraseWarning::SavedListEraseFailed);
-        };
+    pub(crate) fn recover_with_io(
+        &self,
+        io: &dyn VaultIo,
+    ) -> Result<Option<EraseWarning>, VaultError> {
+        let mut leftovers =
+            erase::leftovers(&self.vault_path).map_err(|source| VaultError::Io {
+                action: "look for an unfinished save",
+                source,
+            })?;
         // A complete temporary file without a vault is a save that stopped
         // before its rename: it may be the only copy of the list.
         if !self.vault_path.exists() {
@@ -279,16 +285,15 @@ impl VaultStore {
                 .max_by_key(|(_, path)| std::fs::metadata(path).and_then(|m| m.modified()).ok())
                 .map(|(index, _)| index);
             if let Some(index) = newest {
-                if io.replace(&leftovers[index], &self.vault_path).is_err()
-                    || io.sync_parent(&self.vault_path).is_err()
-                {
-                    // Keep every copy for the next start.
-                    return None;
-                }
+                io.replace(&leftovers[index], &self.vault_path)?;
                 leftovers.remove(index);
+                if io.sync_parent(&self.vault_path).is_err() {
+                    // Keep every other copy until the restored one is durable.
+                    return Ok(Some(EraseWarning::SavedListEraseFailed));
+                }
             }
         }
-        (!erase_all(&leftovers, io)).then_some(EraseWarning::SavedListEraseFailed)
+        Ok((!erase_all(&leftovers, io)).then_some(EraseWarning::SavedListEraseFailed))
     }
 }
 

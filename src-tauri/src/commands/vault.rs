@@ -49,7 +49,7 @@ pub async fn clear_vault(current_pin: String) -> Result<Option<EraseWarning>, St
 pub async fn recover_vault() -> Result<Option<EraseWarning>, String> {
     tokio::task::spawn_blocking(|| {
         let store = VaultStore::production().map_err(String::from)?;
-        Ok(store.recover())
+        store.recover().map_err(String::from)
     })
     .await
     .map_err(|e| format!("Task panicked: {:?}", e))?

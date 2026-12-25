@@ -736,11 +736,11 @@ fn a_failed_erase_is_reported_and_retried_at_the_next_start() {
     witness.assert_untouched();
     assert_eq!(file_names(&tempdir).len(), 1);
     assert_eq!(
-        store.recover_with_io(&adapter),
+        store.recover_with_io(&adapter).unwrap(),
         Some(EraseWarning::SavedListEraseFailed)
     );
 
-    assert_eq!(store.recover(), None);
+    assert_eq!(store.recover().unwrap(), None);
 
     witness.assert_overwritten();
     assert!(file_names(&tempdir).is_empty());
@@ -816,7 +816,7 @@ fn start_up_restores_a_complete_list_when_the_vault_is_missing() {
     fs::rename(store.path(), tempdir.path().join(".vault.json.1.2.tmp")).unwrap();
     fs::write(tempdir.path().join(".vault.json.1.3.tmp"), b"half").unwrap();
 
-    assert_eq!(store.recover(), None);
+    assert_eq!(store.recover().unwrap(), None);
 
     assert_eq!(loaded(&store), list("first"));
     assert_no_temporary_files(&tempdir);
@@ -832,7 +832,7 @@ fn start_up_never_restores_a_list_that_was_being_erased() {
     )
     .unwrap();
 
-    assert_eq!(store.recover(), None);
+    assert_eq!(store.recover().unwrap(), None);
 
     assert!(file_names(&tempdir).is_empty());
 }
@@ -913,7 +913,7 @@ fn a_replace_that_loses_the_old_file_keeps_the_temporary_copy() {
     };
 
     assert!(store.save_v2_with_io(&list("second"), PIN, &io).is_err());
-    assert_eq!(store.recover(), None);
+    assert_eq!(store.recover().unwrap(), None);
 
     assert_eq!(loaded(&store), list("second"));
 }
@@ -1072,12 +1072,12 @@ fn interrupt_everywhere(
             .expect("readable right after the interruption");
         // Starting up can be interrupted too.
         for restart_stop in 0..8 {
-            store.recover_with_io(&CrashingIo::at(restart_stop));
+            let _ = store.recover_with_io(&CrashingIo::at(restart_stop));
             store
                 .load(PIN)
                 .expect("readable after an interrupted start");
         }
-        store.recover();
+        store.recover().unwrap();
         let targets = loaded(&store);
         assert!(allowed.contains(&targets), "step {stop_at}: {targets:?}");
         assert!(
@@ -1119,4 +1119,18 @@ fn an_interrupted_erase_leaves_the_old_list_or_an_empty_one() {
     );
     // overwrite and remove the stale file; rename, sync, overwrite, remove
     assert_eq!(steps, 6);
+}
+
+/// Loading an empty list here would let the next empty save erase the only
+/// copy.
+#[test]
+fn a_list_that_cannot_be_restored_stops_the_unlock_and_is_kept() {
+    let (tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    fs::rename(store.path(), tempdir.path().join(".vault.json.1.2.tmp")).unwrap();
+    let adapter = FaultInjectingVaultIo::failing_at(VaultIoFailure::Replace);
+
+    assert!(store.recover_with_io(&adapter).is_err());
+
+    assert_eq!(file_names(&tempdir), [".vault.json.1.2.tmp"]);
 }
