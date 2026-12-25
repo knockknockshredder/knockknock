@@ -211,6 +211,10 @@ Supported link/reparse scenarios are rejected or handled according to the platfo
 
 No link-handling implementation should be treated as a reason to skip target review.
 
+## Refused Locations
+
+Some locations that may hold your own data are refused: `/srv` when a service account's home is there, a btrfs subvolume (treated as a mount root), `/var/tmp` and the macOS temporary folder (`$TMPDIR`).
+
 ## Network Filesystems
 
 KnockKnock refuses detected network filesystems in destructive execution paths. It also refuses a volume mounted inside a selected folder, whatever the protection setting. On Windows, only volumes reported as fixed local drives are accepted as execution roots; removable, CD-ROM, and RAM disks are refused. On systems without `openat2`, a same-device bind mount created after detection is not seen. On Linux, shared folders of virtual machines (virtiofs, vboxsf) count as network filesystems, so a system whose own root is virtiofs is refused.
