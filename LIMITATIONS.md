@@ -225,7 +225,7 @@ Other accounts' home folders that sit one level deeper (`/home/<domain>/<user>` 
 
 ## Drives and Filesystem Roots
 
-When a whole drive or filesystem root is selected, items the system keeps closed, such as `System Volume Information`, are listed as failures. A temporary name left by an interrupted deletion directly in such a root is not recovered automatically. A `subst` letter selected as a whole has the contents of the folder behind it deleted.
+When a whole drive or filesystem root is selected, items the system keeps closed, such as `System Volume Information`, are listed as failures. A `subst` letter selected as a whole has the contents of the folder behind it deleted.
 
 ## Network Filesystems
 
@@ -302,6 +302,12 @@ KnockKnock uses journal-based tracking for interrupted cleanup operations.
 
 This is intended to make unresolved operations visible and recoverable at the **workflow** level.
 
+* The files of a folder are overwritten before any of them is renamed. After an interruption, overwritten files can remain under their original names, without a record; delete them again.
+* Recovery removes only the renamed files that the journal records. It cannot tell whether their content was overwritten, so it never reports them as overwritten.
+* On Linux and macOS a different drive can reuse the device number and folder identifier of an unplugged one, such as at a drive root. The record is then dropped as already done, and the renamed file stays on the unplugged drive.
+* Two running copies of the app are not coordinated: one can recover a file the other is deleting.
+* If the journal cannot be used, files are deleted under their original names.
+
 Unexpected conditions can still occur, including:
 
 * power loss;
@@ -341,8 +347,9 @@ When the list changes, KnockKnock tries to overwrite its previous saved copy. Th
 * SSDs, copy-on-write filesystems (such as APFS and Btrfs), snapshots, and backups may keep earlier copies;
 * a power cut during a save on FAT32 or exFAT can lose the saved list;
 * if KnockKnock is interrupted between replacing a non-empty list and overwriting the old copy, the old copy stays in free space;
-* two running copies of the app can disturb each other's saves and startup cleanup;
-* the recovery journal is not erased this way and can hold paths in plain text.
+* two running copies of the app can disturb each other's saves and startup cleanup.
+
+The recovery journal holds paths in plain text while deletions are unfinished. Its replaced content is overwritten in the same best-effort way.
 
 ## Picked Files and Recent Lists
 

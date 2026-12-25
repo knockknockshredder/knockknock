@@ -47,6 +47,7 @@ pub async fn execute_roots(
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
 
     tokio::task::spawn_blocking(move || {
+        crate::commands::recovery::finish_recovery();
         let protection = run_protection(protect_system_files)?;
         let result = knockknock_engine::shredder::execute_roots_core(
             request,
@@ -196,16 +197,6 @@ pub fn request_elevation() -> Result<(), String> {
     {
         Err("Elevation is not supported on this platform".to_string())
     }
-}
-
-#[tauri::command]
-pub fn cleanup_orphans() -> Result<Vec<String>, String> {
-    let remaining = knockknock_engine::shredder::journal::cleanup_orphans()
-        .map_err(|error| error.to_string())?;
-    Ok(remaining
-        .iter()
-        .map(|e| format!("Orphaned: {:?}", e.renamed_path))
-        .collect())
 }
 
 /// Collect metadata for a single file path.

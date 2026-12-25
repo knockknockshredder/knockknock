@@ -2,7 +2,7 @@ use super::{OpenFileShredder, Removal, SecureTreeIo};
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::engine::OverwriteState;
 use crate::shredder::errors::ShredError;
-use crate::shredder::journal::{JournalEntry, JournalStore};
+use crate::shredder::journal::{self, JournalEntry, JournalStore};
 use crate::shredder::policy::{Place, Protection};
 use crate::shredder::storage;
 use crate::shredder::traits::ProgressReporter;
@@ -445,6 +445,8 @@ struct Item<'a> {
     volume: Option<RecoverableReason>,
     /// Where its children are, for the protection check.
     place: Place,
+    /// Where the item itself is.
+    within: Place,
     /// A selected mount root the setting allows: its contents are deleted and
     /// its own entry stays.
     mount_root: bool,
@@ -460,6 +462,24 @@ struct Removed {
 struct FailedRemoval {
     path: PathBuf,
     error: ShredError,
+    /// The file is durably at its original name, so its record says nothing.
+    settled: bool,
+}
+
+/// An overwritten file that still has to be renamed and unlinked.
+struct Queued {
+    path: PathBuf,
+    identity: NodeIdentity,
+    /// Where the file is, for the protection check.
+    within: Place,
+    /// The handle the file was overwritten through, when the file is removed
+    /// before that handle is closed.
+    held: Option<NodeHandle>,
+    /// Its read-only state was cleared and comes back if the file stays.
+    read_only: bool,
+    overwritten: bool,
+    /// Why the content may be recoverable even after a confirmed removal.
+    reason: Option<RecoverableReason>,
 }
 
 /// What one selected root's run established.
@@ -490,6 +510,8 @@ enum Presence {
     Unconfirmed,
     /// The item is still there.
     Left,
+    /// The file is removed together with the others of its folder.
+    Queued,
 }
 
 impl RootOutcome {
@@ -681,6 +703,7 @@ impl Run<'_> {
                 return RootOutcome::not_walked();
             }
         };
+        let within = place;
         let checked = self.check_root(
             request,
             &path,
@@ -710,8 +733,10 @@ impl Run<'_> {
                         stable_ids,
                         volume,
                         place,
+                        within,
                         mount_root,
                     },
+                    None,
                     tally,
                 ) == Presence::Gone;
                 RootOutcome {
@@ -791,9 +816,14 @@ impl Run<'_> {
 
     /// Delete one inspected item. Returns what is known about its name
     /// afterwards.
-    fn item(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
+    fn item(
+        &self,
+        item: &Item<'_>,
+        queue: Option<&mut Vec<Queued>>,
+        tally: &mut Tally,
+    ) -> Presence {
         match item.identity.kind() {
-            NodeKind::RegularFile => self.file(item, tally),
+            NodeKind::RegularFile => self.file(item, queue, tally),
             NodeKind::Directory => self.directory(item, tally),
             NodeKind::Link => self.link(item, tally),
             NodeKind::Special => {
@@ -837,12 +867,7 @@ impl Run<'_> {
     }
 
     fn confirm(&self, parent: &DirHandle, removal: Removal) -> Removed {
-        let gone = removal == Removal::Confirmed;
-        let synced = self.io.sync_parent(parent).is_ok();
-        Removed {
-            gone,
-            confirmed: gone && synced,
-        }
+        removed(removal, self.io.sync_parent(parent).is_ok())
     }
 
     fn directory(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
@@ -886,6 +911,8 @@ impl Run<'_> {
         };
 
         let mut leftovers = false;
+        // One journal write and two folder syncs serve all of its files.
+        let mut queue = Vec::new();
         for name in names {
             let name = name.as_os_str();
             let path = item.path.join(name);
@@ -900,8 +927,10 @@ impl Run<'_> {
                 leftovers = true;
                 continue;
             }
-            leftovers |= self.child(item, dir, name, &path, tally) == Presence::Left;
+            leftovers |= self.child(item, dir, name, &path, &mut queue, tally) == Presence::Left;
         }
+        // A Stop finishes what was already overwritten.
+        leftovers |= self.remove_queued(dir, &queue, tally) == Presence::Left;
 
         // Its children already say why a folder stays; no extra line.
         if leftovers {
@@ -948,6 +977,7 @@ impl Run<'_> {
         dir: DirHandle,
         name: &OsStr,
         path: &Path,
+        queue: &mut Vec<Queued>,
         tally: &mut Tally,
     ) -> Presence {
         let node = match validate_child_name(name).and_then(|()| self.io.inspect(&dir, name)) {
@@ -977,8 +1007,10 @@ impl Run<'_> {
                             stable_ids: directory.stable_ids,
                             volume: directory.volume,
                             place,
+                            within: directory.place,
                             mount_root: false,
                         },
+                        Some(queue),
                         tally,
                     ),
                     Err(error) => {
@@ -1048,8 +1080,14 @@ impl Run<'_> {
         files
     }
 
-    /// Overwrite and remove one file. Every way out reports its outcome.
-    fn file(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
+    /// Overwrite one file, then remove it or queue it for removal. Every way
+    /// out but queuing reports its outcome.
+    fn file(
+        &self,
+        item: &Item<'_>,
+        queue: Option<&mut Vec<Queued>>,
+        tally: &mut Tally,
+    ) -> Presence {
         // Shredding one name of a hard-linked file would leave the data
         // reachable through the others. A failed query fails closed.
         let count = match self.io.link_count(&item.node) {
@@ -1080,7 +1118,12 @@ impl Run<'_> {
         };
         match self.io.is_reparse_file(&item.node) {
             Ok(false) => {}
-            Ok(true) => return self.reparse_file(item, tally, read_only),
+            // Writing through such a file could fetch or expand its content,
+            // so only its name is removed and nothing is claimed about it.
+            Ok(true) => {
+                let reason = Some(RecoverableReason::AllocationUnknown);
+                return self.unlink_held(item, tally, read_only, false, reason);
+            }
             Err(error) => {
                 return self.fail_restored(tally, item, read_only, item.path, error, false);
             }
@@ -1110,34 +1153,66 @@ impl Run<'_> {
             );
             return self.fail_restored(tally, item, read_only, item.path, error, overwritten);
         }
-        let removed = match self.remove_file(item) {
-            Ok(removed) => removed,
-            Err(failure) => {
-                return self.fail_restored(
-                    tally,
-                    item,
-                    read_only,
-                    &failure.path,
-                    failure.error,
-                    overwritten,
-                );
-            }
-        };
-        let reason = if !removed.confirmed {
-            Some(RecoverableReason::RemovalNotConfirmed)
-        } else if result.overwrite_state == OverwriteState::Partial {
+        let reason = if result.overwrite_state == OverwriteState::Partial {
             Some(RecoverableReason::OverwriteIncomplete)
         } else if result.write_check_status == WriteCheckOutcome::Failed {
             Some(RecoverableReason::WriteCheckFailed)
         } else {
             result.recoverable
         };
-        self.record_file(item, tally, reason);
+        if !item.stable_ids {
+            return self.unlink_held(item, tally, read_only, overwritten, reason);
+        }
+        let mut queued = Queued {
+            path: item.path.to_path_buf(),
+            identity: item.identity,
+            within: item.within,
+            held: None,
+            read_only,
+            overwritten,
+            reason,
+        };
+        match queue {
+            // Restoring a read-only state needs the handle that cleared it.
+            Some(queue) if !read_only => {
+                queue.push(queued);
+                Presence::Queued
+            }
+            _ => {
+                queued.held = Some(item.node);
+                self.remove_queued(item.parent, std::slice::from_ref(&queued), tally)
+            }
+        }
+    }
+
+    /// Unlink the verified handle under its own name, without a journal
+    /// record: a reparse file, or any file without stable identifiers.
+    fn unlink_held(
+        &self,
+        item: &Item<'_>,
+        tally: &mut Tally,
+        read_only: bool,
+        overwritten: bool,
+        reason: Option<RecoverableReason>,
+    ) -> Presence {
+        let removal = match self.io.unlink_leaf(&item.parent, &item.node) {
+            Ok(removal) => removal,
+            Err(error) => {
+                return self.fail_restored(tally, item, read_only, item.path, error, overwritten);
+            }
+        };
+        let removed = self.confirm(&item.parent, removal);
+        let reason = if removed.confirmed {
+            reason
+        } else {
+            Some(RecoverableReason::RemovalNotConfirmed)
+        };
+        self.record_file(item.path, tally, reason);
         removed.presence()
     }
 
     /// Count and report one removed file.
-    fn record_file(&self, item: &Item<'_>, tally: &mut Tally, reason: Option<RecoverableReason>) {
+    fn record_file(&self, path: &Path, tally: &mut Tally, reason: Option<RecoverableReason>) {
         let outcome = match reason {
             None => {
                 tally.files_overwritten += 1;
@@ -1149,27 +1224,7 @@ impl Run<'_> {
             }
         };
         tally.recoverable(reason);
-        self.progress
-            .on_file_result(item.path, outcome, reason, None);
-    }
-
-    /// Writing through such a file could fetch or expand its content, so only
-    /// its name is removed and nothing is claimed about the content.
-    fn reparse_file(&self, item: &Item<'_>, tally: &mut Tally, read_only: bool) -> Presence {
-        let removal = match self.io.unlink_leaf(&item.parent, &item.node) {
-            Ok(removal) => removal,
-            Err(error) => {
-                return self.fail_restored(tally, item, read_only, item.path, error, false);
-            }
-        };
-        let removed = self.confirm(&item.parent, removal);
-        let reason = if removed.confirmed {
-            RecoverableReason::AllocationUnknown
-        } else {
-            RecoverableReason::RemovalNotConfirmed
-        };
-        self.record_file(item, tally, Some(reason));
-        removed.presence()
+        self.progress.on_file_result(path, outcome, reason, None);
     }
 
     /// Put a cleared read-only state back when the item stays, then report
@@ -1183,16 +1238,16 @@ impl Run<'_> {
         error: ShredError,
         overwritten: bool,
     ) -> Presence {
-        let error = self.restored_error(item, cleared, error);
+        let error = self.restored_error(cleared.then_some(&item.node), error);
         self.fail_file(tally, path, &error, overwritten);
         Presence::Left
     }
 
-    fn restored_error(&self, item: &Item<'_>, cleared: bool, error: ShredError) -> ShredError {
-        if !cleared {
+    fn restored_error(&self, cleared: Option<&NodeHandle>, error: ShredError) -> ShredError {
+        let Some(node) = cleared else {
             return error;
-        }
-        match self.io.restore_read_only(&item.node) {
+        };
+        match self.io.restore_read_only(node) {
             Ok(()) => error,
             Err(restore) => ShredError::refused(
                 error.failure_reason(),
@@ -1219,105 +1274,296 @@ impl Run<'_> {
         )
     }
 
-    /// journal -> rename -> sync -> unlink -> sync -> clear. Without stable
-    /// file identifiers the verified handle is unlinked directly.
-    fn remove_file(&self, item: &Item<'_>) -> Result<Removed, FailedRemoval> {
-        let (parent, node) = (&item.parent, &item.node);
-        let at_original = |error: ShredError| FailedRemoval {
-            path: item.path.to_path_buf(),
-            error,
+    /// Remove the overwritten files of one folder and report each of them.
+    /// Returns whether one of them stays, or could not be confirmed gone.
+    fn remove_queued(&self, parent: DirHandle, files: &[Queued], tally: &mut Tally) -> Presence {
+        let Some(first) = files.first() else {
+            return Presence::Gone;
         };
-        if !item.stable_ids {
-            let removal = self.io.unlink_leaf(parent, node).map_err(at_original)?;
-            return Ok(self.confirm(parent, removal));
-        }
-
-        let parent_path = item.path.parent().unwrap_or(item.path);
-        let new_name = OsString::from(format!(".knockknock-{:032x}", item.identity.id()));
-        let renamed_path = parent_path.join(&new_name);
-        let parent_identity = self.io.identity(&parent.as_node()).map_err(at_original)?;
-        let journal_error = |error: crate::shredder::errors::JournalError| {
-            at_original(ShredError::refused(FailureReason::Io, error.to_string()))
+        let folder = first.path.parent().unwrap_or(&first.path);
+        let outcomes = match self.record_names(parent, folder, files) {
+            Ok(records) => self.unlink_recorded(parent, files, &records),
+            Err(why) => self.unlink_unrecorded(parent, files, &why),
         };
-        let entry = JournalEntry::for_root_rename(
-            parent_path,
-            parent_identity,
-            &new_name,
-            item.identity,
-            item.identity.kind(),
-        )
-        .map_err(journal_error)?;
-        self.journal.append(entry.clone()).map_err(journal_error)?;
-
-        // A leftover from an earlier run already has its generated name.
-        if item.path.file_name() != Some(new_name.as_os_str()) {
-            self.io
-                .rename_noreplace(parent, node, &new_name)
-                .map_err(at_original)?;
-        }
-        let removal = self
-            .io
-            .sync_parent(parent)
-            .map_err(|error| (error, "rename durability sync failed"))
-            .and_then(|()| {
-                self.io
-                    .unlink_leaf(parent, node)
-                    .map_err(|error| (error, "deletion failed"))
-            });
-        let removal = match removal {
-            Ok(removal) => removal,
-            Err((error, what)) => return Err(self.roll_back(item, error, what, renamed_path)),
-        };
-
-        let removed = self.confirm(parent, removal);
-        if removed.confirmed {
-            // The file is gone either way; the record stays for recovery.
-            if let Err(error) = self.journal.clear(&entry) {
-                self.progress.on_warning(item.path, &error.to_string());
+        let mut presence = Presence::Gone;
+        for (file, outcome) in files.iter().zip(outcomes) {
+            match outcome {
+                Ok(removed) => {
+                    let reason = if removed.confirmed {
+                        file.reason
+                    } else {
+                        Some(RecoverableReason::RemovalNotConfirmed)
+                    };
+                    self.record_file(&file.path, tally, reason);
+                    if presence == Presence::Gone {
+                        presence = removed.presence();
+                    }
+                }
+                Err(failure) => {
+                    let cleared = file.held.as_ref().filter(|_| file.read_only);
+                    let error = self.restored_error(cleared, failure.error);
+                    self.fail_file(tally, &failure.path, &error, file.overwritten);
+                    presence = Presence::Left;
+                }
             }
         }
-        Ok(removed)
+        presence
+    }
+
+    /// Choose a name for every file and make the records durable, before any
+    /// of them is renamed.
+    fn record_names(
+        &self,
+        parent: DirHandle,
+        folder: &Path,
+        files: &[Queued],
+    ) -> Result<Vec<(OsString, JournalEntry)>, String> {
+        let parent_identity = self
+            .io
+            .identity(&parent.as_node())
+            .map_err(|error| error.to_string())?;
+        let records = files
+            .iter()
+            .map(|file| {
+                // A leftover from an earlier run already has its generated name.
+                let name = file
+                    .path
+                    .file_name()
+                    .filter(|name| journal::generated_number(name).is_some())
+                    .map(OsStr::to_os_string)
+                    .or_else(journal::random_name)
+                    .ok_or_else(|| "the system gave no random name".to_string())?;
+                let entry = JournalEntry::for_root_rename(
+                    folder,
+                    parent_identity,
+                    &name,
+                    file.identity,
+                    file.identity.kind(),
+                )
+                .map_err(|error| error.to_string())?;
+                Ok((name, entry))
+            })
+            .collect::<Result<Vec<_>, String>>()?;
+        let entries: Vec<_> = records.iter().map(|(_, entry)| entry.clone()).collect();
+        self.journal
+            .append_all(&entries)
+            .map_err(|error| error.to_string())?;
+        Ok(records)
+    }
+
+    /// An unusable journal must not leave an overwritten file behind, so the
+    /// file is removed under its own name.
+    fn unlink_unrecorded(
+        &self,
+        parent: DirHandle,
+        files: &[Queued],
+        why: &str,
+    ) -> Vec<Result<Removed, FailedRemoval>> {
+        let removals: Vec<_> = files
+            .iter()
+            .map(|file| {
+                self.progress.on_warning(
+                    &file.path,
+                    &format!("removed without hiding its name: {why}"),
+                );
+                let name = file.path.file_name().unwrap_or_default();
+                self.on_file(parent, file, name, |node| {
+                    self.io.unlink_leaf(&parent, node)
+                })
+            })
+            .collect();
+        let synced = self.io.sync_parent(&parent).is_ok();
+        files
+            .iter()
+            .zip(removals)
+            .map(|(file, removal)| {
+                removal
+                    .map(|removal| removed(removal, synced))
+                    .map_err(|error| FailedRemoval {
+                        path: file.path.clone(),
+                        error,
+                        settled: true,
+                    })
+            })
+            .collect()
+    }
+
+    /// rename all -> sync -> unlink all -> sync -> clear. The records are
+    /// already durable.
+    fn unlink_recorded(
+        &self,
+        parent: DirHandle,
+        files: &[Queued],
+        records: &[(OsString, JournalEntry)],
+    ) -> Vec<Result<Removed, FailedRemoval>> {
+        let mut failures: Vec<Option<FailedRemoval>> = files
+            .iter()
+            .zip(records)
+            .map(|(file, (name, _))| {
+                let original = file.path.file_name().unwrap_or_default();
+                if original == name.as_os_str() {
+                    return None;
+                }
+                self.on_file(parent, file, original, |node| {
+                    self.io.rename_noreplace(&parent, node, name)
+                })
+                .err()
+                .map(|error| FailedRemoval {
+                    path: file.path.clone(),
+                    error,
+                    settled: true,
+                })
+            })
+            .collect();
+        if let Err(sync) = self.io.sync_parent(&parent) {
+            for ((file, (name, _)), failure) in files.iter().zip(records).zip(&mut failures) {
+                if failure.is_none() {
+                    let error = ShredError::refused(sync.failure_reason(), sync.to_string());
+                    *failure = Some(self.roll_back(
+                        parent,
+                        file,
+                        name,
+                        error,
+                        "rename durability sync failed",
+                    ));
+                }
+            }
+        }
+        let removals: Vec<Result<Removal, FailedRemoval>> = files
+            .iter()
+            .zip(records)
+            .zip(failures)
+            .map(|((file, (name, _)), failure)| {
+                if let Some(failure) = failure {
+                    return Err(failure);
+                }
+                self.on_file(parent, file, name, |node| {
+                    self.io.unlink_leaf(&parent, node)
+                })
+                .map_err(|error| self.roll_back(parent, file, name, error, "deletion failed"))
+            })
+            .collect();
+        let synced = removals.iter().all(Result::is_err) || self.io.sync_parent(&parent).is_ok();
+        let outcomes: Vec<Result<Removed, FailedRemoval>> = removals
+            .into_iter()
+            .map(|removal| removal.map(|removal| removed(removal, synced)))
+            .collect();
+
+        // A file that is gone, or back at its own name, needs no record. Any
+        // other one stays recorded for recovery.
+        let done: Vec<_> = records
+            .iter()
+            .zip(&outcomes)
+            .filter(|(_, outcome)| match outcome {
+                Ok(removed) => removed.confirmed,
+                Err(failure) => failure.settled,
+            })
+            .map(|((_, entry), _)| entry.clone())
+            .collect();
+        if let Err(error) = self.journal.clear_all(&done) {
+            self.progress.on_warning(&files[0].path, &error.to_string());
+        }
+        outcomes
+    }
+
+    /// Run `act` on a handle to the file at `name`, after checking there that
+    /// it is still the overwritten file and may still be removed.
+    fn on_file<T>(
+        &self,
+        parent: DirHandle,
+        file: &Queued,
+        name: &OsStr,
+        act: impl FnOnce(&NodeHandle) -> Result<T, ShredError>,
+    ) -> Result<T, ShredError> {
+        self.on_same_file(parent, file, name, |node| {
+            self.check_protection(node, file.identity, file.within, true)?;
+            act(node)
+        })
+    }
+
+    fn on_same_file<T>(
+        &self,
+        parent: DirHandle,
+        file: &Queued,
+        name: &OsStr,
+        act: impl FnOnce(&NodeHandle) -> Result<T, ShredError>,
+    ) -> Result<T, ShredError> {
+        let node = match file.held {
+            Some(node) => node,
+            None => self.io.inspect(&parent, name)?,
+        };
+        let result = self.io.identity(&node).and_then(|identity| {
+            if identity == file.identity {
+                act(&node)
+            } else {
+                Err(ShredError::refused(
+                    FailureReason::Changed,
+                    "another file has this name now",
+                ))
+            }
+        });
+        if file.held.is_none() {
+            self.io.close(&node);
+        }
+        result
     }
 
     /// Put the original name back after the removal of a renamed file failed.
     /// A failed rollback rename leaves the file at the generated name.
     fn roll_back(
         &self,
-        item: &Item<'_>,
+        parent: DirHandle,
+        file: &Queued,
+        renamed: &OsStr,
         error: ShredError,
         what: &str,
-        renamed_path: PathBuf,
     ) -> FailedRemoval {
-        let Some(name) = item.path.file_name() else {
+        let original = file.path.file_name().unwrap_or_default();
+        if original == renamed {
             return FailedRemoval {
-                path: renamed_path,
+                path: file.path.clone(),
                 error,
+                settled: true,
             };
-        };
-        match self.io.rename_noreplace(&item.parent, &item.node, name) {
-            Ok(_) => match self.io.sync_parent(&item.parent) {
+        }
+        let restored = self.on_same_file(parent, file, renamed, |node| {
+            self.io.rename_noreplace(&parent, node, original)
+        });
+        match restored {
+            Ok(_) => match self.io.sync_parent(&parent) {
                 Ok(()) => FailedRemoval {
-                    path: item.path.to_path_buf(),
+                    path: file.path.clone(),
                     error,
+                    settled: true,
                 },
                 Err(sync_error) => FailedRemoval {
-                    path: item.path.to_path_buf(),
+                    path: file.path.clone(),
                     error: ShredError::refused(
                         error.failure_reason(),
                         format!(
                             "{what}: {error}; the original name was restored but its parent sync failed: {sync_error}"
                         ),
                     ),
+                    settled: false,
                 },
             },
             Err(rollback_error) => FailedRemoval {
-                path: renamed_path,
+                path: file.path.with_file_name(renamed),
                 error: ShredError::refused(
                     error.failure_reason(),
                     format!("{what}: {error}; rollback to original name failed: {rollback_error}"),
                 ),
+                settled: false,
             },
         }
+    }
+}
+
+fn removed(removal: Removal, synced: bool) -> Removed {
+    let gone = removal == Removal::Confirmed;
+    Removed {
+        gone,
+        confirmed: gone && synced,
     }
 }
 

@@ -249,7 +249,7 @@ This is particularly important for SSDs.
 | Entry swapped between check and removal on Unix         | Identity verified immediately before rename/unlink; short window remains if another process can write to the parent directory |
 | Network filesystem behaves unpredictably                | Detected network filesystems are rejected; a volume mounted inside a selected folder is refused |
 | Multiple hard links create ambiguous deletion semantics | Hard links are blocked at preflight and rechecked at execution  |
-| Process interruption during cleanup                     | Durable cleanup journal tracks unresolved operations              |
+| Process interruption during cleanup                     | Durable cleanup journal tracks unresolved operations; recovery deletes only a generated name with the recorded identifiers, after the protection check |
 | Authentication bypass                                   | PIN verification gates configured operations                      |
 | Repeated interactive PIN guessing                       | Persistent lockout state                                          |
 | Persisted target list disclosure/tampering              | Authenticated encryption with PIN-derived keys                    |

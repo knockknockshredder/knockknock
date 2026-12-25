@@ -41,6 +41,7 @@ pub async fn shred_browser_data(
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
 
     tokio::task::spawn_blocking(move || {
+        crate::commands::recovery::finish_recovery();
         let protection = crate::commands::shred::run_protection(protect_system_files)?;
         let result = browser::cleanup::shred_browser_core(
             request,

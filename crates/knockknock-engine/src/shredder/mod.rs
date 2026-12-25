@@ -9,6 +9,7 @@ pub mod logging;
 pub mod platform;
 pub mod policy;
 pub mod progress;
+pub mod recovery;
 pub mod review;
 pub mod root_execution;
 pub mod storage;

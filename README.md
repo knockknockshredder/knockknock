@@ -245,7 +245,7 @@ A successful local file deletion generally follows this logical pipeline:
 5. **Overwrite** — write the method's fixed pass sequence.
 6. **Sync** — flush the overwritten data.
 7. **Write check** — optionally read back the final logical range (spot or full).
-8. **Journal** — record the pending rename for crash recovery.
+8. **Journal** — record the pending names of a folder's files for crash recovery.
 9. **Rename** — replace the original filename with a randomized name.
 10. **Sync parent** — flush the directory change.
 11. **Delete** — remove the filesystem entry.

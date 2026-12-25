@@ -123,10 +123,4 @@ pub enum JournalError {
 
     #[error("journal record identity mismatch at {path}: {reason}")]
     IdentityMismatch { path: PathBuf, reason: String },
-
-    #[error("journal record has an unsafe recovery parent: {path}: {reason}")]
-    UnsafeParent { path: PathBuf, reason: String },
-
-    #[error("journal record was not found while clearing: {path}")]
-    RecordNotFound { path: PathBuf },
 }

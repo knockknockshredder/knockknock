@@ -169,7 +169,7 @@ The backend currently exposes command groups covering areas including:
 ### Shredding
 
 * `execute_roots`, `cancel_shred`, `begin_shred_operation`, `is_shred_operation_cancelled`;
-* `cleanup_orphans` — recover interrupted cleanup;
+* `unfinished_records`, `discard_unfinished_record` — list and discard deletions recovery could not finish;
 * `validate_paths`, `validate_targets` — validation and availability;
 * `get_drive_info`, `get_all_drive_info`;
 * `open_files_windows`, `open_folders_windows`;
@@ -455,7 +455,7 @@ ask again where the content and streams are stored
    ↓
 close destructive write handle
    ↓
-journal pending cleanup
+journal the pending names (one write for a folder's files)
    ↓
 randomized rename
    ↓
@@ -465,7 +465,7 @@ delete
    ↓
 sync parent
    ↓
-clear cleanup journal entry
+clear the journal entries
 ```
 
 Zero-length files skip the overwrite, sync, and write-check stages of their main content.
@@ -600,21 +600,23 @@ The design intentionally does not present cancellation as data restoration.
 
 The journal tracks destructive operations that have been renamed but not fully cleaned up.
 
-A typical cleanup sequence is:
+The files of one folder are first overwritten one by one, then removed together:
 
 ```text
-persist journal entry
+persist one entry per file, in one write
    ↓
-randomized rename
-   ↓
-sync parent
-   ↓
-delete
+rename each to a random .knockknock-<32 hex> name
    ↓
 sync parent
    ↓
-remove journal entry
+delete each
+   ↓
+sync parent
+   ↓
+remove the entries, in one write
 ```
+
+Each file is identified and checked against the protected locations again before its rename and before its deletion. A read-only file and a selected file are removed on their own, through the handle they were overwritten with. A file whose name already has the generated form is not renamed. If a name cannot be generated or the journal cannot be written, the files are deleted under their own names and a warning is raised. On FAT32 and exFAT nothing is renamed or journaled.
 
 The journal exists so that interruption between rename and deletion does not silently leave an unresolved operation with no tracking state.
 
@@ -622,7 +624,18 @@ The journal is a destructive-workflow recovery mechanism.
 
 It is not a deleted-file recovery system.
 
-The journal records the trusted parent path in plaintext — metadata required to locate and recover a renamed entry. It contains target metadata, not target file contents. On Unix, journal files are created with owner-only permissions (0600); on Windows, access control relies on the configured KnockKnock data directory ACLs.
+The journal records the trusted parent path in plaintext — metadata required to locate and recover a renamed entry. It contains target metadata, not target file contents. On Unix, journal files are created with owner-only permissions (0600); on Windows, access control relies on the configured KnockKnock data directory ACLs. Replaced journal content is overwritten, best effort, like the saved target list.
+
+### Recovery
+
+Recovery runs once at each start, off the UI thread; deletion commands wait for it. It deletes a file only when all of the following hold:
+
+* the recorded name has the exact generated form;
+* the folder opens without following a link and has the recorded file identifier;
+* the name is a regular file with the recorded identifier and a single link, on the folder's volume;
+* the protected-location check, with the stored setting, passes on the open handles immediately before deletion.
+
+Device numbers can change between starts, so a difference in them alone is accepted only for a random name. Records written by version 0.6.0, whose names are not random, need the same device number. A record is removed after the deletion, or the earlier disappearance of the name, was synced. A missing folder, another folder at its path, or a missing name on another device keeps the record. One record never blocks the others. Records that remain can be discarded in the app, which deletes no file. A file removed by recovery is never reported as overwritten.
 
 ## Browser Cleanup
 

@@ -5,8 +5,6 @@ use super::plan::{
 use super::{execute_roots, OpenFileShredder, Removal, SecureTreeIo};
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::engine::OverwriteState;
-#[cfg(feature = "disposable-tests")]
-use crate::shredder::errors::JournalError;
 use crate::shredder::errors::ShredError;
 #[cfg(feature = "disposable-tests")]
 use crate::shredder::journal::{JournalEntry, JournalNodeIdentity, JournalNodeKind};
@@ -42,6 +40,8 @@ struct FakeNode {
 struct FakeEvents {
     calls: Vec<String>,
     rename_calls: usize,
+    /// Every successful rename, by node.
+    renames: Vec<(u64, OsString)>,
     open_handles: HashSet<u64>,
     most_open_handles: usize,
 }
@@ -94,6 +94,14 @@ struct FakeIo {
     fail_reported_path: HashSet<u64>,
     /// Nodes whose name was removed and must not be found again.
     removed: Mutex<HashSet<u64>>,
+    /// The names renamed nodes have now.
+    renamed: Mutex<HashMap<u64, OsString>>,
+    /// Another node takes a node's name after the first look at it.
+    replaced_by: HashMap<u64, u64>,
+    looked_at: Mutex<HashSet<u64>>,
+    /// File identifiers of parent directories, when not the handle number.
+    parent_ids: HashMap<PathBuf, u128>,
+    fail_open_dir: HashMap<PathBuf, FailureReason>,
 }
 
 impl FakeIo {
@@ -135,6 +143,11 @@ impl FakeIo {
             fail_reported_path: HashSet::new(),
             removed: Mutex::new(HashSet::new()),
             unconfirmed_present: false,
+            renamed: Mutex::new(HashMap::new()),
+            replaced_by: HashMap::new(),
+            looked_at: Mutex::new(HashSet::new()),
+            parent_ids: HashMap::new(),
+            fail_open_dir: HashMap::new(),
         }
     }
 
@@ -151,6 +164,35 @@ impl FakeIo {
         self.roots.insert(path, handle);
         self.nodes.insert(handle, node);
         self
+    }
+
+    /// The file identifier of a parent directory opened by path.
+    fn parent_id(mut self, path: PathBuf, id: u128) -> Self {
+        self.parent_ids.insert(path, id);
+        self
+    }
+
+    fn fail_open_dir(mut self, path: PathBuf, reason: FailureReason) -> Self {
+        self.fail_open_dir.insert(path, reason);
+        self
+    }
+
+    fn replaced_after_first_look(mut self, handle: u64, by: u64) -> Self {
+        self.replaced_by.insert(handle, by);
+        self
+    }
+
+    fn renames(&self) -> Vec<(u64, OsString)> {
+        self.events.lock().unwrap().renames.clone()
+    }
+
+    fn name_of(&self, handle: u64, original: &OsStr) -> OsString {
+        self.renamed
+            .lock()
+            .unwrap()
+            .get(&handle)
+            .cloned()
+            .unwrap_or_else(|| original.to_os_string())
     }
 
     /// The mount ID of a parent directory opened by path.
@@ -350,6 +392,9 @@ fn not_found() -> ShredError {
 impl SecureTreeIo for FakeIo {
     fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
         self.record(&format!("open_dir:{}", path.display()));
+        if let Some(&reason) = self.fail_open_dir.get(path) {
+            return Err(ShredError::refused(reason, "injected folder failure"));
+        }
         // A filesystem root has no containing directory: opening it yields
         // the fixture node itself.
         if path.parent().is_none() {
@@ -415,9 +460,16 @@ impl SecureTreeIo for FakeIo {
                 .get_node(&parent.as_node())?
                 .children
                 .iter()
-                .find(|(child_name, _)| child_name == name)
+                .find(|(child_name, handle)| self.name_of(*handle, child_name) == name)
                 .map(|(_, handle)| *handle),
         }
+        .map(|handle| {
+            let again = !self.looked_at.lock().unwrap().insert(handle);
+            match self.replaced_by.get(&handle) {
+                Some(&by) if again => by,
+                _ => handle,
+            }
+        })
         .filter(|handle| !self.vanished.contains(handle))
         .filter(|handle| !self.removed.lock().unwrap().contains(handle))
         .ok_or_else(not_found)?;
@@ -439,17 +491,22 @@ impl SecureTreeIo for FakeIo {
     fn identity(&self, node: &NodeHandle) -> Result<NodeIdentity, ShredError> {
         self.record("identity");
         if let Some(path) = self.parent_path(node.id()) {
+            let id = self
+                .parent_ids
+                .get(&path)
+                .copied()
+                .unwrap_or_else(|| u128::from(node.id()));
             // A parent sits on the same volume as the items selected in it,
             // unless the fixture reports another volume.
             if let Some(&mount_id) = self.parent_mounts.get(&path) {
-                return Ok(NodeIdentity::directory(u128::from(node.id()), mount_id));
+                return Ok(NodeIdentity::directory(id, mount_id));
             }
             let mount_id = self
                 .roots
                 .iter()
                 .find(|(root, _)| root.parent() == Some(path.as_path()))
                 .map_or(1, |(_, handle)| self.nodes[handle].identity.mount_id());
-            return Ok(NodeIdentity::directory(u128::from(node.id()), mount_id));
+            return Ok(NodeIdentity::directory(id, mount_id));
         }
         Ok(self.get_node(node)?.identity)
     }
@@ -552,8 +609,8 @@ impl SecureTreeIo for FakeIo {
     fn rename_noreplace(
         &self,
         _parent: &DirHandle,
-        _node: &NodeHandle,
-        _new_name: &OsStr,
+        node: &NodeHandle,
+        new_name: &OsStr,
     ) -> Result<RenamedNode, ShredError> {
         self.record("rename");
         let mut events = self.events.lock().unwrap();
@@ -563,6 +620,11 @@ impl SecureTreeIo for FakeIo {
                 "injected rename failure".to_string(),
             ));
         }
+        events.renames.push((node.id(), new_name.to_os_string()));
+        self.renamed
+            .lock()
+            .unwrap()
+            .insert(node.id(), new_name.to_os_string());
         Ok(RenamedNode::new())
     }
 
@@ -976,10 +1038,6 @@ impl JournalIo for FailingJournalIo {
         Ok(())
     }
 
-    fn sync_parent(&self, _path: &Path) -> std::io::Result<()> {
-        Ok(())
-    }
-
     fn atomic_replace(&self, _temporary: &Path, _destination: &Path) -> std::io::Result<()> {
         Ok(())
     }
@@ -1017,10 +1075,6 @@ impl JournalIo for ClearFailJournalIo {
         if state.fail_sync_at == Some(state.syncs) {
             return Err(std::io::Error::other("injected journal clear sync failure"));
         }
-        Ok(())
-    }
-
-    fn sync_parent(&self, _path: &Path) -> std::io::Result<()> {
         Ok(())
     }
 
@@ -1079,15 +1133,6 @@ impl JournalIo for RecordingJournalIo {
 
     fn sync(&self, _path: &Path) -> std::io::Result<()> {
         self.state.lock().unwrap().ops.push("sync".to_string());
-        Ok(())
-    }
-
-    fn sync_parent(&self, _path: &Path) -> std::io::Result<()> {
-        self.state
-            .lock()
-            .unwrap()
-            .ops
-            .push("sync_parent".to_string());
         Ok(())
     }
 
@@ -1914,7 +1959,7 @@ fn a_failed_rollback_is_reported() {
 
     let result = run(request, &io, &FakeShredder::new());
 
-    let renamed = home_child("walk-rollback").join(format!(".knockknock-{:032x}", 2u128));
+    let renamed = home_child("walk-rollback").join(&io.renames()[0].1);
     assert_eq!(
         failed(&result.roots[0]),
         vec![
@@ -1955,16 +2000,18 @@ fn a_failed_rename_sync_keeps_the_original_name_in_the_failure() {
 }
 
 #[test]
-fn a_journal_that_cannot_be_written_stops_the_rename_and_not_the_batch() {
+fn a_journal_that_cannot_be_written_removes_under_the_original_name() {
     for journal_io in [FailingJournalIo::write(), FailingJournalIo::sync()] {
         let (io, request) = two_roots("walk-journal");
         let journal = JournalStore::with_io(PathBuf::from("journal.json"), Arc::new(journal_io));
 
         let result = run_with_journal(request, &io, &FakeShredder::new(), &journal);
 
-        assert_every_file_failed_after_overwriting(&result);
+        assert!(result.roots.iter().all(|root| root.root_removed));
+        assert!(result.roots.iter().all(|root| root.failures.is_empty()));
         assert_eq!(io.count("open_regular"), 3);
         assert_eq!(io.count("rename"), 0);
+        assert_eq!(io.count("unlink"), 3);
     }
 }
 
@@ -2627,21 +2674,28 @@ fn open_handle_link_count_query_error_leaves_fixture_unchanged() {
 fn recovery_identity_mismatch_retains_record_and_target() {
     crate::test_support::require_disposable();
     let directory = tempfile::tempdir().expect("temporary directory");
-    let target = directory.path().join(".knockknock-generated");
+    let folder = std::fs::canonicalize(directory.path()).expect("resolve");
+    let folder = crate::shredder::policy::without_verbatim_prefix(folder);
+    let name = ".knockknock-0123456789abcdef0123456789abcdef";
+    let target = folder.join(name);
     std::fs::write(&target, b"preserve").expect("target write");
-    let store = JournalStore::at(directory.path().join("journal.json"));
+    let store = JournalStore::at(folder.join("journal.json"));
     let entry = JournalEntry::identity_bound(
-        directory.path().to_path_buf(),
+        folder.clone(),
         JournalNodeIdentity::new(0, 0),
-        ".knockknock-generated",
+        name,
         JournalNodeIdentity::new(0, 0),
         JournalNodeKind::RegularFile,
     );
     store.append(entry).expect("journal append");
+    let protection = Protection {
+        locations: ProtectedLocations::default(),
+        protect_system_files: true,
+    };
 
-    let error = store.recover().expect_err("identity mismatch must fail");
+    let recovered = crate::shredder::recovery::recover(&store, &protection);
 
-    assert!(matches!(error, JournalError::IdentityMismatch { .. }));
+    assert_eq!(recovered.removed, 0);
     assert!(target.exists());
     assert!(!store.read().expect("journal read").is_empty());
 }
@@ -3694,3 +3748,6 @@ fn a_read_only_file_mount_root_that_is_kept_gets_its_read_only_state_back() {
     assert_eq!(io.count("rename"), 0);
     assert_eq!(io.count("unlink"), 0);
 }
+
+/// Crash recovery and the batched removal it has to undo.
+mod recovery;

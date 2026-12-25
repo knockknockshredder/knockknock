@@ -1,11 +1,19 @@
 // src-tauri/src/shredder/journal.rs
 
+use crate::erase::{self, FsSteps, ReplaceError};
 pub use crate::shredder::errors::JournalError;
 use serde::{Deserialize, Serialize};
-use std::ffi::OsStr;
+use serde_json::value::{to_raw_value, RawValue};
+use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+const NAME_PREFIX: &str = ".knockknock-";
+
+/// Stores for the same file are made where they are needed; this keeps their
+/// read-modify-write cycles from losing each other's records.
+static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -113,7 +121,7 @@ impl JournalEntry {
         ))
     }
 
-    fn is_identity_bound(&self) -> bool {
+    pub(crate) fn is_identity_bound(&self) -> bool {
         self.operation == JournalOperation::RootFileRename
             && self.trusted_parent_identity.is_some()
             && self.generated_basename.is_some()
@@ -121,24 +129,12 @@ impl JournalEntry {
             && self.node_kind.is_some()
             && valid_basename(self.generated_basename.as_deref().unwrap_or_default())
     }
-
-    fn operational_path(&self) -> Result<PathBuf, JournalError> {
-        if !self.is_identity_bound() {
-            return Err(JournalError::LegacyRecord {
-                path: self.renamed_path.clone(),
-            });
-        }
-        Ok(self
-            .trusted_parent_path
-            .join(self.generated_basename.as_deref().unwrap_or_default()))
-    }
 }
 
 pub trait JournalIo: Send + Sync {
     fn read(&self, path: &Path) -> io::Result<Option<Vec<u8>>>;
     fn write_temp(&self, path: &Path, contents: &[u8]) -> io::Result<PathBuf>;
     fn sync(&self, path: &Path) -> io::Result<()>;
-    fn sync_parent(&self, path: &Path) -> io::Result<()>;
     fn atomic_replace(&self, temporary: &Path, destination: &Path) -> io::Result<()>;
     fn delete(&self, path: &Path) -> io::Result<()>;
 }
@@ -158,12 +154,13 @@ impl JournalIo for FsJournalIo {
         if let Some(parent) = path.parent() {
             std::fs::create_dir_all(parent)?;
         }
-        let temporary = path.with_extension("tmp");
-        match std::fs::remove_file(&temporary) {
-            Ok(()) => {}
-            Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-            Err(error) => return Err(error),
-        }
+        // The name `erase::leftovers` finds, so an interrupted write is erased
+        // at the next start.
+        let mut name = OsString::from(".");
+        name.push(path.file_name().unwrap_or_default());
+        name.push(".new.tmp");
+        let temporary = path.with_file_name(name);
+        erase::erase_leftover(&temporary, &FsSteps)?;
         let mut options = std::fs::OpenOptions::new();
         options.write(true).create_new(true);
         // On Unix the journal is created owner-only (0o600) AT CREATION so the
@@ -190,57 +187,24 @@ impl JournalIo for FsJournalIo {
             .sync_all()
     }
 
-    fn sync_parent(&self, path: &Path) -> io::Result<()> {
-        #[cfg(windows)]
-        {
-            use std::os::windows::ffi::OsStrExt;
-            use windows::core::PCWSTR;
-            use windows::Win32::Foundation::CloseHandle;
-            use windows::Win32::Storage::FileSystem::{
-                CreateFileW, FlushFileBuffers, FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ,
-                FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, OPEN_EXISTING,
-            };
-
-            let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-            let handle = unsafe {
-                CreateFileW(
-                    PCWSTR(path.as_ptr()),
-                    FILE_GENERIC_READ.0,
-                    FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                    None,
-                    OPEN_EXISTING,
-                    FILE_FLAG_BACKUP_SEMANTICS,
-                    None,
-                )
-            }
-            .map_err(|error| io::Error::other(error.to_string()))?;
-            let flush_result = match unsafe { FlushFileBuffers(handle) } {
-                Ok(()) => Ok(()),
-                // Windows may reject FlushFileBuffers for a directory handle
-                // even when the directory was opened successfully.
-                Err(error) if (error.code().0 as u32 & 0xffff) == 5 => Ok(()),
-                Err(error) => Err(io::Error::other(error.to_string())),
-            };
-            let close_result =
-                unsafe { CloseHandle(handle) }.map_err(|error| io::Error::other(error.to_string()));
-            flush_result.and(close_result)
-        }
-        #[cfg(not(windows))]
-        {
-            std::fs::File::open(path)?.sync_all()
-        }
-    }
-
+    /// Records hold file names, so the replaced content is overwritten.
     fn atomic_replace(&self, temporary: &Path, destination: &Path) -> io::Result<()> {
-        std::fs::rename(temporary, destination)
+        match erase::replace_file(destination, &FsSteps, || {
+            std::fs::rename(temporary, destination)
+        }) {
+            Ok(true) => Ok(()),
+            Ok(false) => {
+                eprintln!("the previous journal content could not be overwritten");
+                Ok(())
+            }
+            Err(ReplaceError::Replace(error) | ReplaceError::NotDurable(error)) => Err(error),
+        }
     }
 
     fn delete(&self, path: &Path) -> io::Result<()> {
-        match std::fs::remove_file(path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == io::ErrorKind::NotFound => Ok(()),
-            Err(error) => Err(error),
-        }
+        erase::erase_file(path, &FsSteps).map_err(|error| match error {
+            erase::EraseError::Kept(error) | erase::EraseError::NotErased(error) => error,
+        })
     }
 }
 
@@ -276,18 +240,117 @@ impl JournalStore {
     }
 
     pub fn append(&self, entry: JournalEntry) -> Result<(), JournalError> {
-        if !entry.is_identity_bound() {
-            return Err(JournalError::LegacyRecord {
-                path: entry.renamed_path,
-            });
-        }
-        let mut entries = self.read()?;
-        let previous = entries.clone();
-        entries.push(entry);
-        self.write_entries(&entries, &previous)
+        self.append_all(std::slice::from_ref(&entry))
     }
 
+    /// Make every record durable in one write. Nothing is written on an error.
+    pub(crate) fn append_all(&self, added: &[JournalEntry]) -> Result<(), JournalError> {
+        if let Some(entry) = added.iter().find(|entry| !entry.is_identity_bound()) {
+            return Err(JournalError::LegacyRecord {
+                path: entry.renamed_path.clone(),
+            });
+        }
+        let _lock = lock();
+        let previous = self.load()?;
+        let mut records = previous.clone();
+        for entry in added {
+            records.push(
+                to_raw_value(entry).map_err(|error| JournalError::Serialize(error.to_string()))?,
+            );
+        }
+        self.write_entries(&records, &previous)
+    }
+
+    /// The records that can be decoded; any other one is an error.
     pub fn read(&self) -> Result<Vec<JournalEntry>, JournalError> {
+        self.load()?
+            .iter()
+            .map(|record| serde_json::from_str(record.get()).map_err(|error| self.decode(error)))
+            .collect()
+    }
+
+    /// Every record as written, so that one that cannot be decoded is kept and
+    /// does not hide the others.
+    pub(crate) fn records(&self) -> Result<Vec<Box<RawValue>>, JournalError> {
+        let _lock = lock();
+        self.load()
+    }
+
+    pub fn clear(&self, entry: &JournalEntry) -> Result<(), JournalError> {
+        self.clear_all(std::slice::from_ref(entry))
+    }
+
+    /// Remove one record for each entry in one write. An entry without a record
+    /// is already cleared.
+    pub(crate) fn clear_all(&self, cleared: &[JournalEntry]) -> Result<(), JournalError> {
+        let _lock = lock();
+        let previous = self.load()?;
+        let mut pending: Vec<&JournalEntry> = cleared.iter().collect();
+        let mut records = previous.clone();
+        records.retain(|record| {
+            let Ok(known) = serde_json::from_str::<JournalEntry>(record.get()) else {
+                return true;
+            };
+            match pending.iter().position(|entry| **entry == known) {
+                Some(found) => {
+                    pending.swap_remove(found);
+                    false
+                }
+                None => true,
+            }
+        });
+        if records.len() == previous.len() {
+            return Ok(());
+        }
+        self.write_entries(&records, &previous)
+    }
+
+    /// Remove the `occurrence`th record written exactly as `text`. Says whether
+    /// there was one.
+    pub(crate) fn remove_record(
+        &self,
+        occurrence: usize,
+        text: &str,
+    ) -> Result<bool, JournalError> {
+        let _lock = lock();
+        let previous = self.load()?;
+        let Some((index, _)) = previous
+            .iter()
+            .enumerate()
+            .filter(|(_, record)| record.get() == text)
+            .nth(occurrence)
+        else {
+            return Ok(false);
+        };
+        let mut records = previous.clone();
+        records.remove(index);
+        self.write_entries(&records, &previous)?;
+        Ok(true)
+    }
+
+    /// Erase the whole journal. Only for one that cannot be read.
+    pub(crate) fn erase(&self) -> Result<(), JournalError> {
+        let _lock = lock();
+        self.io
+            .delete(&self.path)
+            .map_err(|error| io_error("erase journal", &self.path, error))
+    }
+
+    /// Erase what interrupted writes left behind. It is never read: a record
+    /// only counts once it is in the journal itself.
+    pub(crate) fn erase_leftovers(&self) -> io::Result<()> {
+        let _lock = lock();
+        let mut found = erase::leftovers(&self.path)?;
+        // The temporary name of version 0.6.0 and earlier.
+        found.push(self.path.with_extension("tmp"));
+        let mut result = Ok(());
+        for leftover in found {
+            result = result.and(erase::erase_leftover(&leftover, &FsSteps));
+        }
+        result
+    }
+
+    fn load(&self) -> Result<Vec<Box<RawValue>>, JournalError> {
         let Some(bytes) = self
             .io
             .read(&self.path)
@@ -295,95 +358,20 @@ impl JournalStore {
         else {
             return Ok(Vec::new());
         };
-        serde_json::from_slice(&bytes).map_err(|error| JournalError::Decode {
+        serde_json::from_slice(&bytes).map_err(|error| self.decode(error))
+    }
+
+    fn decode(&self, error: serde_json::Error) -> JournalError {
+        JournalError::Decode {
             path: self.path.clone(),
             message: error.to_string(),
-        })
-    }
-
-    pub fn clear(&self, entry: &JournalEntry) -> Result<(), JournalError> {
-        if !entry.is_identity_bound() {
-            return Err(JournalError::LegacyRecord {
-                path: entry.renamed_path.clone(),
-            });
         }
-        let mut entries = self.read()?;
-        let previous = entries.clone();
-        let original_len = entries.len();
-        entries.retain(|candidate| candidate != entry);
-        if entries.len() == original_len {
-            return Err(JournalError::RecordNotFound {
-                path: entry.renamed_path.clone(),
-            });
-        }
-        self.write_entries(&entries, &previous)
-    }
-
-    /// Validate and remove only identity-bound records. Legacy records stop
-    /// recovery and remain on disk for an explicit migration decision.
-    pub fn recover(&self) -> Result<Vec<JournalEntry>, JournalError> {
-        let entries = self.read()?;
-        for entry in &entries {
-            if !entry.is_identity_bound() {
-                return Err(JournalError::LegacyRecord {
-                    path: entry.renamed_path.clone(),
-                });
-            }
-            self.recover_entry(entry)?;
-        }
-        self.read()
-    }
-
-    fn recover_entry(&self, entry: &JournalEntry) -> Result<(), JournalError> {
-        validate_recovery_parent(entry)?;
-        let operational_path = entry.operational_path()?;
-        let metadata = std::fs::symlink_metadata(&operational_path).map_err(|error| {
-            JournalError::IdentityMismatch {
-                path: entry.renamed_path.clone(),
-                reason: format!("generated target cannot be validated: {error}"),
-            }
-        })?;
-        let actual_identity = metadata_identity(&operational_path, &metadata).ok_or_else(|| {
-            JournalError::IdentityMismatch {
-                path: entry.renamed_path.clone(),
-                reason: "filesystem identity is unavailable".to_string(),
-            }
-        })?;
-        if Some(actual_identity) != entry.node_identity {
-            return Err(JournalError::IdentityMismatch {
-                path: entry.renamed_path.clone(),
-                reason: "generated target identity does not match the journal".to_string(),
-            });
-        }
-        let actual_kind = metadata_kind(&metadata);
-        if Some(actual_kind) != entry.node_kind {
-            return Err(JournalError::IdentityMismatch {
-                path: entry.renamed_path.clone(),
-                reason: "generated target kind does not match the journal".to_string(),
-            });
-        }
-        if actual_kind != JournalNodeKind::RegularFile {
-            return Err(JournalError::IdentityMismatch {
-                path: entry.renamed_path.clone(),
-                reason: "only regular files are valid recovery targets".to_string(),
-            });
-        }
-
-        self.io
-            .delete(&operational_path)
-            .map_err(|error| io_error("recover generated file", &operational_path, error))?;
-        self.io
-            .sync_parent(&entry.trusted_parent_path)
-            .map_err(|error| {
-                io_error("sync recovered parent", &entry.trusted_parent_path, error)
-            })?;
-        self.clear(entry)
     }
 
     fn write_entries(
         &self,
-        entries: &[JournalEntry],
-        previous: &[JournalEntry],
+        entries: &[Box<RawValue>],
+        previous: &[Box<RawValue>],
     ) -> Result<(), JournalError> {
         match self.write_entries_once(entries) {
             Err(
@@ -403,7 +391,7 @@ impl JournalStore {
         }
     }
 
-    fn write_entries_once(&self, entries: &[JournalEntry]) -> Result<(), JournalError> {
+    fn write_entries_once(&self, entries: &[Box<RawValue>]) -> Result<(), JournalError> {
         let json = serde_json::to_vec_pretty(entries)
             .map_err(|error| JournalError::Serialize(error.to_string()))?;
         let temporary = self
@@ -466,119 +454,31 @@ fn valid_basename(name: &str) -> bool {
     )
 }
 
-fn validate_recovery_parent(entry: &JournalEntry) -> Result<(), JournalError> {
-    let parent = &entry.trusted_parent_path;
-    if !parent.is_absolute()
-        || parent
-            .components()
-            .any(|component| component == Component::ParentDir)
-    {
-        return Err(JournalError::UnsafeParent {
-            path: parent.clone(),
-            reason: "parent is not an absolute, normalized path".to_string(),
-        });
-    }
-    if parent.parent().is_none() || crate::shredder::validation::is_network_drive(parent) {
-        return Err(JournalError::UnsafeParent {
-            path: parent.clone(),
-            reason: "filesystem roots and network locations are not allowed".to_string(),
-        });
-    }
-    let metadata =
-        std::fs::symlink_metadata(parent).map_err(|error| JournalError::UnsafeParent {
-            path: parent.clone(),
-            reason: format!("trusted parent cannot be inspected: {error}"),
-        })?;
-    if !metadata.is_dir() || metadata.file_type().is_symlink() {
-        return Err(JournalError::UnsafeParent {
-            path: parent.clone(),
-            reason: "trusted parent is not a real directory".to_string(),
-        });
-    }
-    let identity =
-        metadata_identity(parent, &metadata).ok_or_else(|| JournalError::UnsafeParent {
-            path: parent.clone(),
-            reason: "trusted parent identity is unavailable".to_string(),
-        })?;
-    if Some(identity) != entry.trusted_parent_identity {
-        return Err(JournalError::IdentityMismatch {
-            path: parent.clone(),
-            reason: "trusted parent identity does not match the journal".to_string(),
-        });
-    }
-    Ok(())
+fn lock() -> MutexGuard<'static, ()> {
+    // The lock guards a file, which an interrupted holder cannot leave half
+    // written: it is only ever replaced whole.
+    JOURNAL_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-fn metadata_kind(metadata: &std::fs::Metadata) -> JournalNodeKind {
-    if metadata.file_type().is_symlink() {
-        JournalNodeKind::Link
-    } else if metadata.is_file() {
-        JournalNodeKind::RegularFile
-    } else if metadata.is_dir() {
-        JournalNodeKind::Directory
-    } else {
-        JournalNodeKind::Special
-    }
+/// A new name that says nothing about the file, or None when the system gives
+/// no random bytes.
+pub(crate) fn random_name() -> Option<OsString> {
+    let mut bytes = [0; 16];
+    getrandom::getrandom(&mut bytes).ok()?;
+    Some(format!("{NAME_PREFIX}{:032x}", u128::from_be_bytes(bytes)).into())
 }
 
-fn metadata_identity(path: &Path, metadata: &std::fs::Metadata) -> Option<JournalNodeIdentity> {
-    #[cfg(unix)]
-    let _ = path;
-    #[cfg(windows)]
-    let _ = metadata;
-
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::MetadataExt;
-        return Some(JournalNodeIdentity::new(
-            metadata.ino() as u128,
-            metadata.dev(),
-        ));
-    }
-    #[cfg(windows)]
-    {
-        use std::os::windows::ffi::OsStrExt;
-        use windows::core::PCWSTR;
-        use windows::Win32::Foundation::CloseHandle;
-        use windows::Win32::Storage::FileSystem::{
-            CreateFileW, GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-            FILE_FLAG_BACKUP_SEMANTICS, FILE_GENERIC_READ, FILE_SHARE_DELETE, FILE_SHARE_READ,
-            FILE_SHARE_WRITE, OPEN_EXISTING,
-        };
-
-        let path: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
-        // Windows' stable Rust metadata API does not expose file identity. The
-        // handle query is required to bind recovery to the original node.
-        let handle = unsafe {
-            CreateFileW(
-                PCWSTR(path.as_ptr()),
-                FILE_GENERIC_READ.0,
-                FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE,
-                None,
-                OPEN_EXISTING,
-                FILE_FLAG_BACKUP_SEMANTICS,
-                None,
-            )
-        }
-        .ok()?;
-        let mut information = BY_HANDLE_FILE_INFORMATION::default();
-        let queried = unsafe { GetFileInformationByHandle(handle, &mut information) }.is_ok();
-        let closed = unsafe { CloseHandle(handle) }.is_ok();
-        if !queried || !closed {
-            return None;
-        }
-        return Some(JournalNodeIdentity::new(
-            ((information.nFileIndexHigh as u128) << 32) | information.nFileIndexLow as u128,
-            information.dwVolumeSerialNumber as u64,
-        ));
-    }
-    #[allow(unreachable_code)]
-    let _ = (path, metadata);
-    None
-}
-
-pub fn cleanup_orphans() -> Result<Vec<JournalEntry>, JournalError> {
-    JournalStore::portable()?.recover()
+/// The number in a name of exactly the form this application gives a file it is
+/// about to delete.
+pub(crate) fn generated_number(name: &OsStr) -> Option<u128> {
+    let digits = name.to_str()?.strip_prefix(NAME_PREFIX)?;
+    let exact = digits.len() == 32
+        && digits
+            .bytes()
+            .all(|byte| byte.is_ascii_digit() || (b'a'..=b'f').contains(&byte));
+    exact
+        .then(|| u128::from_str_radix(digits, 16).ok())
+        .flatten()
 }
 
 #[cfg(test)]
@@ -633,10 +533,6 @@ mod tests {
             Ok(())
         }
 
-        fn sync_parent(&self, _path: &Path) -> io::Result<()> {
-            Ok(())
-        }
-
         fn atomic_replace(&self, _temporary: &Path, _destination: &Path) -> io::Result<()> {
             if self.faults.lock().unwrap().fail_replace {
                 return Err(io::Error::other("injected journal replacement failure"));
@@ -668,10 +564,6 @@ mod tests {
             if state.fail_sync_at == Some(state.syncs) {
                 return Err(io::Error::other("injected journal sync failure"));
             }
-            Ok(())
-        }
-
-        fn sync_parent(&self, _path: &Path) -> io::Result<()> {
             Ok(())
         }
 
@@ -781,6 +673,39 @@ mod tests {
     }
 
     #[cfg(feature = "disposable-tests")]
+    fn recover_and_list(
+        store: &JournalStore,
+    ) -> (u64, Vec<crate::shredder::recovery::UnfinishedReason>) {
+        use crate::shredder::recovery::{recover, unfinished};
+        let protection = crate::shredder::policy::Protection {
+            locations: Default::default(),
+            protect_system_files: true,
+        };
+        let recovered = recover(store, &protection);
+        let listed = unfinished(store, &protection, &recovered).expect("list");
+        (
+            recovered.removed,
+            listed.iter().map(|record| record.reason).collect(),
+        )
+    }
+
+    /// The identities the platform adapter reports for a folder and a file in it.
+    #[cfg(feature = "disposable-tests")]
+    fn identities(folder: &Path, name: &str) -> (JournalNodeIdentity, JournalNodeIdentity) {
+        let io = crate::shredder::platform_adapter();
+        let dir = io.open_dir_nofollow(folder).expect("open folder");
+        let node = io.inspect(&dir, name.as_ref()).expect("inspect");
+        let of = |node| {
+            let identity = io.identity(node).expect("identity");
+            JournalNodeIdentity::new(identity.id(), identity.mount_id())
+        };
+        let found = (of(&dir.as_node()), of(&node));
+        io.close(&node);
+        io.close(&dir.as_node());
+        found
+    }
+
+    #[cfg(feature = "disposable-tests")]
     #[test]
     fn legacy_path_only_records_are_retained_and_reported() {
         crate::test_support::require_disposable();
@@ -793,8 +718,13 @@ mod tests {
         .expect("legacy journal write");
         let store = JournalStore::at(&path);
 
-        let error = store.recover().expect_err("legacy records are untrusted");
-        assert!(matches!(error, JournalError::LegacyRecord { .. }));
+        let (removed, listed) = recover_and_list(&store);
+
+        assert_eq!(removed, 0);
+        assert_eq!(
+            listed,
+            [crate::shredder::recovery::UnfinishedReason::OldRecord]
+        );
         assert!(!store.read().expect("legacy record remains").is_empty());
     }
 
@@ -803,59 +733,73 @@ mod tests {
     fn matching_identity_recovery_deletes_target_and_clears_record() {
         crate::test_support::require_disposable();
         let directory = tempfile::tempdir().expect("temporary directory");
-        let target = directory.path().join(".knockknock-generated");
+        // The system's own spelling: macOS reaches its temporary folders
+        // through a link, which recovery does not follow.
+        let folder = std::fs::canonicalize(directory.path()).expect("resolve");
+        let folder = crate::shredder::policy::without_verbatim_prefix(folder);
+        let name = ".knockknock-0123456789abcdef0123456789abcdef";
+        let target = folder.join(name);
         std::fs::write(&target, b"destroy").expect("target write");
-        let parent_metadata = std::fs::symlink_metadata(directory.path()).expect("parent metadata");
-        let target_metadata = std::fs::symlink_metadata(&target).expect("target metadata");
-        let parent_identity =
-            super::metadata_identity(directory.path(), &parent_metadata).expect("parent identity");
-        let target_identity =
-            super::metadata_identity(&target, &target_metadata).expect("target identity");
-        let store = JournalStore::at(directory.path().join("journal.json"));
+        let (parent_identity, target_identity) = identities(&folder, name);
+        let journal_path = folder.join("journal.json");
+        std::fs::write(folder.join(".journal.json.new.tmp"), b"old records")
+            .expect("leftover write");
+        let store = JournalStore::at(&journal_path);
         store
             .append(JournalEntry::identity_bound(
-                directory.path().to_path_buf(),
+                folder.clone(),
                 parent_identity,
-                ".knockknock-generated",
+                name,
                 target_identity,
                 JournalNodeKind::RegularFile,
             ))
             .expect("journal append");
 
-        assert!(store.recover().expect("matching recovery").is_empty());
+        assert_eq!(recover_and_list(&store), (1, Vec::new()));
         assert!(!target.exists());
         assert!(store.read().expect("journal read").is_empty());
+        assert_eq!(
+            std::fs::read_dir(&folder).expect("list").count(),
+            1,
+            "only the journal remains"
+        );
     }
 
     #[cfg(feature = "disposable-tests")]
     #[test]
     fn unsafe_recovery_parent_is_rejected_without_mutating_target() {
         crate::test_support::require_disposable();
+        use crate::shredder::recovery::UnfinishedReason;
+        use crate::shredder::types::FailureReason;
         #[cfg(windows)]
         let filesystem_root = PathBuf::from(r"C:\");
         #[cfg(not(windows))]
         let filesystem_root = PathBuf::from("/");
+        let name = ".knockknock-0123456789abcdef0123456789abcdef";
 
-        for (name, parent) in [
-            ("relative", PathBuf::from("relative-parent")),
-            ("filesystem-root", filesystem_root),
+        // A filesystem root is a valid parent, but it is not the recorded one.
+        for (parent, reason) in [
+            (
+                PathBuf::from("relative-parent"),
+                UnfinishedReason::Failure(FailureReason::InvalidPath),
+            ),
+            (filesystem_root, UnfinishedReason::Unavailable),
         ] {
             let directory = tempfile::tempdir().expect("temporary directory");
-            let target = directory.path().join(format!("{name}-target"));
+            let target = directory.path().join(name);
             std::fs::write(&target, b"preserve").expect("target write");
             let store = JournalStore::at(directory.path().join("journal.json"));
             store
                 .append(JournalEntry::identity_bound(
                     parent,
                     JournalNodeIdentity::new(1, 1),
-                    format!("{name}-target"),
+                    name,
                     JournalNodeIdentity::new(2, 2),
                     JournalNodeKind::RegularFile,
                 ))
                 .expect("journal append");
 
-            let error = store.recover().expect_err("unsafe parent must be rejected");
-            assert!(matches!(error, JournalError::UnsafeParent { .. }));
+            assert_eq!(recover_and_list(&store), (0, vec![reason]));
             assert!(target.exists());
             assert!(!store.read().expect("journal read").is_empty());
         }

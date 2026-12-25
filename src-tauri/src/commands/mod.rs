@@ -2,6 +2,7 @@
 
 pub mod browser;
 pub mod pin;
+pub mod recovery;
 pub mod settings;
 pub mod shred;
 pub mod tray;

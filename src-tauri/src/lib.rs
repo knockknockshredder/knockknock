@@ -55,6 +55,9 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(tray::actions::TrayState::new())
         .setup(move |app| {
+            // Off the UI thread; deletion commands wait for it.
+            std::thread::spawn(commands::recovery::finish_recovery);
+
             // Tray setup is non-essential — failure shouldn't crash startup.
             if let Err(e) = tray::setup_tray(app.handle()) {
                 eprintln!("[KnockKnock] Tray setup failed (non-fatal): {e}");
@@ -78,7 +81,8 @@ pub fn run() {
             commands::shred::cancel_shred,
             commands::shred::begin_shred_operation,
             commands::shred::is_shred_operation_cancelled,
-            commands::shred::cleanup_orphans,
+            commands::recovery::unfinished_records,
+            commands::recovery::discard_unfinished_record,
             commands::shred::validate_paths,
             commands::shred::open_files_windows,
             commands::shred::open_folders_windows,

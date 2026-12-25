@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Unfinished deletions** — Deletions interrupted after a file was renamed are finished at the next start. What cannot be finished is listed with a reason and can be discarded.
 - **Review before deletion** — The confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
 - **Per-item results** — Each selected item is processed on its own; a failure does not stop the remaining items, and every failure stays listed with its path and reason. A folder remains if something inside it could not be removed.
 - **Protect system files setting** — On by default. Covers the running system and other accounts on it, the home folder, and mount roots; a second system installed on another drive is not covered. Protected locations are re-checked in the deletion path, and KnockKnock's own program and data folder are always refused. The protected and deliberately unprotected places for each system are listed in [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files).
@@ -18,6 +19,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Changed
 
+- **Removal of a folder's files** — The files are overwritten one by one, then renamed and deleted together, with random temporary names. The recovery journal's replaced content is overwritten.
 - **Deletion locations** — Files and folders on any local drive can be selected, not only inside the home folder. On Windows, fixed, removable and RAM drives can be processed. With **Protect system files** off, a whole drive or filesystem root can be selected; its contents are deleted and the root stays. Network locations and volumes mounted inside a selected folder are refused.
 - **Confirmation scope** — Only targets and browser profiles shown when the confirmation opens are processed; items added later stay in the list.
 - **Legacy 3-pass validation** — Each target's volume is checked before that target is changed. A volume not confirmed as a magnetic HDD fails that target while other targets continue.
