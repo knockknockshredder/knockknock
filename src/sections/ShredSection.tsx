@@ -145,6 +145,9 @@ export function ShredSection() {
   const { getSelectedCount, browsers } = useBrowser();
   const { logObfuscation, autoClearLog, flushSettings } = useSettings();
 
+  // Where focus lands when a control under it disappears for good.
+  const headingRef = useRef<HTMLHeadingElement>(null);
+  const focusHeading = useCallback(() => headingRef.current?.focus(), []);
   const [dialogOpen, setDialogOpen] = useState(false);
   const [reviewState, setReviewState] = useState<ConfirmationReviewState>({
     status: "failed",
@@ -766,7 +769,11 @@ export function ShredSection() {
 
   return (
     <div className="flex flex-col gap-4">
-      <h1 className="font-mono text-xl font-semibold tracking-tight">
+      <h1
+        ref={headingRef}
+        tabIndex={-1}
+        className="font-mono text-xl font-semibold tracking-tight"
+      >
   Local Data Deletion
 </h1>
       <div className="flex flex-col gap-4 w-full max-w-lg mx-auto">
@@ -781,7 +788,10 @@ export function ShredSection() {
           onCancel={handleCancel}
           progress={progress}
         />
-        <UnfinishedDeletions disabled={isShredding} />
+        <UnfinishedDeletions
+          disabled={isShredding}
+          onEmptied={focusHeading}
+        />
         {cleanupLines.length > 0 && (
           <div
             role="status"

@@ -108,6 +108,51 @@ describe("UnfinishedDeletions", () => {
     expect(screen.getByText("/data/.knockknock-02")).toBeInTheDocument();
   });
 
+  async function discardRecord(
+    user: ReturnType<typeof userEvent.setup>,
+    path: string
+  ) {
+    await user.click(
+      screen.getByRole("button", { name: `Discard ${path}` })
+    );
+    await user.click(
+      await screen.findByRole("button", { name: "Discard record" })
+    );
+  }
+
+  it.each([
+    ["/media/usb/.knockknock-01", "/data/.knockknock-02"],
+    ["/data/.knockknock-02", "/media/usb/.knockknock-01"],
+  ])("moves focus to a neighbouring record after discarding %s", async (gone, next) => {
+    const user = userEvent.setup();
+    backend(RECORDS);
+    render(<UnfinishedDeletions disabled={false} />);
+    await openDetails(user);
+
+    await discardRecord(user, gone);
+
+    await waitFor(() =>
+      expect(
+        screen.getByRole("button", { name: `Discard ${next}` })
+      ).toHaveFocus()
+    );
+  });
+
+  it("hands focus back once the last record is discarded", async () => {
+    const user = userEvent.setup();
+    const onEmptied = vi.fn();
+    backend([RECORDS[0]!]);
+    render(<UnfinishedDeletions disabled={false} onEmptied={onEmptied} />);
+    await user.click(
+      await screen.findByRole("button", { name: /unfinished deletions: 1/i })
+    );
+    expect(onEmptied).not.toHaveBeenCalled();
+
+    await discardRecord(user, RECORDS[0]!.path!);
+
+    await waitFor(() => expect(onEmptied).toHaveBeenCalledOnce());
+  });
+
   it("keeps the record when the confirmation is cancelled", async () => {
     const user = userEvent.setup();
     backend(RECORDS);
