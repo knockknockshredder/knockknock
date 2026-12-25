@@ -323,11 +323,6 @@ pub(super) fn volume_of(path: &Path) -> Option<RunVolume> {
     })
 }
 
-#[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-pub(super) fn volume_of(_path: &Path) -> Option<RunVolume> {
-    None
-}
-
 fn step(volume: &RunVolume, status: CleanupStatus, detail: impl Into<String>) -> CleanupStepDto {
     CleanupStepDto {
         volume: volume.mount_point.display().to_string(),
