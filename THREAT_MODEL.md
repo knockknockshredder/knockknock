@@ -257,7 +257,7 @@ This is particularly important for SSDs.
 | Browser modified while being cleaned                    | Selected browser is closed first and confirmed exited; cleanup refused while running or state unknown |
 | SSD overwrite interpreted as physical erasure           | SSD-specific warnings and documented limitations                  |
 
-The browser is confirmed closed before each browser file is written, so one that starts between that check and the write is noticed only at the next file.
+The browser is confirmed closed before each browser file is written, so one that starts between that check and the write is noticed only at the next file; on Windows, a program under a name the installation did not have at the start is then noticed only by its profile lock.
 
 A drive swapped for another with the same device number and mount path, or a swap while the password prompt is open, may not be detected by the identity check.
 
