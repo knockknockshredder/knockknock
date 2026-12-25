@@ -1198,7 +1198,8 @@ mod platform {
         FileAccessInformation, NtQueryInformationFile, FILE_ACCESS_INFORMATION,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_HANDLE_EOF, ERROR_MORE_DATA, ERROR_OBJECT_NOT_EXTERNALLY_BACKED, HANDLE,
+        ERROR_HANDLE_EOF, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA,
+        ERROR_OBJECT_NOT_EXTERNALLY_BACKED, HANDLE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         BusType1394, BusTypeAta, BusTypeFileBackedVirtual, BusTypeMmc, BusTypeNvme, BusTypeRAID,
@@ -1481,13 +1482,23 @@ mod platform {
         if ok != 0 {
             return Some(RecoverableReason::Compressed);
         }
-        match std::io::Error::last_os_error()
-            .raw_os_error()
-            .map(|e| e as u32)
-        {
+        backing_from_error(
+            std::io::Error::last_os_error()
+                .raw_os_error()
+                .map(|e| e as u32),
+        )
+    }
+
+    /// What a failed backing query says about the file.
+    fn backing_from_error(error: Option<u32>) -> Option<RecoverableReason> {
+        match error {
             Some(ERROR_OBJECT_NOT_EXTERNALLY_BACKED) => None,
+            // The volume has no backing service, as on a freshly formatted
+            // disk. A file that needs one then still shows its reparse
+            // attribute, which was refused above.
+            Some(ERROR_INVALID_FUNCTION) => None,
             Some(ERROR_MORE_DATA) => Some(RecoverableReason::Compressed),
-            _ => unknown,
+            _ => Some(RecoverableReason::AllocationUnknown),
         }
     }
 
@@ -1627,6 +1638,26 @@ mod platform {
             assert_eq!(filesystem("ReFS"), Filesystem::CopyOnWrite);
             for name in ["FAT32", "exFAT", "CDFS", "ntfs"] {
                 assert_eq!(filesystem(name), Filesystem::Unknown, "{name}");
+            }
+        }
+
+        #[test]
+        fn only_a_clear_answer_means_the_file_is_not_backed() {
+            use windows_sys::Win32::Foundation::{
+                ERROR_ACCESS_DENIED, ERROR_INVALID_FUNCTION, ERROR_MORE_DATA,
+                ERROR_OBJECT_NOT_EXTERNALLY_BACKED,
+            };
+            for (error, expected) in [
+                (Some(ERROR_OBJECT_NOT_EXTERNALLY_BACKED), None),
+                (Some(ERROR_INVALID_FUNCTION), None),
+                (Some(ERROR_MORE_DATA), Some(RecoverableReason::Compressed)),
+                (
+                    Some(ERROR_ACCESS_DENIED),
+                    Some(RecoverableReason::AllocationUnknown),
+                ),
+                (None, Some(RecoverableReason::AllocationUnknown)),
+            ] {
+                assert_eq!(backing_from_error(error), expected, "{error:?}");
             }
         }
 
