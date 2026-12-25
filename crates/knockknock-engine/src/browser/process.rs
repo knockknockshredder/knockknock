@@ -12,6 +12,7 @@ use crate::browser::types::BrowserRunningStatus;
 use crate::shredder::cancel::CancellationToken;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 #[cfg(target_os = "linux")]
@@ -100,16 +101,25 @@ fn has_processes(system: &mut impl System) -> bool {
 }
 
 /// A check that the browser using `profiles` is closed at this moment. It never
-/// asks or ends anything, and an unknown state counts as not closed.
+/// asks or ends anything, and an unknown state counts as not closed. The first
+/// call looks at every process, so a renamed program is still noticed; later
+/// calls open only what the installation's file names allow.
 pub(crate) fn closed_check<'a>(
     browser_id: &str,
     profiles: &'a [PathBuf],
 ) -> impl Fn() -> bool + Send + Sync + 'a {
     let browser = browser_by_id(browser_id);
     let directories = browser.map_or_else(Vec::new, |browser| installations(browser, profiles));
+    let filter = os::Filter::of(&directories);
+    let listed_all = AtomicBool::new(false);
     move || {
-        browser
-            .is_some_and(|browser| is_closed(&mut Installed::new(&directories, browser, profiles)))
+        browser.is_some_and(|browser| {
+            let mut system = Installed::new(&directories, browser, profiles);
+            if listed_all.swap(true, Ordering::Relaxed) {
+                system.filter = Some(&filter);
+            }
+            is_closed(&mut system)
+        })
     }
 }
 
@@ -184,6 +194,8 @@ struct Installed<'a> {
     browser: &'a BrowserPath,
     profiles: &'a [PathBuf],
     processes: HashMap<Instance, os::Process>,
+    /// `None` lists every process.
+    filter: Option<&'a os::Filter>,
 }
 
 impl<'a> Installed<'a> {
@@ -197,6 +209,7 @@ impl<'a> Installed<'a> {
             browser,
             profiles,
             processes: HashMap::new(),
+            filter: None,
         }
     }
 }
@@ -206,7 +219,7 @@ impl System for Installed<'_> {
         if self.directories.is_empty() {
             return Some(Vec::new());
         }
-        os::scan(&self.directories, &mut self.processes)
+        os::scan(&self.directories, &mut self.processes, self.filter)
     }
 
     fn quit(&mut self, running: &[Instance], unasked: &[Instance]) -> Vec<Instance> {
@@ -644,6 +657,33 @@ mod tests {
             held.locks = locks;
             assert!(!is_closed(&mut held));
         }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_held_lock_stops_the_filtered_check_with_no_matching_name() {
+        use std::os::windows::fs::OpenOptionsExt;
+
+        let directory = tempfile::tempdir().expect("temporary directory");
+        // Nothing is installed here, so no process name matches.
+        let installation = [directory.path().to_path_buf()];
+        let profiles = [directory.path().to_path_buf()];
+        let chrome = browser_by_id("chrome").expect("Chrome configuration");
+        let filter = os::Filter::of(&installation);
+        let check = || {
+            let mut system = Installed::new(&installation, chrome, &profiles);
+            system.filter = Some(&filter);
+            is_closed(&mut system)
+        };
+        assert!(check());
+        let _lock = std::fs::OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .share_mode(0)
+            .open(directory.path().join("lockfile"))
+            .expect("create exclusive Chromium lock");
+        assert!(!check());
     }
 
     #[test]

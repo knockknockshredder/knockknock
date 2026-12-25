@@ -489,15 +489,22 @@ fn the_check_before_each_file_is_timed() {
     let profiles = [std::env::temp_dir()];
     let chrome = browser_by_id("chrome").expect("Chrome configuration");
     // A directory that exists, so the processes are really listed.
-    let installation = [std::env::temp_dir()];
-    let started = Instant::now();
-    for _ in 0..100 {
-        is_closed(&mut Installed::new(&installation, chrome, &profiles));
+    let directory = tempfile::tempdir().expect("temporary directory");
+    std::fs::write(directory.path().join("chrome.exe"), b"").expect("write program name");
+    let installation = [directory.path().to_path_buf()];
+    let filter = os::Filter::of(&installation);
+    for (kind, filter) in [("every process", None), ("by name", Some(&filter))] {
+        let started = Instant::now();
+        for _ in 0..100 {
+            let mut system = Installed::new(&installation, chrome, &profiles);
+            system.filter = filter;
+            is_closed(&mut system);
+        }
+        writeln!(
+            std::io::stderr(),
+            "closed check, {kind}: {:?} per file",
+            started.elapsed() / 100
+        )
+        .expect("write timing");
     }
-    writeln!(
-        std::io::stderr(),
-        "closed check: {:?} per file",
-        started.elapsed() / 100
-    )
-    .expect("write timing");
 }

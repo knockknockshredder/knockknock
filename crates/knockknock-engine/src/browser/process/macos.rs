@@ -13,6 +13,15 @@ pub(super) struct Process {
     parent: u32,
 }
 
+/// Listing costs little here, so no process is skipped by name.
+pub(super) struct Filter;
+
+impl Filter {
+    pub(super) fn of(_directories: &[PathBuf]) -> Self {
+        Self
+    }
+}
+
 /// The process named in a lock file.
 pub(crate) enum Holder {
     Gone,
@@ -105,6 +114,7 @@ fn inspect(pid: i32, directories: &[PathBuf]) -> Option<(Instance, u32)> {
 pub(super) fn scan(
     directories: &[PathBuf],
     processes: &mut HashMap<Instance, Process>,
+    _filter: Option<&Filter>,
 ) -> Option<Vec<Instance>> {
     let mut running = Vec::new();
     for pid in pids()? {

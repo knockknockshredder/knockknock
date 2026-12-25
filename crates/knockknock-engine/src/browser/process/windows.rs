@@ -4,10 +4,11 @@
 //! reused, so windows and terminations are matched against held handles.
 
 use super::{is_installed_in, Instance};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
+use std::ffi::{OsStr, OsString};
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
     BOOL, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, TRUE, WAIT_TIMEOUT,
 };
@@ -28,6 +29,48 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 
 pub(super) struct Process {
     handle: OwnedHandle,
+}
+
+/// The file names inside the installations, in lower case: a process of one of
+/// them has one of these names. `None` if they cannot all be listed, so that
+/// no process is skipped.
+pub(super) struct Filter(Option<HashSet<OsString>>);
+
+impl Filter {
+    pub(super) fn of(directories: &[PathBuf]) -> Self {
+        let mut names = HashSet::new();
+        let listed = directories
+            .iter()
+            .all(|directory| add_file_names(directory, &mut names).is_ok());
+        Self(listed.then_some(names))
+    }
+
+    /// An unreadable (empty) name is never ruled out.
+    fn admits(&self, name: &OsStr) -> bool {
+        name.is_empty()
+            || self
+                .0
+                .as_ref()
+                .is_none_or(|names| names.contains(&name.to_ascii_lowercase()))
+    }
+}
+
+/// Links are not followed: a running program is reported by its own path.
+fn add_file_names(directory: &Path, names: &mut HashSet<OsString>) -> std::io::Result<()> {
+    let entries = match std::fs::read_dir(directory) {
+        Ok(entries) => entries,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(error) => return Err(error),
+    };
+    for entry in entries {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            add_file_names(&entry.path(), names)?;
+        } else {
+            names.insert(entry.file_name().to_ascii_lowercase());
+        }
+    }
+    Ok(())
 }
 
 fn owned(handle: HANDLE) -> Option<OwnedHandle> {
@@ -115,43 +158,61 @@ fn is_alive(process: &Process) -> bool {
     unsafe { WaitForSingleObject(process.handle.as_raw_handle(), 0) == WAIT_TIMEOUT }
 }
 
-fn pids() -> Option<Vec<u32>> {
+/// Every process with its executable's file name, which needs no handle.
+fn listed() -> Option<Vec<(u32, OsString)>> {
     // SAFETY: takes no pointers.
     let snapshot = owned(unsafe { CreateToolhelp32Snapshot(TH32CS_SNAPPROCESS, 0) })?;
     // SAFETY: `PROCESSENTRY32W` is plain data, so all zeroes is a valid value.
     let mut entry: PROCESSENTRY32W = unsafe { std::mem::zeroed() };
     entry.dwSize = std::mem::size_of::<PROCESSENTRY32W>() as u32;
-    let mut pids = Vec::new();
+    let mut listed = Vec::new();
     // SAFETY: the snapshot is open and `entry` has its size set.
     let mut more = unsafe { Process32FirstW(snapshot.as_raw_handle(), &mut entry) };
     while more != 0 {
-        pids.push(entry.th32ProcessID);
+        let name = &entry.szExeFile;
+        let length = name
+            .iter()
+            .position(|unit| *unit == 0)
+            .unwrap_or(name.len());
+        listed.push((entry.th32ProcessID, OsString::from_wide(&name[..length])));
         // SAFETY: as above.
         more = unsafe { Process32NextW(snapshot.as_raw_handle(), &mut entry) };
     }
-    Some(pids)
+    Some(listed)
+}
+
+/// Opens what `filter` does not rule out by name; without one, everything.
+fn open_admitted<'a, T>(
+    listed: Vec<(u32, OsString)>,
+    filter: Option<&'a Filter>,
+    mut open: impl FnMut(u32) -> Option<T> + 'a,
+) -> impl Iterator<Item = (u32, T)> + 'a {
+    listed
+        .into_iter()
+        .filter(move |(_, name)| filter.is_none_or(|filter| filter.admits(name)))
+        .filter_map(move |(pid, _)| Some((pid, open(pid)?)))
 }
 
 pub(super) fn scan(
     directories: &[PathBuf],
     processes: &mut HashMap<Instance, Process>,
+    filter: Option<&Filter>,
 ) -> Option<Vec<Instance>> {
     // SAFETY: the pseudo handle of this process needs no closing.
     let current_user = user(unsafe { GetCurrentProcess() })?;
     let mut running = Vec::new();
-    for pid in pids()? {
+    // Processes of other accounts mostly refuse to be opened.
+    let opened = open_admitted(listed()?, filter, |pid| {
         // SAFETY: takes no pointers.
-        let handle = owned(unsafe {
+        owned(unsafe {
             OpenProcess(
                 PROCESS_QUERY_LIMITED_INFORMATION | PROCESS_SYNCHRONIZE,
                 0,
                 pid,
             )
-        });
-        // Processes of other accounts mostly refuse to be opened.
-        let Some(handle) = handle else {
-            continue;
-        };
+        })
+    });
+    for (pid, handle) in opened {
         let raw = handle.as_raw_handle();
         if !executable(raw).is_some_and(|path| is_installed_in(&path, directories)) {
             continue;
@@ -239,5 +300,51 @@ pub(super) fn force(processes: &HashMap<Instance, Process>, running: &[Instance]
             // up in the next scan and is reported.
             unsafe { TerminateProcess(target.as_raw_handle(), 1) };
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn opened(filter: Option<&Filter>) -> Vec<u32> {
+        let listed = [
+            (1, "Chrome.exe"),
+            (2, "notepad.exe"),
+            (3, ""),
+            (4, "helper.exe"),
+        ]
+        .map(|(pid, name)| (pid, OsString::from(name)));
+        let mut opens = Vec::new();
+        open_admitted(listed.to_vec(), filter, |pid| {
+            opens.push(pid);
+            None::<()>
+        })
+        .for_each(drop);
+        opens
+    }
+
+    #[test]
+    fn only_installed_and_unreadable_names_are_opened() {
+        let installation = tempfile::tempdir().expect("temporary directory");
+        std::fs::write(installation.path().join("chrome.exe"), b"").expect("write program");
+        std::fs::create_dir(installation.path().join("150.0")).expect("create version folder");
+        std::fs::write(installation.path().join("150.0/helper.exe"), b"").expect("write helper");
+        let missing = installation.path().join("not-installed");
+
+        let filter = Filter::of(&[installation.path().to_path_buf(), missing]);
+
+        assert_eq!(opened(Some(&filter)), [1, 3, 4]);
+        assert_eq!(opened(None), [1, 2, 3, 4]);
+    }
+
+    #[test]
+    fn nothing_is_skipped_when_the_names_cannot_be_listed() {
+        let installation = tempfile::tempdir().expect("temporary directory");
+        // Listing a file as a directory fails.
+        let file = installation.path().join("file");
+        std::fs::write(&file, b"").expect("write file");
+
+        assert_eq!(opened(Some(&Filter::of(&[file]))), [1, 2, 3, 4]);
     }
 }

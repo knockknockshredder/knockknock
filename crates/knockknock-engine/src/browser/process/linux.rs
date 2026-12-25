@@ -15,6 +15,15 @@ pub(super) struct Process {
     parent: u32,
 }
 
+/// Listing costs little here, so no process is skipped by name.
+pub(super) struct Filter;
+
+impl Filter {
+    pub(super) fn of(_directories: &[PathBuf]) -> Self {
+        Self
+    }
+}
+
 /// The process named in a lock file.
 pub(crate) enum Holder {
     Gone,
@@ -56,6 +65,7 @@ pub(crate) fn holder(pid: i32) -> Holder {
 pub(super) fn scan(
     directories: &[PathBuf],
     processes: &mut HashMap<Instance, Process>,
+    _filter: Option<&Filter>,
 ) -> Option<Vec<Instance>> {
     let user = rustix::process::geteuid().as_raw();
     let mut running = Vec::new();
