@@ -53,6 +53,14 @@ impl SecureTreeIo for ClosedIo<'_> {
     fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
         self.io.open_dir_nofollow(path)
     }
+    fn clear_read_only(&self, node: &NodeHandle) -> Result<bool, ShredError> {
+        self.require_closed()?;
+        self.io.clear_read_only(node)
+    }
+    // Putting a mode back must happen even when the browser runs again.
+    fn restore_read_only(&self, node: &NodeHandle) -> Result<(), ShredError> {
+        self.io.restore_read_only(node)
+    }
     fn open_dir_for_check(&self, path: &Path) -> Result<DirHandle, ShredError> {
         self.io.open_dir_for_check(path)
     }
