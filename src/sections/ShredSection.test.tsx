@@ -2786,6 +2786,44 @@ describe("ShredSection deletes only what was reviewed", () => {
     }
   );
 
+  it("does not let a remounted section start a second run over a running one", async () => {
+    const run = deferred<unknown>();
+    answer({ execute_roots: () => run.promise });
+    const app = (shown: boolean) => (
+      <ShredProvider>
+        {shown && <ShredSection />}
+        <Probe />
+      </ShredProvider>
+    );
+    const view = render(app(true));
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    await openDialog();
+    await pressDelete();
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("execute_roots", expect.anything())
+    );
+
+    view.rerender(app(false));
+    view.rerender(app(true));
+    await act(async () => {
+      latest.addFiles([readyFile("C:\\b.txt")]);
+    });
+    await act(async () => {
+      trayRequest!();
+    });
+    await pressDelete();
+
+    const begun = invokeMock.mock.calls.filter(
+      ([command]) => command === "begin_shred_operation"
+    );
+    expect(begun).toHaveLength(1);
+    await act(async () => {
+      run.resolve({ run_id: "run-1", roots: [] });
+    });
+  });
+
   it("still runs the ticked cleanup after a later phase fails", async () => {
     answer(
       {

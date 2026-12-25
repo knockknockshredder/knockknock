@@ -318,7 +318,9 @@ export function ShredSection() {
     protectSystemFiles: boolean,
     cleanupRequested: boolean
   ) => {
-    if (isExecutingRef.current) return;
+    // A run started before a remount shows only in isShredding. A second one
+    // would clear its Stop.
+    if (isExecutingRef.current || isShredding) return;
     if (reviewed.roots.length === 0 && reviewed.profiles.length === 0) return;
 
     isExecutingRef.current = true;
