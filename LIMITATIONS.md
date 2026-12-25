@@ -213,7 +213,7 @@ No link-handling implementation should be treated as a reason to skip target rev
 
 ## Network Filesystems
 
-KnockKnock refuses detected network filesystems in destructive execution paths. It also refuses a volume mounted inside a selected folder, whatever the protection setting. On Windows, only volumes reported as fixed local drives are accepted as execution roots; removable, CD-ROM, and RAM disks are refused. On systems without `openat2`, a same-device bind mount created after detection is not seen.
+KnockKnock refuses detected network filesystems in destructive execution paths. It also refuses a volume mounted inside a selected folder, whatever the protection setting. On Windows, only volumes reported as fixed local drives are accepted as execution roots; removable, CD-ROM, and RAM disks are refused. On systems without `openat2`, a same-device bind mount created after detection is not seen. On Linux, shared folders of virtual machines (virtiofs, vboxsf) count as network filesystems, so a system whose own root is virtiofs is refused.
 
 Network storage can have:
 

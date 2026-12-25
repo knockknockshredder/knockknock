@@ -1177,6 +1177,12 @@ pub(crate) fn is_network_filesystem(kind: &str) -> bool {
             | "coda"
             | "ncp"
             | "ncpfs"
+            | "virtiofs"
+            | "vboxsf"
+            | "lustre"
+            | "beegfs"
+            | "gpfs"
+            | "pvfs2"
     ) || (kind.starts_with("fuse") && kind != "fuseblk")
 }
 
@@ -2319,6 +2325,12 @@ mod tests {
             "coda",
             "ncp",
             "ncpfs",
+            "virtiofs",
+            "vboxsf",
+            "lustre",
+            "beegfs",
+            "gpfs",
+            "pvfs2",
             "fuse",
             "fuse.sshfs",
         ] {
