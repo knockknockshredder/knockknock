@@ -19,7 +19,7 @@ import {
 } from "@/components/ui/alert-dialog";
 import { useShred } from "@/contexts/ShredContext";
 import { UNFINISHED_REASON_COPY } from "@/lib/outcome-copy";
-import type { UnfinishedRecordDto } from "@/types";
+import type { UnfinishedRecordDto, UnfinishedReportDto } from "@/types";
 
 /** Deletions that recovery could not finish. */
 export function UnfinishedDeletions({ disabled }: { disabled: boolean }) {
@@ -31,8 +31,17 @@ export function UnfinishedDeletions({ disabled }: { disabled: boolean }) {
   );
 
   useEffect(() => {
-    invoke<UnfinishedRecordDto[]>("unfinished_records")
-      .then((found) => setRecords(found ?? []))
+    invoke<UnfinishedReportDto>("unfinished_records")
+      .then((report) => {
+        setRecords(report?.records ?? []);
+        if (report?.removed) {
+          addLogEntry(
+            "warning",
+            `Leftover files removed after an interrupted deletion: ${report.removed}. They may be recoverable.`,
+            { retain: true }
+          );
+        }
+      })
       .catch((error) =>
         addLogEntry(
           "error",

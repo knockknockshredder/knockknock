@@ -19,11 +19,11 @@ const RECORDS: UnfinishedRecordDto[] = [
   { id: "b", path: "/data/.knockknock-02", reason: "protected_system" },
 ];
 
-function backend(records: UnfinishedRecordDto[]) {
+function backend(records: UnfinishedRecordDto[], removed = 0) {
   invokeMock.mockImplementation(async (command: string, args?: { id: string }) =>
     command === "discard_unfinished_record"
       ? records.filter((record) => record.id !== args?.id)
-      : records
+      : { removed, records }
   );
 }
 
@@ -46,6 +46,18 @@ describe("UnfinishedDeletions", () => {
       expect(invokeMock).toHaveBeenCalledWith("unfinished_records")
     );
     expect(container).toBeEmptyDOMElement();
+  });
+
+  it("logs files recovery removed without calling them overwritten", async () => {
+    backend([], 2);
+    render(<UnfinishedDeletions disabled={false} />);
+    await waitFor(() =>
+      expect(addLogEntry).toHaveBeenCalledWith(
+        "warning",
+        "Leftover files removed after an interrupted deletion: 2. They may be recoverable.",
+        { retain: true }
+      )
+    );
   });
 
   it("shows one line, and path and reason on request", async () => {
@@ -113,7 +125,7 @@ describe("UnfinishedDeletions", () => {
     const user = userEvent.setup();
     invokeMock.mockImplementation(async (command: string) => {
       if (command === "discard_unfinished_record") throw new Error("disk full");
-      return RECORDS;
+      return { removed: 0, records: RECORDS };
     });
     render(<UnfinishedDeletions disabled={false} />);
     await openDetails(user);

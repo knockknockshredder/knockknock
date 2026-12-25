@@ -51,6 +51,12 @@ export interface UnfinishedRecordDto {
   reason: UnfinishedReason;
 }
 
+export interface UnfinishedReportDto {
+  /** Files recovery removed since the last report; never "overwritten". */
+  removed: number;
+  records: UnfinishedRecordDto[];
+}
+
 export type UnfinishedReason =
   | FailureReason
   | "unavailable"
