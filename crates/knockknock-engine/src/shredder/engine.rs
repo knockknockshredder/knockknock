@@ -7,10 +7,8 @@
 
 use crate::shredder::errors::ShredError;
 use crate::shredder::traits::ProgressReporter;
-use crate::shredder::types::{
-    DeletionMethod, DeletionPolicy, PatternType, WriteCheck, WriteCheckOutcome,
-};
-use crate::shredder::verification::{create_write_checker, PrngSeed};
+use crate::shredder::types::{DeletionMethod, DeletionPolicy, PatternType, WriteCheckOutcome};
+use crate::shredder::verification::{final_write_check, PrngSeed};
 use chacha20::cipher::{StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
 use std::fs::File;
@@ -320,33 +318,17 @@ pub(crate) fn overwrite_file_with_seed(
     // Final-state write check against the last pass's stream. Both v2
     // methods end on Random, so the final pattern is the last plan entry.
     let final_pattern = *plan.last().unwrap();
-    let write_check = match policy.write_check {
-        // Off never constructs a verifier: `NotRun` is distinct from a
-        // read-backed verification that passed.
-        WriteCheck::Off => WriteCheckOutcome::NotRun,
-        mode @ (WriteCheck::Spot | WriteCheck::Full) => {
-            match create_write_checker(mode)
-                .expect("a read-backed write-check mode must provide a verifier")
-                .verify(file, &final_pattern, file_size, final_seed.as_ref(), path)
-            {
-                Ok(result) if result.passed => WriteCheckOutcome::Passed,
-                // A content mismatch is a failed write check. The overwrite
-                // itself completed, so cleanup still continues.
-                Ok(_) => {
-                    issues.push(ShredError::WriteCheckFailed {
-                        path: path.to_path_buf(),
-                    });
-                    WriteCheckOutcome::Failed
-                }
-                // Preserve an exact-read or other verifier I/O error rather
-                // than reducing it to a generic mismatch.
-                Err(error) => {
-                    issues.push(error);
-                    WriteCheckOutcome::Failed
-                }
-            }
-        }
-    };
+    // After the sync: a read that bypasses the cache sees only what reached the
+    // drive. Nothing is written in between.
+    let (write_check, issue) = final_write_check(
+        file,
+        policy.write_check,
+        &final_pattern,
+        file_size,
+        final_seed.as_ref(),
+        path,
+    );
+    issues.extend(issue);
 
     Ok(OverwriteOutcome {
         state: OverwriteState::Completed,
@@ -360,6 +342,28 @@ pub(crate) fn overwrite_file_with_seed(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// `/dev/null` takes writes and seeks but refuses `fsync`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_failed_sync_is_partial() {
+        let mut file = File::options()
+            .read(true)
+            .write(true)
+            .open("/dev/null")
+            .unwrap();
+        let outcome = overwrite_file(
+            &mut file,
+            4096,
+            crate::shredder::types::DeletionPolicy::default(),
+            &crate::shredder::progress::NoopProgressReporter,
+            Path::new("/dev/null"),
+        )
+        .unwrap();
+        assert_eq!(outcome.state, OverwriteState::Partial);
+        assert_eq!(outcome.write_check, WriteCheckOutcome::NotRun);
+        assert_eq!(outcome.issues.len(), 1);
+    }
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::progress::NoopProgressReporter;
     use crate::shredder::types::DeletionMethod;

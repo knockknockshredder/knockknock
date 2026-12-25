@@ -62,7 +62,7 @@ export const FAILURE_REASON_COPY: Record<FailureReason, string> = {
 export const WRITE_CHECK_OUTCOME_COPY: Record<WriteCheckOutcome, string> = {
   not_run: "Write check not run",
   passed: "Write check passed",
-  passed_cached: "Write check passed without bypassing the system cache",
+  passed_cached: "Write check passed from the system cache, not read from the drive",
   failed: "Write check failed",
 };
 

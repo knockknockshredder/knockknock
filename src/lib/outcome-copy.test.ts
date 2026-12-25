@@ -157,7 +157,7 @@ describe("outcome copy", () => {
     expect(WRITE_CHECK_OUTCOME_COPY).toEqual({
       not_run: "Write check not run",
       passed: "Write check passed",
-      passed_cached: "Write check passed without bypassing the system cache",
+      passed_cached: "Write check passed from the system cache, not read from the drive",
       failed: "Write check failed",
     });
   });

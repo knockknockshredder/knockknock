@@ -287,7 +287,6 @@ pub(crate) fn create_write_checker(
 /// from the drive where the system allows that. A read through the cache shows
 /// what was handed to the system, so it never counts as more than
 /// `PassedCached`.
-#[cfg_attr(not(test), allow(dead_code))] // the engine calls this from part 2B
 pub(crate) fn final_write_check(
     file: &mut File,
     write_check: WriteCheck,
