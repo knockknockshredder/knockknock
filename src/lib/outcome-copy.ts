@@ -83,7 +83,7 @@ export const FAILURE_REASON_COPY: Record<FailureReason, string> = {
 
 export const UNFINISHED_REASON_COPY: Record<UnfinishedReason, string> = {
   ...FAILURE_REASON_COPY,
-  unavailable: "Folder or drive is not available",
+  unavailable: "The recorded location could not be confirmed",
   different_item: "A different item is there now",
   old_record: "Record from an older version cannot be checked",
   damaged_journal: "Recovery journal is damaged",

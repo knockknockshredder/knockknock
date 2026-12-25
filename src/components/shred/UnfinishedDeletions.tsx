@@ -105,7 +105,7 @@ export function UnfinishedDeletions({ disabled }: { disabled: boolean }) {
             <AlertDialogContent>
               <AlertDialogHeader>
                 <AlertDialogTitle>
-                  The leftover file is not deleted.
+                  Discarding does not delete any file.
                 </AlertDialogTitle>
               </AlertDialogHeader>
               <AlertDialogFooter>

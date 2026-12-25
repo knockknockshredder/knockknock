@@ -70,7 +70,7 @@ describe("UnfinishedDeletions", () => {
     await openDetails(user);
     expect(screen.getByText("/media/usb/.knockknock-01")).toBeInTheDocument();
     expect(
-      screen.getByText("Folder or drive is not available")
+      screen.getByText("The recorded location could not be confirmed")
     ).toBeInTheDocument();
     expect(
       screen.getByText("System or other user location is protected")
@@ -88,7 +88,7 @@ describe("UnfinishedDeletions", () => {
       .focus();
     await user.keyboard("{Enter}");
     expect(
-      await screen.findByText("The leftover file is not deleted.")
+      await screen.findByText("Discarding does not delete any file.")
     ).toBeInTheDocument();
     expect(invokeMock).not.toHaveBeenCalledWith(
       "discard_unfinished_record",
