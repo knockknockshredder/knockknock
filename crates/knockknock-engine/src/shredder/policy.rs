@@ -458,9 +458,10 @@ impl ProtectedLocations {
 
     /// The protected locations of this computer.
     pub fn detect() -> Result<Self, ShredError> {
+        let home = account_home().map_err(detection_error)?;
         Self::from_paths(
-            system_paths().map_err(detection_error)?,
-            Some(account_home().map_err(detection_error)?),
+            system_paths(&home).map_err(detection_error)?,
+            Some(home),
             app_locations().map_err(detection_error)?,
             mount_points()
                 .map_err(detection_error)?
@@ -482,9 +483,9 @@ impl ProtectedLocations {
         mount_roots: Vec<PathBuf>,
     ) -> io::Result<Self> {
         Ok(Self {
-            system: with_resolved(system)?,
-            home: with_resolved(home)?,
-            app: with_resolved(app)?,
+            system: with_resolved(system, resolve_system)?,
+            home: with_resolved(home, resolve)?,
+            app: with_resolved(app, resolve)?,
             mount_roots,
             ..Self::default()
         })
@@ -492,16 +493,42 @@ impl ProtectedLocations {
 }
 
 /// Each path and, if different, the path it resolves to.
-fn with_resolved(paths: impl IntoIterator<Item = PathBuf>) -> io::Result<Vec<PathBuf>> {
+fn with_resolved(
+    paths: impl IntoIterator<Item = PathBuf>,
+    resolver: fn(&Path) -> io::Result<PathBuf>,
+) -> io::Result<Vec<PathBuf>> {
     let mut all = Vec::new();
     for path in paths {
-        let resolved = resolve(&path)?;
+        let resolved = resolver(&path)?;
         if resolved != path {
             all.push(resolved);
         }
         all.push(path);
     }
     Ok(all)
+}
+
+#[cfg(not(windows))]
+fn resolve_system(path: &Path) -> io::Result<PathBuf> {
+    resolve(path)
+}
+
+/// Another account's profile, a paging file or a volume's system folder may
+/// not be openable by this account; its reported path stays protected.
+#[cfg(windows)]
+fn resolve_system(path: &Path) -> io::Result<PathBuf> {
+    match resolve(path) {
+        Ok(resolved) => Ok(resolved),
+        Err(error) if is_unopenable(&error) => Ok(path.to_path_buf()),
+        Err(error) => Err(error),
+    }
+}
+
+#[cfg(windows)]
+fn is_unopenable(error: &io::Error) -> bool {
+    use windows_sys::Win32::Foundation::ERROR_SHARING_VIOLATION;
+    error.kind() == io::ErrorKind::PermissionDenied
+        || error.raw_os_error() == Some(ERROR_SHARING_VIOLATION as i32)
 }
 
 fn detection_error(error: io::Error) -> ShredError {
@@ -600,25 +627,99 @@ fn app_locations() -> io::Result<Vec<PathBuf>> {
 }
 
 #[cfg(unix)]
-fn system_paths() -> io::Result<Vec<PathBuf>> {
+fn system_paths(_home: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(SYSTEM_PATHS.iter().map(PathBuf::from).collect())
 }
 
+/// Names of system folders and files at the root of a Windows local drive.
 #[cfg(windows)]
-fn system_paths() -> io::Result<Vec<PathBuf>> {
+const ROOT_SYSTEM_NAMES: &[&str] = &[
+    "System Volume Information",
+    "Recovery",
+    "Boot",
+    "EFI",
+    "bootmgr",
+    "$WinREAgent",
+    "pagefile.sys",
+    "hiberfil.sys",
+    "swapfile.sys",
+];
+
+#[cfg(windows)]
+fn system_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
     use windows::Win32::UI::Shell::{
-        FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Windows,
+        FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Public,
+        FOLDERID_UserProfiles, FOLDERID_Windows,
     };
     let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
+    let windows = known_folder(&FOLDERID_Windows)?;
+    if let Some(system_drive) = windows.parent() {
+        paths.push(system_drive.join("Windows.old"));
+    }
+    paths.push(windows);
     for folder in [
-        &FOLDERID_Windows,
         &FOLDERID_ProgramFiles,
         &FOLDERID_ProgramFilesX86,
         &FOLDERID_ProgramData,
     ] {
         paths.push(known_folder(folder)?);
     }
+    let profiles = known_folder(&FOLDERID_UserProfiles)?;
+    let public = known_folder(&FOLDERID_Public)?;
+    paths.extend(account_folders(&profiles, home, &public)?);
+    for drive in local_drive_roots()? {
+        for name in ROOT_SYSTEM_NAMES {
+            paths.push(drive.join(name));
+        }
+    }
     Ok(paths)
+}
+
+/// Drive-letter roots of the drives attached to this computer.
+#[cfg(windows)]
+fn local_drive_roots() -> io::Result<Vec<PathBuf>> {
+    use std::os::windows::ffi::OsStrExt;
+    use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
+    use windows_sys::Win32::System::WindowsProgramming::{
+        DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
+    };
+    let mut roots = Vec::new();
+    for (point, _) in mount_points()? {
+        if point.parent().is_some() {
+            continue;
+        }
+        let wide: Vec<u16> = point.as_os_str().encode_wide().chain([0]).collect();
+        // SAFETY: `wide` is NUL-terminated and the call only reads the string.
+        let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
+        if matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK) {
+            roots.push(point);
+        }
+    }
+    Ok(roots)
+}
+
+/// Folders directly under `root` that belong to other accounts: this
+/// account's home, the shared folder and anything swallowing the home are
+/// left out.
+#[cfg(windows)]
+fn account_folders(root: &Path, home: &Path, excluded: &Path) -> io::Result<Vec<PathBuf>> {
+    let excluded_key = key(excluded, IGNORES_CASE);
+    let home_key = key(home, IGNORES_CASE);
+    let mut folders = Vec::new();
+    for entry in std::fs::read_dir(root)? {
+        let entry = entry?;
+        let kind = entry.file_type()?;
+        if !kind.is_dir() || kind.is_symlink() {
+            continue;
+        }
+        let path = entry.path();
+        let folded = key(&path, IGNORES_CASE);
+        if folded == excluded_key || folded == home_key || within(home, &path, IGNORES_CASE) {
+            continue;
+        }
+        folders.push(path);
+    }
+    Ok(folders)
 }
 
 #[cfg(windows)]
@@ -698,14 +799,131 @@ pub(crate) fn identity_of(path: &Path) -> io::Result<Identity> {
         FILE_FLAG_BACKUP_SEMANTICS, FILE_READ_ATTRIBUTES, FILE_SHARE_DELETE, FILE_SHARE_READ,
         FILE_SHARE_WRITE,
     };
-    let file = std::fs::OpenOptions::new()
+    let file = match std::fs::OpenOptions::new()
         .access_mode(FILE_READ_ATTRIBUTES)
         .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
         .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
-        .open(path)?;
+        .open(path)
+    {
+        Ok(file) => file,
+        Err(error) if is_unopenable(&error) => {
+            return match identity_from_parent(path) {
+                Ok(identity) => Ok(identity),
+                Err(_) => Err(error),
+            };
+        }
+        Err(error) => return Err(error),
+    };
     let identity = crate::shredder::root_execution::windows::query_identity(file.as_raw_handle())
         .map_err(|error| io::Error::other(error.to_string()))?;
     Ok((identity.mount_id(), identity.id()))
+}
+
+/// The identity of a directory entry this account may not open, read from
+/// its parent's listing. Another account's profile, a paging file and a
+/// volume's system folders are listed there without being opened.
+#[cfg(windows)]
+fn identity_from_parent(path: &Path) -> io::Result<Identity> {
+    use std::mem::{offset_of, MaybeUninit};
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::{ERROR_NO_MORE_FILES, HANDLE};
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileIdBothDirectoryInfo, FileIdBothDirectoryRestartInfo, GetFileInformationByHandle,
+        GetFileInformationByHandleEx, BY_HANDLE_FILE_INFORMATION, FILE_FLAG_BACKUP_SEMANTICS,
+        FILE_ID_BOTH_DIR_INFO, FILE_LIST_DIRECTORY, FILE_SHARE_DELETE, FILE_SHARE_READ,
+        FILE_SHARE_WRITE,
+    };
+
+    let parent = path
+        .parent()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no parent"))?;
+    let name = path
+        .file_name()
+        .ok_or_else(|| io::Error::new(io::ErrorKind::InvalidInput, "path has no name"))?
+        .to_string_lossy()
+        .to_lowercase();
+    let directory = std::fs::OpenOptions::new()
+        .access_mode(FILE_LIST_DIRECTORY)
+        .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE)
+        .custom_flags(FILE_FLAG_BACKUP_SEMANTICS)
+        .open(parent)?;
+    let handle = directory.as_raw_handle() as HANDLE;
+    let mut information = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
+    // SAFETY: `information` is writable and `handle` is open for this call.
+    if unsafe { GetFileInformationByHandle(handle, information.as_mut_ptr()) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    // SAFETY: the call succeeded and initialized the whole structure.
+    let volume = unsafe { information.assume_init() }.dwVolumeSerialNumber as u64;
+    let name_offset = offset_of!(FILE_ID_BOTH_DIR_INFO, FileName);
+    let file_id_offset = offset_of!(FILE_ID_BOTH_DIR_INFO, FileId);
+    let name_length_offset = offset_of!(FILE_ID_BOTH_DIR_INFO, FileNameLength);
+    let mut buffer = vec![0u8; 64 * 1024];
+    let mut restart = true;
+    loop {
+        // The first call restarts the listing; later calls continue it.
+        let class = if restart {
+            FileIdBothDirectoryRestartInfo
+        } else {
+            FileIdBothDirectoryInfo
+        };
+        // SAFETY: `buffer` is writable for its length and `handle` names a
+        // directory open for listing.
+        let listed = unsafe {
+            GetFileInformationByHandleEx(
+                handle,
+                class,
+                buffer.as_mut_ptr().cast(),
+                buffer.len() as u32,
+            )
+        };
+        if listed == 0 {
+            let error = io::Error::last_os_error();
+            if error.raw_os_error() == Some(ERROR_NO_MORE_FILES as i32) {
+                break;
+            }
+            return Err(error);
+        }
+        restart = false;
+        let mut offset = 0usize;
+        while offset + name_offset <= buffer.len() {
+            // SAFETY: the fields read below lie before `FileName` and are
+            // inside `buffer` as checked above.
+            let record = unsafe { buffer.as_ptr().add(offset) };
+            let next = unsafe { record.cast::<u32>().read_unaligned() } as usize;
+            let length = unsafe {
+                record
+                    .add(name_length_offset)
+                    .cast::<u32>()
+                    .read_unaligned()
+            } as usize;
+            let file_id =
+                unsafe { record.add(file_id_offset).cast::<i64>().read_unaligned() } as u64;
+            let start = offset + name_offset;
+            if length % 2 != 0 || start + length > buffer.len() {
+                return Err(io::Error::other("directory name out of bounds"));
+            }
+            let units: Vec<u16> = buffer[start..start + length]
+                .chunks_exact(2)
+                .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
+                .collect();
+            if String::from_utf16_lossy(&units).to_lowercase() == name {
+                return Ok((volume, u128::from(file_id)));
+            }
+            if next == 0 {
+                break;
+            }
+            if next > buffer.len() - offset {
+                return Err(io::Error::other("directory record offset out of bounds"));
+            }
+            offset += next;
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::NotFound,
+        "entry is not in its parent directory listing",
+    ))
 }
 
 /// Every mount point, and whether it is a network filesystem.
@@ -976,14 +1194,186 @@ mod tests {
     #[test]
     fn protects_windows_drive_paths() {
         let at = ProtectedLocations {
-            system: paths(&[r"C:\Windows", r"C:\Program Files"]),
+            system: paths(&[
+                r"C:\Windows",
+                r"C:\Program Files",
+                r"C:\Windows.old",
+                r"C:\Boot",
+                r"C:\Users\other",
+                r"C:\System Volume Information",
+            ]),
             home: vec![PathBuf::from(r"C:\Users\u")],
             ..ProtectedLocations::default()
         };
         assert_eq!(classify(r"c:\windows\x", &at), SYSTEM);
         assert_eq!(classify(r"C:\", &at), MOUNT_ROOT);
         assert_eq!(classify(r"C:\Users", &at), HOME);
-        assert_eq!(classify(r"C:\Windows.old", &at), TargetDecision::Allowed);
+        assert_eq!(classify(r"C:\Windows.old", &at), SYSTEM);
+        assert_eq!(classify(r"C:\Windows.old\Old", &at), SYSTEM);
+        assert_eq!(classify(r"C:\Windows-notes", &at), TargetDecision::Allowed);
+        assert_eq!(classify(r"D:\Windows", &at), TargetDecision::Allowed);
+        assert_eq!(classify(r"D:\Windows-notes", &at), TargetDecision::Allowed);
+        assert_eq!(classify(r"C:\Boot\x", &at), SYSTEM);
+        assert_eq!(classify(r"C:\Bootleg", &at), TargetDecision::Allowed);
+        assert_eq!(classify(r"C:\Users\other", &at), SYSTEM);
+        assert_eq!(
+            classify(r"C:\Users\u\Windows", &at),
+            TargetDecision::Allowed
+        );
+        // Windows.old is fixed on the system drive only.
+        assert_eq!(classify(r"D:\Windows.old", &at), TargetDecision::Allowed);
+        assert_eq!(
+            at.check_requested(Path::new(r"C:\Windows.old"), true),
+            Err(FailureReason::ProtectedSystem)
+        );
+        assert_eq!(
+            at.check_requested(Path::new(r"C:\Windows.old"), false),
+            Ok(())
+        );
+        assert_eq!(
+            at.check_requested(Path::new(r"D:\Windows.old"), true),
+            Ok(())
+        );
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn windows_detects_root_system_entries_and_windows_old() {
+        let at = ProtectedLocations::detect().expect("detect protected locations");
+        let windows =
+            known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows).expect("Windows folder");
+        let system_drive = windows.parent().expect("system drive").to_path_buf();
+        let drives = local_drive_roots().expect("local drives");
+        assert!(!drives.is_empty(), "the system drive is a local drive");
+        for drive in &drives {
+            for name in [
+                "System Volume Information",
+                "Recovery",
+                "Boot",
+                "EFI",
+                "bootmgr",
+                "$WinREAgent",
+                "pagefile.sys",
+                "hiberfil.sys",
+                "swapfile.sys",
+            ] {
+                let path = drive.join(name);
+                assert_eq!(classify_target(&path, &at), SYSTEM, "{}", path.display());
+                assert_eq!(
+                    at.check_requested(&path, true),
+                    Err(FailureReason::ProtectedSystem),
+                    "{} with protection on",
+                    path.display()
+                );
+                assert_eq!(
+                    at.check_requested(&path, false),
+                    Ok(()),
+                    "{} with protection off",
+                    path.display()
+                );
+            }
+            let notes = drive.join("Windows-notes");
+            assert_eq!(
+                classify_target(&notes, &at),
+                TargetDecision::Allowed,
+                "{}",
+                notes.display()
+            );
+            assert_eq!(at.check_requested(&notes, true), Ok(()));
+        }
+        let old = system_drive.join("Windows.old");
+        for path in [old.clone(), old.join("Old")] {
+            assert_eq!(classify_target(&path, &at), SYSTEM, "{}", path.display());
+            assert_eq!(
+                at.check_requested(&path, true),
+                Err(FailureReason::ProtectedSystem),
+                "{} with protection on",
+                path.display()
+            );
+            assert_eq!(at.check_requested(&path, false), Ok(()));
+        }
+        let notes = system_drive.join("Windows-notes");
+        assert_eq!(classify_target(&notes, &at), TargetDecision::Allowed);
+        assert_eq!(at.check_requested(&notes, true), Ok(()));
+        // A folder named Windows on a drive without the running system.
+        if key(&system_drive, IGNORES_CASE) == key(Path::new(r"C:\"), IGNORES_CASE) {
+            for path in [
+                PathBuf::from(r"D:\Windows"),
+                PathBuf::from(r"D:\Windows-notes"),
+            ] {
+                assert_eq!(
+                    classify_target(&path, &at),
+                    TargetDecision::Allowed,
+                    "{}",
+                    path.display()
+                );
+                assert_eq!(at.check_requested(&path, true), Ok(()));
+            }
+        }
+        let home = account_home().expect("home");
+        let mine = home.join("my-file");
+        assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
+        assert_eq!(at.check_requested(&mine, true), Ok(()));
+        assert_eq!(at.check_requested(&mine, false), Ok(()));
+        let public =
+            known_folder(&windows::Win32::UI::Shell::FOLDERID_Public).expect("Public folder");
+        assert_eq!(classify_target(&public, &at), TargetDecision::Allowed);
+        assert_eq!(at.check_requested(&public.join("shared"), true), Ok(()));
+        let profiles = known_folder(&windows::Win32::UI::Shell::FOLDERID_UserProfiles)
+            .expect("user profiles folder");
+        let others = account_folders(&profiles, &home, &public).expect("other profiles");
+        assert!(
+            !others.is_empty(),
+            "every Windows install has at least the default profile"
+        );
+        for other in others {
+            assert_eq!(classify_target(&other, &at), SYSTEM, "{}", other.display());
+            assert_eq!(
+                at.check_requested(&other, true),
+                Err(FailureReason::ProtectedSystem),
+                "{} with protection on",
+                other.display()
+            );
+            assert_eq!(at.check_requested(&other, false), Ok(()));
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn account_folders_leave_out_the_own_home_the_shared_folder_and_those_swallowing_home() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = directory.path();
+        let home = root.join("swallowing").join("home");
+        let public = root.join("Public");
+        for path in [&home, &public, &root.join("other"), &root.join("mine")] {
+            std::fs::create_dir_all(path).expect("create folder");
+        }
+        std::fs::write(root.join("desktop.ini"), b"x").expect("write file");
+        let mut found: Vec<PathBuf> = account_folders(root, &home, &public)
+            .expect("list folders")
+            .into_iter()
+            .map(|path| path.strip_prefix(root).expect("below root").to_path_buf())
+            .collect();
+        found.sort();
+        assert_eq!(found, [PathBuf::from("mine"), PathBuf::from("other")]);
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn identity_from_a_parent_listing_matches_the_open_handle() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let file = directory.path().join("entry.txt");
+        std::fs::write(&file, b"x").expect("write file");
+        assert_eq!(
+            identity_of(&file).expect("identity by handle"),
+            identity_from_parent(&file).expect("identity from listing")
+        );
+        let folder = directory.path().join("folder");
+        std::fs::create_dir(&folder).expect("create folder");
+        assert_eq!(
+            identity_of(&folder).expect("identity by handle"),
+            identity_from_parent(&folder).expect("identity from listing")
+        );
     }
 
     /// Fake identities: every listed path has its own number, and two names
