@@ -2716,6 +2716,76 @@ describe("ShredSection deletes only what was reviewed", () => {
     expect(cleanupLine()).toBe("Free-space cleanup skipped");
   });
 
+  // Opening Settings unmounts the section, so Stop reaches another instance
+  // than the one that is running the deletion.
+  it.each(["listen", "execute_roots"])(
+    "starts nothing more after Stop from a remounted section while %s is pending",
+    async (stage) => {
+      browserState.browsers = chrome();
+      const held = deferred<undefined>();
+      let holding = false;
+      let cancelled = false;
+      const hold = async () => {
+        holding = true;
+        await held.promise;
+      };
+      answer(
+        {
+          cancel_shred: async () => {
+            cancelled = true;
+          },
+          is_shred_operation_cancelled: async () => cancelled,
+          ...(stage === "execute_roots" && {
+            execute_roots: async () => {
+              await hold();
+              return { run_id: "run-1", roots: [] };
+            },
+          }),
+        },
+        { cleanup: true }
+      );
+      if (stage === "listen") {
+        listenMock.mockImplementation(async (event: string) => {
+          if (event === "shred-progress") await hold();
+          return () => {};
+        });
+      }
+      const app = (shown: boolean) => (
+        <ShredProvider>
+          {shown && <ShredSection />}
+          <Probe />
+        </ShredProvider>
+      );
+      const view = render(app(true));
+      await act(async () => {
+        await latest.loadVault("pin");
+      });
+      const user = userEvent.setup();
+      await user.click(
+        screen.getByRole("button", { name: /^Delete Selected/ })
+      );
+      await user.click(
+        await screen.findByRole("checkbox", { name: "Free-space cleanup" })
+      );
+      await pressDelete();
+      await waitFor(() => expect(holding).toBe(true));
+
+      view.rerender(app(false));
+      view.rerender(app(true));
+      await user.click(screen.getByRole("button", { name: "Stop Processing" }));
+      await waitFor(() => expect(cancelled).toBe(true));
+      await act(async () => {
+        held.resolve(undefined);
+      });
+      await waitFor(() => expect(latest.isShredding).toBe(false));
+
+      const commands = invokeMock.mock.calls.map(([command]) => command);
+      expect(commands).not.toContain("run_cleanup");
+      expect(commands).not.toContain("shred_browser_data");
+      if (stage === "listen") expect(commands).not.toContain("execute_roots");
+    }
+  );
+
   it("still runs the ticked cleanup after a later phase fails", async () => {
     answer(
       {

@@ -108,6 +108,10 @@ function cleanupLogLevel(
   return "warning";
 }
 
+// Shared by every instance: opening Settings unmounts the section while its run
+// goes on, and Stop then comes from the next instance.
+const stopRequestedRef = { current: false };
+
 export function ShredSection() {
   const {
     files,
@@ -142,7 +146,6 @@ export function ShredSection() {
   const reviewTokenRef = useRef(0);
   const unlistenRef = useRef<(() => void) | null>(null);
   const isExecutingRef = useRef(false); // guards against StrictMode double-fire
-  const stopRequestedRef = useRef(false);
   const completedCountRef = useRef(0);
 
   // PIN verification gates
