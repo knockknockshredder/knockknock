@@ -27,6 +27,31 @@ fn still_running(browser_name: &str) -> String {
     format!("Browser {browser_name} is currently running. Close it before deleting browser data.")
 }
 
+/// What a close that did not succeed means for the cleanup; `None` lets it go on.
+fn close_refusal(
+    closing: CloseResult,
+    request: &BrowserShredRequest,
+    profile_path: &Path,
+) -> Result<Option<BatchRootResult>, String> {
+    match closing {
+        CloseResult::Cancelled => Ok(Some(stopped_browser_profile_result(request))),
+        CloseResult::NotRunning | CloseResult::Closed | CloseResult::Forced => Ok(None),
+        CloseResult::StillRunning => Err(still_running(&request.browser_name)),
+        CloseResult::Unknown => {
+            // A held lock names the reason better than "unknown".
+            Err(
+                match browser::paths::browser_running_state(&request.browser_id, profile_path) {
+                    BrowserRunningStatus::Running => still_running(&request.browser_name),
+                    _ => format!(
+                        "Could not confirm that {} is closed. Browser data deletion is unavailable.",
+                        request.browser_name
+                    ),
+                },
+            )
+        }
+    }
+}
+
 /// Only a profile in the named browser's own data folders is cleaned: the close
 /// and lock checks say nothing about any other folder.
 fn is_below(profile: &Path, bases: &[PathBuf]) -> bool {
@@ -114,27 +139,14 @@ fn shred_while_closed(
 
     // 2. Safety gate: close the selected browser. There is no override — if it
     // cannot be confirmed closed, its data is not touched.
-    match close_browser(
+    let closing = close_browser(
         &request.browser_id,
         std::slice::from_ref(&profile_path),
         QUIT_WAIT,
         cancel,
-    ) {
-        CloseResult::Cancelled => return Ok(stopped_browser_profile_result(&request)),
-        CloseResult::NotRunning | CloseResult::Closed | CloseResult::Forced => {}
-        CloseResult::StillRunning => return Err(still_running(&request.browser_name)),
-        CloseResult::Unknown => {
-            // A held lock names the reason better than "unknown".
-            return Err(
-                match browser::paths::browser_running_state(&request.browser_id, &profile_path) {
-                    BrowserRunningStatus::Running => still_running(&request.browser_name),
-                    _ => format!(
-                        "Could not confirm that {} is closed. Browser data deletion is unavailable.",
-                        request.browser_name
-                    ),
-                },
-            );
-        }
+    );
+    if let Some(result) = close_refusal(closing, &request, &profile_path)? {
+        return Ok(result);
     }
 
     // 3. Collect files to shred based on selected data types. Collection
@@ -639,6 +651,19 @@ mod tests {
         lock_file_last(&mut files);
         let expected = ["p/a", "p/sub/b", "p/z", "p/.parentlock"].map(PathBuf::from);
         assert_eq!(files, expected);
+    }
+
+    #[test]
+    fn stop_during_the_close_reports_the_profile_as_not_started() {
+        let request = request(Path::new("profile"), Vec::new());
+        let result = close_refusal(CloseResult::Cancelled, &request, Path::new("profile"))
+            .expect("Stop is not an error")
+            .expect("nothing is collected");
+        assert_eq!(result.roots[0].status, RootStatus::NotStarted);
+        assert!(result.roots[0].failures.is_empty());
+
+        let closed = close_refusal(CloseResult::Closed, &request, Path::new("profile"));
+        assert!(closed.expect("no error").is_none());
     }
 
     #[test]
