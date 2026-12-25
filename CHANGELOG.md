@@ -32,6 +32,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Fixed
 
+- **Linux startup** — The app no longer exits during startup with "a webview with label `main` already exists", and no longer creates a web data folder in `~/.local/share` while starting.
 - **FAT32 and exFAT on Windows** — A mounted FAT32 volume no longer stops deletion, and a drive that cannot answer for its system folders no longer stops deletion on other drives.
 
 ## [0.6.0] — 2026-08-16
