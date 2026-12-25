@@ -60,6 +60,27 @@ pub(crate) fn mark_as_reparse_point(path: &std::path::Path) {
     assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
 }
 
+/// A temporary folder inside the crate, so it is on the disk of the checkout.
+#[cfg(test)]
+pub(crate) fn tempdir() -> tempfile::TempDir {
+    tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory")
+}
+
+/// Puts a mode back when the test ends, so its folder can be removed.
+#[cfg(all(test, unix))]
+pub(crate) struct RestoreMode {
+    pub(crate) path: std::path::PathBuf,
+    pub(crate) mode: u32,
+}
+
+#[cfg(all(test, unix))]
+impl Drop for RestoreMode {
+    fn drop(&mut self) {
+        use std::os::unix::fs::PermissionsExt;
+        let _ = std::fs::set_permissions(&self.path, std::fs::Permissions::from_mode(self.mode));
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::value_allows_disposable;

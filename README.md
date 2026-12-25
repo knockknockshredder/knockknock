@@ -63,6 +63,7 @@ This distinction matters:
 - **Files and folders** — add individual files or directory targets for deletion.
 - **Deletion methods** — Automatic (one logical overwrite pass) and Legacy 3-pass (HDD-only compatibility).
 - **Write checks** — off, spot, or full final-state read-back after the overwrite.
+- **Recycle Bin / Trash** — one checkbox deletes the current user's bin on local drives, the same way as selected files. No system "empty bin" call is used. See [LIMITATIONS.md](LIMITATIONS.md#recycle-bin-and-trash).
 - **Browser cleanup** — detects supported browser profiles, closes the selected browser and its other profiles, then deletes selected local browser data.
 - **Per-item results** — each item is processed on its own; one failure does not stop the rest, and failures stay listed with a path and reason.
 - **Review before deletion** — the confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
@@ -185,6 +186,8 @@ chmod +x KnockKnock-linux-x64.AppImage
 > The confirmation covers the targets and browser profiles shown when the dialog opens. Items added later stay in the list and are not deleted.
 
 > Symlinks are rejected as a safety measure.
+
+To include the bin, tick **Recycle Bin** or **Trash** below the target list. The box is unticked each time. Only the items listed when the confirmation opens are deleted; items added to the bin later stay.
 
 ### Browser Cleanup
 

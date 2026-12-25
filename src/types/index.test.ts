@@ -23,7 +23,7 @@ import type {
 describe("root execution contract", () => {
   it("defines exact snake-case enum unions", () => {
     expectTypeOf<TargetKind>().toEqualTypeOf<
-      "file" | "directory" | "link" | "unknown_legacy"
+      "file" | "directory" | "link" | "bin_link" | "unknown_legacy"
     >();
     expectTypeOf<TargetAvailability>().toEqualTypeOf<"ready" | "missing" | "blocked">();
     expectTypeOf<RootStatus>().toEqualTypeOf<

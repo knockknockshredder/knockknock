@@ -70,6 +70,9 @@ interface ShredState {
   isShredding: boolean;
   logEntries: LogEntry[];
   progress: ProgressState | null;
+  /** Whether the next run also deletes the bin. Never saved. */
+  includeBin: boolean;
+  setIncludeBin: (include: boolean) => void;
   vaultLoaded: boolean;
   vaultPin: string | null;
   vaultState: VaultState;
@@ -140,6 +143,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
   const [isShredding, setIsShredding] = useState(false);
   const [logEntries, setLogEntries] = useState<LogEntry[]>([]);
   const [progress, setProgress] = useState<ProgressState | null>(null);
+  const [includeBin, setIncludeBin] = useState(false);
   const [vaultLoaded, setVaultLoaded] = useState(false);
   const [vaultPin, setVaultPinState] = useState<string | null>(null);
   const [vaultState, setVaultState] = useState<VaultState>("locked");
@@ -886,6 +890,8 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         isShredding,
         logEntries,
         progress,
+        includeBin,
+        setIncludeBin,
         vaultLoaded,
         vaultPin,
         vaultState,

@@ -38,3 +38,24 @@ export function getDriveKey(path: string): string {
 export function isWindows(): boolean {
   return /Windows NT/i.test(navigator.userAgent)
 }
+
+/**
+ * Detect whether the app is running on macOS. Used for platform-specific
+ * wording in the Trash control.
+ */
+export function isMacOS(): boolean {
+  return /Macintosh|Mac OS X/i.test(navigator.userAgent)
+}
+
+/** Binary IEC formatter (KiB, MiB, GiB, TiB). */
+export function formatBytes(bytes: number): string {
+  if (bytes <= 0) return "0 B"
+  const units = ["B", "KiB", "MiB", "GiB", "TiB", "PiB"]
+  let value = bytes
+  let unitIndex = 0
+  while (value >= 1024 && unitIndex < units.length - 1) {
+    value /= 1024
+    unitIndex += 1
+  }
+  return `${value.toFixed(value >= 100 ? 0 : value >= 10 ? 1 : 2)} ${units[unitIndex]}`
+}

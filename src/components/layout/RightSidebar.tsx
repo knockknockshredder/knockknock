@@ -3,9 +3,11 @@ import { Trash } from "@phosphor-icons/react";
 import { useShred } from "@/contexts/ShredContext";
 import { FileList } from "@/components/shred/FileList";
 import { FileDropZone } from "@/components/shred/FileDropZone";
+import { TrashCheckbox } from "@/components/shred/TrashCheckbox";
 
 export function RightSidebar() {
-  const { files, clearFiles } = useShred();
+  const { files, clearFiles, includeBin, setIncludeBin, isShredding } =
+    useShred();
 
   return (
     <div className="flex flex-col h-full">
@@ -36,6 +38,13 @@ export function RightSidebar() {
         ) : (
           <FileList />
         )}
+      </div>
+      <div className="px-3 py-2 border-t border-border">
+        <TrashCheckbox
+          checked={includeBin}
+          onCheckedChange={setIncludeBin}
+          busy={isShredding}
+        />
       </div>
     </div>
   );

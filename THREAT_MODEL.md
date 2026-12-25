@@ -236,6 +236,8 @@ This is particularly important for SSDs.
 
 ## Primary Threats and Mitigations
 
+The Recycle Bin / Trash is deleted by id: the backend looks every item up again in the current user's own bins, so the frontend cannot name a path through this command, and another user's bin is not reachable through it.
+
 | Threat                                                  | Current mitigation                                                |
 | ------------------------------------------------------- | ----------------------------------------------------------------- |
 | Path points to an unsafe or protected target            | Backend path validation; protection setting on by default (running system and other accounts, not another system on another drive); protection rechecked in the deletion path; app program and data folder always refused; exact places in [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) |

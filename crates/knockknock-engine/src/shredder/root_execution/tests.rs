@@ -2639,6 +2639,33 @@ fn roots_on_one_volume_share_one_classification() {
 }
 
 #[test]
+fn a_link_root_is_classified_by_its_folder_not_by_its_target() {
+    let folder = home_child("walk-link-media");
+    let bin_link = folder.join("link");
+    let file = folder.join("file");
+    // What classifying the link's own path would report: the target's drive.
+    let io = FakeIo::new()
+        .root(bin_link.clone(), 1, link(1))
+        .media(bin_link.clone(), MediaType::Ssd)
+        .root(file.clone(), 2, regular(2))
+        .media(file.clone(), MediaType::Hdd)
+        .media(folder, MediaType::Hdd);
+    let classify = io.classifier();
+
+    let result = run_legacy(
+        request(&[(&bin_link, TargetKind::BinLink), (&file, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+        &classify,
+    );
+
+    assert!(
+        result.roots.iter().all(|root| root.root_removed),
+        "{result:?}"
+    );
+}
+
+#[test]
 fn results_say_whether_the_root_is_on_an_ssd_and_classify_each_volume_once() {
     let (io, request) = legacy_roots();
     let classify = io.classifier();

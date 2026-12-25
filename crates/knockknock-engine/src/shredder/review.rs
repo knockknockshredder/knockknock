@@ -7,6 +7,7 @@ use crate::shredder::policy::{check_target, classify_target, Protection};
 use crate::shredder::storage;
 use crate::shredder::types::{FailureReason, RecoverableReason};
 use crate::shredder::validation::{classify_path, is_network_drive, PathClassification};
+use crate::trash::BinSelection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
@@ -18,6 +19,8 @@ pub struct ReviewRequest {
     pub targets: Vec<String>,
     #[serde(default)]
     pub browsers: Vec<ReviewBrowser>,
+    #[serde(default)]
+    pub bins: Vec<BinSelection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -72,6 +75,16 @@ pub struct DeletionReview {
 }
 
 pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> DeletionReview {
+    let bin_items = crate::trash::selected_paths(&request.bins);
+    review_with(request, &bin_items, protection)
+}
+
+/// `review_deletion` with the selected bin items already looked up.
+fn review_with(
+    request: &ReviewRequest,
+    bin_items: &[PathBuf],
+    protection: &Protection,
+) -> DeletionReview {
     let mut review = DeletionReview {
         read_only: Vec::new(),
         protected: Vec::new(),
@@ -88,6 +101,14 @@ pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> Dele
     let mut record = RunRecord::new(RunId(String::new()));
     for path in &request.targets {
         review_target(path, protection, &mut review, &mut record);
+    }
+    for path in bin_items {
+        review_target(
+            &path.to_string_lossy(),
+            protection,
+            &mut review,
+            &mut record,
+        );
     }
     let mut listed = HashSet::new();
     for browser in &request.browsers {
@@ -317,6 +338,7 @@ mod tests {
         ReviewRequest {
             targets,
             browsers: Vec::new(),
+            bins: Vec::new(),
         }
     }
 
@@ -575,6 +597,36 @@ mod tests {
             review.read_only
         );
         assert!(!review.read_only.contains(&path_string(&normal)));
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&read_only, permissions).expect("restore permissions");
+    }
+
+    #[test]
+    fn bin_items_get_the_checks_that_files_get() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let guarded = temp.path().join("guarded");
+        std::fs::create_dir_all(&guarded).expect("create guarded folder");
+        let protected_item = guarded.join("protected.txt");
+        std::fs::write(&protected_item, b"keep").expect("write protected file");
+        let read_only = temp.path().join("read-only.txt");
+        std::fs::write(&read_only, b"data").expect("write read-only file");
+        let mut permissions = std::fs::metadata(&read_only)
+            .expect("read-only metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&read_only, permissions.clone()).expect("set read-only");
+
+        let review = review_with(
+            &request(Vec::new()),
+            &[protected_item.clone(), read_only.clone()],
+            &protection(vec![guarded], true),
+        );
+
+        assert_eq!(review.read_only, [path_string(&read_only)]);
+        let protected: Vec<_> = review.protected.iter().map(|item| &item.path).collect();
+        assert_eq!(protected, [&path_string(&protected_item)]);
 
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);

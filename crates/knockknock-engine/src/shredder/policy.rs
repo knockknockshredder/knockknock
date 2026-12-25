@@ -99,9 +99,9 @@ pub(crate) struct Mount {
     device: String,
     /// The directory of the filesystem that is visible at `point`.
     root: PathBuf,
-    point: PathBuf,
+    pub(crate) point: PathBuf,
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
-    filesystem: String,
+    pub(crate) filesystem: String,
 }
 
 /// Every mount point with whether it is a network filesystem and, on Linux,
@@ -980,13 +980,13 @@ fn known_folder(folder: &windows::core::GUID) -> io::Result<PathBuf> {
 
 /// The home of this account, from the account database rather than `HOME`.
 #[cfg(windows)]
-fn account_home() -> io::Result<PathBuf> {
+pub(crate) fn account_home() -> io::Result<PathBuf> {
     known_folder(&windows::Win32::UI::Shell::FOLDERID_Profile)
 }
 
 /// The home of this account, from the account database rather than `HOME`.
 #[cfg(unix)]
-fn account_home() -> io::Result<PathBuf> {
+pub(crate) fn account_home() -> io::Result<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
 
@@ -1233,7 +1233,7 @@ pub(crate) fn is_network_filesystem(kind: &str) -> bool {
 /// device the third, the root the fourth, the mount point the fifth, and the
 /// filesystem follows `-`.
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn parse_mountinfo(table: &[u8]) -> Option<Vec<Mount>> {
+pub(crate) fn parse_mountinfo(table: &[u8]) -> Option<Vec<Mount>> {
     use std::os::unix::ffi::OsStringExt;
 
     let text = |field: &[u8]| String::from_utf8(field.to_vec()).ok();

@@ -11,10 +11,12 @@ import { useShred } from "@/contexts/ShredContext";
 import { useBrowser } from "@/contexts/BrowserContext";
 import { useSettings } from "@/contexts/SettingsContext";
 import { isNextRunTarget } from "@/lib/shred-targets";
+import { binName, binReasonCopy } from "@/lib/trash-copy";
 import {
   cleanupStatusCopy,
   FAILURE_REASON_COPY,
   isStoppedPartway,
+  RECOVERABLE_REASON_COPY,
 } from "@/lib/outcome-copy";
 import { isWindows } from "@/lib/utils";
 import {
@@ -24,6 +26,7 @@ import {
 import { PinVerify } from "@/components/settings/PinVerify";
 import type {
   BatchRootResult,
+  BinSelection,
   BrowserRunningState,
   CleanupStatus,
   CleanupStepDto,
@@ -33,8 +36,10 @@ import type {
   ExecuteRootRequest,
   FailureReason,
   ProgressEvent,
+  RecoverableReason,
   RootResultDto,
   ShredStatus,
+  TrashReport,
   WriteCheck,
 } from "@/types";
 
@@ -93,12 +98,46 @@ function selectedBrowserProfiles(browsers: DetectedBrowser[]) {
   );
 }
 
+type RootClass =
+  | "failed"
+  | "stoppedPartway"
+  | "notStarted"
+  | "removed"
+  | "unconfirmed";
+
+/** What a result counts as, for files and bin items alike. */
+function classifyRoot(root: RootResultDto): RootClass {
+  if (root.status === "failed") return "failed";
+  if (isStoppedPartway(root)) return "stoppedPartway";
+  if (root.status === "not_started") return "notStarted";
+  return root.root_removed ? "removed" : "unconfirmed";
+}
+
 /** What one confirmation shows and deletes; nothing added later joins it. */
 interface ReviewSnapshot {
   roots: ExecuteRootRequest[];
   profiles: ReturnType<typeof selectedBrowserProfiles>;
   method: DeletionMethod;
   writeCheck: WriteCheck;
+  /** Undefined when the bin was not ticked. */
+  bin?: { selection: BinSelection[]; skipped: string[] };
+}
+
+function binItemCount(selection: BinSelection[]): number {
+  return selection.reduce((total, bin) => total + bin.items.length, 0);
+}
+
+/** What the confirmation and the result say the bin holds right now. */
+async function listBin(): Promise<NonNullable<ReviewSnapshot["bin"]>> {
+  const { bins } = await invoke<TrashReport>("get_trash_report");
+  return {
+    selection: bins
+      .filter((bin) => bin.items.length > 0)
+      .map(({ drive, items }) => ({ drive, items })),
+    skipped: bins.flatMap((bin) =>
+      bin.error ? [`${bin.drive} skipped: ${binReasonCopy(bin.error)}`] : []
+    ),
+  };
 }
 
 function profileKey(profile: { browser_id: string; profile_path: string }): string {
@@ -140,6 +179,8 @@ export function ShredSection() {
     applyRootResults,
     markFilesRunning,
     resetRunningFiles,
+    includeBin,
+    setIncludeBin,
   } = useShred();
 
   const { getSelectedCount, browsers } = useBrowser();
@@ -196,7 +237,12 @@ export function ShredSection() {
     const { roots } = buildExecuteRootsRequest();
     const targets = roots.map((root) => root.path);
     const profiles = selectedBrowserProfiles(browsers);
-    const reviewed = { roots, profiles, method: deletionMethod, writeCheck };
+    const reviewed: ReviewSnapshot = {
+      roots,
+      profiles,
+      method: deletionMethod,
+      writeCheck,
+    };
     const profilePathsByBrowser = new Map<string, string[]>();
     const browserNames = new Map<string, string>();
     for (const profile of profiles) {
@@ -221,8 +267,14 @@ export function ShredSection() {
     try {
       await flushSettings();
       if (token !== reviewTokenRef.current) return;
+      if (includeBin) reviewed.bin = await listBin();
+      if (token !== reviewTokenRef.current) return;
       const reviewPromise = invoke<DeletionReview>("review_deletion", {
-        request: { targets, browsers: reviewBrowsers },
+        request: {
+          targets,
+          browsers: reviewBrowsers,
+          ...(reviewed.bin && { bins: reviewed.bin.selection }),
+        },
       });
       const statesPromise: Promise<BrowserRunningState[] | null> =
         runningRequests.length === 0
@@ -262,7 +314,14 @@ export function ShredSection() {
     setReviewState(nextReviewState);
     setUnknownSelectedBrowsers(nextUnknownBrowsers);
     setDialogOpen(true);
-  }, [browsers, buildExecuteRootsRequest, deletionMethod, flushSettings, writeCheck]);
+  }, [
+    browsers,
+    buildExecuteRootsRequest,
+    deletionMethod,
+    flushSettings,
+    includeBin,
+    writeCheck,
+  ]);
 
   // A PIN prompt stays open while the list changes, so what runs after it
   // must be the function of the latest render, not of the click.
@@ -278,7 +337,11 @@ export function ShredSection() {
     const unlistenPromise = listen("quick-shred-request", () => {
       // Nothing to shred — notify instead of opening an empty dialog.
       // The window was already shown and focused by the tray action.
-      if (pendingFiles.length === 0 && selectedProfileCount === 0) {
+      if (
+        pendingFiles.length === 0 &&
+        selectedProfileCount === 0 &&
+        !includeBin
+      ) {
         invoke("send_notification", {
           title: "KnockKnock",
           body: "No targets selected",
@@ -295,7 +358,7 @@ export function ShredSection() {
     return () => {
       unlistenPromise.then((fn) => fn());
     };
-  }, [pinNeeded, pendingFiles.length, selectedProfileCount]);
+  }, [pinNeeded, pendingFiles.length, selectedProfileCount, includeBin]);
 
   // Cleanup progress listener on unmount
   useEffect(() => {
@@ -334,7 +397,13 @@ export function ShredSection() {
     // A run started before a remount shows only in isShredding. A second one
     // would clear its Stop.
     if (isExecutingRef.current || isShredding) return;
-    if (reviewed.roots.length === 0 && reviewed.profiles.length === 0) return;
+    if (
+      reviewed.roots.length === 0 &&
+      reviewed.profiles.length === 0 &&
+      !reviewed.bin
+    ) {
+      return;
+    }
 
     isExecutingRef.current = true;
     stopRequestedRef.current = false;
@@ -440,6 +509,7 @@ export function ShredSection() {
       browserProfilesCancelled: 0,
       hasWriteCheckFailure: false,
       savedListFailed: false,
+      binSkipped: false,
       stopped: false,
     };
 
@@ -449,13 +519,7 @@ export function ShredSection() {
     };
 
     const recordRootOutcome = (report: BatchRootResult) => {
-      for (const root of report.roots) {
-        if (root.status === "failed") outcome.failed += 1;
-        else if (isStoppedPartway(root)) outcome.stoppedPartway += 1;
-        else if (root.status === "not_started") outcome.notStarted += 1;
-        else if (root.root_removed) outcome.removed += 1;
-        else outcome.unconfirmed += 1;
-      }
+      for (const root of report.roots) outcome[classifyRoot(root)] += 1;
       outcome.hasWriteCheckFailure ||= report.roots.some(isWriteCheckFailure);
     };
 
@@ -472,6 +536,56 @@ export function ShredSection() {
 
     let unlisten: (() => void) | null = null;
     const runIds: string[] = [];
+    let binSummary = "";
+
+    // Bin items have no rows of their own, so the log names every failure.
+    const recordBinOutcome = (report: BatchRootResult) => {
+      const count = {
+        overwritten: 0,
+        recoverable: 0,
+        failed: 0,
+        notStarted: 0,
+        stopped: 0,
+        links: 0,
+      };
+      const reasons = new Map<RecoverableReason, number>();
+      for (const root of report.roots) {
+        const outcomeClass = classifyRoot(root);
+        if (outcomeClass === "stoppedPartway") count.stopped += 1;
+        else if (outcomeClass === "notStarted") count.notStarted += 1;
+        // An item still in the bin is a failure, whatever its status says.
+        else if (outcomeClass !== "removed") count.failed += 1;
+        // A link holds no data, so none of it was overwritten.
+        else if (root.kind === "bin_link") count.links += 1;
+        else if (root.status === "may_be_recoverable") count.recoverable += 1;
+        else count.overwritten += 1;
+        for (const failure of root.failures) {
+          addLogEntry(
+            "error",
+            `${binName()}: ${failure.path}: ${FAILURE_REASON_COPY[failure.reason]}`
+          );
+        }
+        for (const { reason, count } of root.recoverable_reasons) {
+          reasons.set(reason, (reasons.get(reason) ?? 0) + count);
+        }
+      }
+      for (const [reason, items] of reasons) {
+        addLogEntry(
+          "warning",
+          `${binName()}: ${RECOVERABLE_REASON_COPY[reason]} (${items})`,
+          { retain: true }
+        );
+      }
+      outcome.failed += count.failed;
+      outcome.notStarted += count.notStarted;
+      outcome.stoppedPartway += count.stopped;
+      outcome.hasWriteCheckFailure ||= report.roots.some(isWriteCheckFailure);
+      binSummary = `${binName()}: ${count.overwritten} overwritten, ${count.recoverable} deleted but may be recoverable, ${count.failed} failed, ${count.notStarted} not started`;
+      if (count.stopped > 0) binSummary += `, ${count.stopped} stopped`;
+      if (count.links > 0) {
+        binSummary += `, ${count.links} link${count.links === 1 ? "" : "s"} removed`;
+      }
+    };
 
     try {
       // Reset completed count before listening.
@@ -518,7 +632,8 @@ export function ShredSection() {
         // of the current pass over the total pass count, guarded and clamped.
         setProgress({
           current: completedCountRef.current,
-          total: reviewed.roots.length,
+          total:
+            reviewed.roots.length + binItemCount(reviewed.bin?.selection ?? []),
           percent: computeProgressPercent(
             current_pass,
             total_passes,
@@ -553,6 +668,8 @@ export function ShredSection() {
         `Processing ${request.roots.length - folders} file(s), ${folders} folder(s), and ${selectedProfiles.length} browser profile(s)...`
       );
       let canStartNextPhase = !stopRequestedRef.current;
+      // What was confirmed: the box can untick itself while the dialog is open.
+      const bin = reviewed.bin;
 
       if (request.roots.length > 0 && canStartNextPhase) {
         markFilesRunning(request.roots.map((root) => root.target_id));
@@ -582,6 +699,41 @@ export function ShredSection() {
         // The backend token is authoritative between destructive phases. Check
         // after persistence has applied the root results, immediately before
         // browser cleanup can begin, even when Stop is already known locally.
+        canStartNextPhase = await shouldStartNextPhase();
+      }
+
+      if (bin) {
+        for (const line of bin.skipped) {
+          outcome.binSkipped = true;
+          addLogEntry("warning", `${binName()}: ${line}`, { retain: true });
+        }
+      }
+
+      const binItems = binItemCount(bin?.selection ?? []);
+      if (bin && binItems > 0 && !canStartNextPhase) {
+        outcome.notStarted += binItems;
+        binSummary = `${binName()}: ${binItems} not started`;
+      } else if (bin && binItems > 0) {
+        addLogEntry(
+          "command",
+          `Processing ${binItems} item(s) in the ${binName()}...`
+        );
+        try {
+          const report = await invoke<BatchRootResult>("shred_trash", {
+            bins: bin.selection,
+            method: reviewed.method,
+            writeCheck: reviewed.writeCheck,
+            logObfuscation,
+            protectSystemFiles,
+          });
+          if (report.run_id) runIds.push(report.run_id);
+          recordBinOutcome(report);
+        } catch (err) {
+          // How far it got is unknown, so none counts as untouched.
+          outcome.failed += binItems;
+          binSummary = `${binName()}: ${binItems} failed`;
+          addLogEntry("error", `Failed to delete the ${binName()}: ${String(err)}`);
+        }
         canStartNextPhase = await shouldStartNextPhase();
       }
 
@@ -656,7 +808,14 @@ export function ShredSection() {
       const writeCheckSummary = outcome.hasWriteCheckFailure
         ? "; requested write check did not pass"
         : "";
-      const summary = `${rootSummary}${browserSummary}${writeCheckSummary}`;
+      // A run of the bin alone has no files to count.
+      const targetSummary = [
+        (reviewed.roots.length > 0 || !binSummary) && rootSummary,
+        binSummary,
+      ]
+        .filter(Boolean)
+        .join("; ");
+      const summary = `${targetSummary}${browserSummary}${writeCheckSummary}`;
       const hasFailures =
         outcome.failed > 0 ||
         outcome.unconfirmed > 0 ||
@@ -667,7 +826,9 @@ export function ShredSection() {
         outcome.stoppedPartway > 0 ||
         outcome.browserProfilesCancelled > 0;
       const hasWarnings =
-        outcome.hasWriteCheckFailure || outcome.savedListFailed;
+        outcome.hasWriteCheckFailure ||
+        outcome.savedListFailed ||
+        outcome.binSkipped;
       const cleanSuccess = !hasFailures && !wasStopped && !hasWarnings;
 
       if (wasStopped) {
@@ -743,6 +904,8 @@ export function ShredSection() {
         }
       }
       resetRunningFiles();
+      // Every run of the bin is ticked anew.
+      if (reviewed.bin) setIncludeBin(false);
       setProgress(null);
       setIsShredding(false);
       isExecutingRef.current = false;
@@ -783,6 +946,7 @@ export function ShredSection() {
           fileCount={pendingFileCount}
           folderCount={pendingFolderCount}
           profileCount={selectedProfileCount}
+          bin={includeBin ? binName() : undefined}
           isShredding={isShredding}
           onClick={handleShredClick}
           onCancel={handleCancel}
@@ -814,6 +978,13 @@ export function ShredSection() {
           snapshot?.roots.filter((root) => root.kind === "directory").length ?? 0
         }
         profileCount={snapshot?.profiles.length ?? 0}
+        bin={
+          snapshot?.bin && {
+            name: binName(),
+            count: binItemCount(snapshot.bin.selection),
+            skipped: snapshot.bin.skipped,
+          }
+        }
         reviewState={reviewState}
         unknownSelectedBrowsers={unknownSelectedBrowsers}
         cleanupSelected={freeSpaceCleanup}

@@ -10,8 +10,9 @@ use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::{Path, PathBuf};
 use windows_sys::Win32::Foundation::{
-    BOOL, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, TRUE, WAIT_TIMEOUT,
+    LocalFree, BOOL, FILETIME, HANDLE, HWND, INVALID_HANDLE_VALUE, LPARAM, TRUE, WAIT_TIMEOUT,
 };
+use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
 use windows_sys::Win32::Security::{
     EqualSid, GetTokenInformation, TokenUser, TOKEN_QUERY, TOKEN_USER,
 };
@@ -113,6 +114,31 @@ fn user(process: HANDLE) -> Option<Vec<u64>> {
         )
     };
     (read != 0 && !buffer.is_empty()).then_some(buffer)
+}
+
+/// The current user's SID as text, as the Recycle Bin names its folders.
+pub(crate) fn current_user_sid() -> Option<String> {
+    // SAFETY: the pseudo handle of the current process is always valid.
+    let buffer = user(unsafe { GetCurrentProcess() })?;
+    // SAFETY: `user` returns a buffer that starts with a `TOKEN_USER` whose
+    // SID points into it.
+    let sid = unsafe { (*buffer.as_ptr().cast::<TOKEN_USER>()).User.Sid };
+    let mut text: *mut u16 = std::ptr::null_mut();
+    // SAFETY: `sid` is valid while `buffer` lives; `text` receives an
+    // allocated NUL-terminated string.
+    if unsafe { ConvertSidToStringSidW(sid, &mut text) } == 0 {
+        return None;
+    }
+    let mut length = 0;
+    // SAFETY: the string is NUL-terminated.
+    while unsafe { *text.add(length) } != 0 {
+        length += 1;
+    }
+    // SAFETY: the first `length` units are initialized.
+    let name = String::from_utf16_lossy(unsafe { std::slice::from_raw_parts(text, length) });
+    // SAFETY: the string was allocated by the call above and is freed once.
+    unsafe { LocalFree(text.cast()) };
+    Some(name)
 }
 
 fn same_user(first: &[u64], second: &[u64]) -> bool {

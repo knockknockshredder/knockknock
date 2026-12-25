@@ -25,6 +25,8 @@ mod os;
 #[path = "process/windows.rs"]
 mod os;
 
+#[cfg(windows)]
+pub(crate) use os::current_user_sid;
 #[cfg(unix)]
 pub(crate) use os::{holder, Holder};
 
