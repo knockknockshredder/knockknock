@@ -5,7 +5,7 @@ use super::*;
 use crate::shredder::policy::ProtectedLocations;
 use crate::shredder::root_execution::types::RootStatus;
 use crate::shredder::types::{FailureReason, FileOutcome, RecoverableReason, ShredResult};
-use crate::test_support::require_disposable;
+use crate::test_support::{require_disposable, tempdir};
 use std::fs;
 
 const SID: &str = "S-1-5-21-own";
@@ -18,7 +18,7 @@ struct Fixture {
 impl Fixture {
     fn new() -> Self {
         require_disposable();
-        let temp = tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory");
+        let temp = tempdir();
         let bin = temp.path().join("$Recycle.Bin").join(SID);
         fs::create_dir_all(&bin).unwrap();
         fs::write(bin.join("desktop.ini"), b"[.ShellClassInfo]").unwrap();
@@ -233,7 +233,8 @@ fn the_real_bin_loses_only_the_item_the_test_put_there() {
         &CancellationToken::new(),
         &JournalStore::at(journal.path().join("journal.json")),
     )
-    .unwrap();
+    .unwrap()
+    .0;
 
     assert_ne!(result.roots[0].status, RootStatus::Failed, "{result:?}");
     assert!(!content.exists());

@@ -46,6 +46,14 @@ pub async fn execute_roots(
     .await
 }
 
+pub(crate) fn obfuscation_mode(setting: &str) -> LogObfuscation {
+    match setting {
+        "numbered" => LogObfuscation::Numbered,
+        "partial_mask" => LogObfuscation::PartialMask,
+        _ => LogObfuscation::None,
+    }
+}
+
 /// What every confirmed run shares: its Stop, its progress, its crash record,
 /// the protection it was confirmed with and its free-space cleanup record.
 pub(crate) async fn run_confirmed(
@@ -65,11 +73,7 @@ pub(crate) async fn run_confirmed(
         "No active shred operation; call begin_shred_operation before executing roots.".to_string()
     })?;
 
-    let obfuscation = match log_obfuscation.as_str() {
-        "numbered" => LogObfuscation::Numbered,
-        "partial_mask" => LogObfuscation::PartialMask,
-        _ => LogObfuscation::None,
-    };
+    let obfuscation = obfuscation_mode(&log_obfuscation);
     let progress: Arc<dyn ProgressReporter> =
         Arc::new(TauriProgressReporter::new(app, obfuscation));
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;

@@ -198,7 +198,9 @@ Firefox discovery currently supports conventional default profile roots only. Pa
 * Only the current user's bins on local drives and volumes are listed. Network locations and other users' bins are left out.
 * A bin that cannot be read is skipped and named. macOS may refuse access to the Trash without Full Disk Access.
 * An item restored, removed or replaced after the confirmation is reported as failed. An item whose name is not valid Unicode cannot be deleted and is reported as failed.
-* Results name an item as it is stored in the bin, which on Windows is not its original name.
+* On Windows, results show an item's original name and place where its record can be read. The confirmation, and results everywhere else, name it as it is stored in the bin.
+* A bin's size may be too low when a folder in it cannot be read.
+* If KnockKnock is killed right after the last item went, `.DS_Store` or `directorysizes` can stay in a bin that is shown as empty.
 * On macOS, `.DS_Store` in a Trash folder can hold original names, including those of deleted items. It is deleted only once nothing else is left in that folder.
 * A record left without its content counts as an item.
 * Other places can still hold the names or copies of items that were in the bin, such as thumbnail caches, search indexes and recent lists.
