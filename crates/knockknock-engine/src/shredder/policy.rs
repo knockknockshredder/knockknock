@@ -46,6 +46,24 @@ const SYSTEM_PATHS: &[&str] = &[
     "/var",
 ];
 
+/// The running Linux system: root's account, runtime state, packages and
+/// swap files.
+#[cfg(any(target_os = "linux", test))]
+const LINUX_SYSTEM_PATHS: &[&str] = &[
+    "/root",
+    "/run",
+    "/nix",
+    "/gnu",
+    "/snap",
+    "/ostree",
+    "/sysroot",
+    "/efi",
+    "/lib32",
+    "/libx32",
+    "/swapfile",
+    "/swap.img",
+];
+
 /// What must not be deleted on this computer.
 #[derive(Debug, Default)]
 pub struct ProtectedLocations {
@@ -105,6 +123,9 @@ pub(crate) type Identity = (u64, u128);
 pub(crate) struct Marks {
     app: bool,
     mount_root: bool,
+    /// A volume mounted under the removable-media folder: its content is
+    /// the user's, not part of the system above it.
+    media: bool,
     home: bool,
     above_home: bool,
     system: bool,
@@ -121,12 +142,20 @@ impl Place {
     /// The place inside a directory with these marks.
     fn inside(self, marks: Marks) -> Self {
         // The home may itself lie under a system prefix. A home that is, or
-        // contains, a system directory exempts nothing.
-        let leaves_system = marks.home && !marks.system && !marks.above_system;
+        // contains, a system directory exempts nothing. A removable volume
+        // mounted under a system folder is a place of its own.
+        let leaves_system = (marks.home || marks.media) && !marks.system && !marks.above_system;
         Self {
             in_system: !leaves_system && (self.in_system || marks.system),
         }
     }
+}
+
+/// Removable volumes are mounted below this folder; their content stays the
+/// user's and only the mount point itself is protected.
+fn is_media_mount(point: &Path) -> bool {
+    let folder = Path::new("/run/media");
+    within(point, folder, IGNORES_CASE) && key(point, IGNORES_CASE) != key(folder, IGNORES_CASE)
 }
 
 /// The rules that refuse a path, strongest first.
@@ -213,8 +242,19 @@ impl ProtectedLocations {
         }
         self.system
             .iter()
-            .any(|system| within(path, system, fold) || within(system, path, fold))
+            .any(|system| {
+                (within(path, system, fold) && !self.inside_media_mount(path, fold))
+                    || within(system, path, fold)
+            })
             .then_some(Rule::System)
+    }
+
+    /// Whether `path` lies inside a removable volume mounted below one of the
+    /// media folders: the protected folder above it does not apply there.
+    fn inside_media_mount(&self, path: &Path, fold: bool) -> bool {
+        self.mount_roots
+            .iter()
+            .any(|root| is_media_mount(root) && within(path, root, fold))
     }
 
     /// Where `path` lies inside its filesystem. Bind mounts and second mounts
@@ -296,6 +336,9 @@ impl ProtectedLocations {
             // A network filesystem is not asked, since it may never answer.
             if !network_mounts.contains(path) {
                 let _ = mark(path, |marks| marks.mount_root = true);
+                if is_media_mount(path) {
+                    let _ = mark(path, |marks| marks.media = true);
+                }
             }
         }
         self.identities = identities;
@@ -314,11 +357,12 @@ impl ProtectedLocations {
             .filter_map(|home| self.position(home))
             .collect();
         // A filesystem mounted inside a protected folder is part of it, unless
-        // the home is on it or above it.
+        // the home is on it or above it or it is a removable volume.
         let mounted_inside = |folders: &[PathBuf]| -> Vec<PathBuf> {
             self.mounts
                 .iter()
                 .map(|mount| &mount.point)
+                .filter(|point| !is_media_mount(point))
                 .filter(|point| {
                     folders
                         .iter()
@@ -658,9 +702,82 @@ fn app_locations() -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, not(target_os = "linux")))]
 fn system_paths(_home: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(SYSTEM_PATHS.iter().map(PathBuf::from).collect())
+}
+
+#[cfg(target_os = "linux")]
+fn system_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
+    paths.extend(linux_system_paths(account_database_homes()?, home));
+    Ok(paths)
+}
+
+/// The Linux system folders and the homes of the other accounts.
+#[cfg(any(target_os = "linux", test))]
+fn linux_system_paths(accounts: Vec<PathBuf>, home: &Path) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = LINUX_SYSTEM_PATHS.iter().map(PathBuf::from).collect();
+    paths.extend(other_homes(home, accounts));
+    paths
+}
+
+/// The homes of the other accounts: relative paths, `/`, this account's own
+/// home and any path that swallows it are left out.
+#[cfg(any(target_os = "linux", test))]
+fn other_homes(home: &Path, accounts: impl IntoIterator<Item = PathBuf>) -> Vec<PathBuf> {
+    let mut homes: Vec<PathBuf> = Vec::new();
+    for account in accounts {
+        if !account.has_root() || within(home, &account, IGNORES_CASE) {
+            continue;
+        }
+        if !homes
+            .iter()
+            .any(|known| key(known, IGNORES_CASE) == key(&account, IGNORES_CASE))
+        {
+            homes.push(account);
+        }
+    }
+    homes
+}
+
+/// Every home in the Linux account database, before filtering.
+#[cfg(target_os = "linux")]
+fn account_database_homes() -> io::Result<Vec<PathBuf>> {
+    use std::ffi::{CStr, OsStr};
+    use std::os::unix::ffi::OsStrExt;
+    use std::sync::Mutex;
+
+    // The account database stream is process-wide state.
+    static ACCOUNTS: Mutex<()> = Mutex::new(());
+    let _guard = ACCOUNTS
+        .lock()
+        .unwrap_or_else(|poisoned| poisoned.into_inner());
+    let mut homes = Vec::new();
+    // SAFETY: the account database stream is held under the lock.
+    unsafe { libc::setpwent() };
+    let result = loop {
+        // SAFETY: errno is thread-local; zero lets the call report an error.
+        unsafe { *libc::__errno_location() = 0 };
+        // SAFETY: setpwent opened the stream and the lock excludes other threads.
+        let entry = unsafe { libc::getpwent() };
+        if entry.is_null() {
+            // SAFETY: errno is thread-local.
+            let code = unsafe { *libc::__errno_location() };
+            break if code == 0 {
+                Ok(homes)
+            } else {
+                Err(io::Error::from_raw_os_error(code))
+            };
+        }
+        // SAFETY: a non-null entry points to a static record whose strings
+        // stay valid until the next call; the path is copied right away.
+        let directory = unsafe { CStr::from_ptr((*entry).pw_dir) };
+        homes.push(PathBuf::from(OsStr::from_bytes(directory.to_bytes())));
+    };
+    // SAFETY: closes the stream opened by `setpwent`.
+    unsafe { libc::endpwent() };
+    result
 }
 
 /// Names of system folders and files at the root of a Windows local drive.
@@ -1845,6 +1962,137 @@ mod tests {
         );
     }
 
+    #[test]
+    fn other_account_homes_leave_out_the_root_this_home_and_homes_swallowing_it() {
+        let home = Path::new("/home/u");
+        let found: Vec<PathBuf> = other_homes(
+            home,
+            [
+                "/",
+                "/home",
+                "/home/u",
+                "/home/u2",
+                "/root",
+                "/home/other",
+                "/home/other",
+                "relative/home",
+            ]
+            .iter()
+            .map(PathBuf::from),
+        );
+        assert_eq!(found, paths(&["/home/u2", "/root", "/home/other"]));
+
+        let at = ProtectedLocations::from_paths(
+            linux_system_paths(
+                paths(&["/", "/home", "/home/u", "/home/other", "/root"]),
+                home,
+            ),
+            Some(home.to_path_buf()),
+            Vec::new(),
+            Vec::new(),
+        )
+        .expect("record the locations");
+        for path in LINUX_SYSTEM_PATHS
+            .iter()
+            .chain(["/home/other", "/root"].iter())
+        {
+            assert_eq!(classify(path, &at), SYSTEM, "{path}");
+            assert_eq!(
+                at.check_requested(Path::new(path), true),
+                Err(FailureReason::ProtectedSystem),
+                "{path} with protection on"
+            );
+            assert_eq!(
+                at.check_requested(Path::new(path), false),
+                Ok(()),
+                "{path} with protection off"
+            );
+        }
+        for path in [
+            "/runtime",
+            "/root-notes",
+            "/run-notes",
+            "/swapfile-notes",
+            "/swap.img-notes",
+            "/home/other-notes",
+            "/home/third",
+            "/home/user",
+        ] {
+            assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
+            assert_eq!(at.check_requested(Path::new(path), true), Ok(()), "{path}");
+        }
+        let mine = home.join("my-file");
+        assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
+        assert_eq!(at.check_requested(&mine, true), Ok(()));
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn linux_detects_the_system_locations_and_other_accounts_homes() {
+        let at = ProtectedLocations::detect().expect("detect protected locations");
+        let home = account_home().expect("home");
+        for path in LINUX_SYSTEM_PATHS {
+            let path = Path::new(path);
+            assert!(
+                matches!(classify_target(path, &at), TargetDecision::Protected(_)),
+                "{}",
+                path.display()
+            );
+            assert!(
+                at.check_requested(path, true).is_err(),
+                "{} with protection on",
+                path.display()
+            );
+            assert_eq!(
+                at.check_requested(path, false),
+                Ok(()),
+                "{} with protection off",
+                path.display()
+            );
+            let near = PathBuf::from(format!("{}-notes", path.display()));
+            assert_eq!(
+                classify_target(&near, &at),
+                TargetDecision::Allowed,
+                "{}",
+                near.display()
+            );
+            assert_eq!(at.check_requested(&near, true), Ok(()));
+        }
+        let inside_run = Path::new("/run/knockknock-probe");
+        assert_eq!(classify_target(inside_run, &at), SYSTEM);
+        assert_eq!(
+            at.check_requested(inside_run, true),
+            Err(FailureReason::ProtectedSystem)
+        );
+        let mine = home.join("my-file");
+        assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
+        assert_eq!(at.check_requested(&mine, true), Ok(()));
+
+        let others = other_homes(&home, account_database_homes().expect("account database"));
+        assert!(
+            !others.is_empty(),
+            "the account database has other accounts"
+        );
+        for other in others {
+            assert!(
+                matches!(classify_target(&other, &at), TargetDecision::Protected(_)),
+                "{}",
+                other.display()
+            );
+            assert!(
+                at.check_requested(&other, true).is_err(),
+                "{} with protection on",
+                other.display()
+            );
+            assert_eq!(
+                at.check_requested(&other, false),
+                Ok(()),
+                "{} with protection off",
+                other.display()
+            );
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn reads_escaped_mount_points_and_refuses_a_broken_table() {
@@ -1860,5 +2108,98 @@ mod tests {
             }])
         );
         assert_eq!(parse_mountinfo(b"36 35 98:0 / /mnt rw\n"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_volume_mounted_below_a_media_folder_keeps_its_content() {
+        let mounts = vec![
+            mount("8:1", "/", "/"),
+            mount("0:45", "/", "/run"),
+            mount("8:17", "/", "/run/media/u/usb"),
+        ];
+        let mount_roots: Vec<PathBuf> = mounts.iter().map(|mount| mount.point.clone()).collect();
+        let files: &[(&str, u128)] = &[
+            ("/", 1),
+            ("/run", 2),
+            ("/run/media", 3),
+            ("/run/media/u", 4),
+            ("/run/media/u/usb", 5),
+            ("/run/media/u/usb/movie", 6),
+            ("/run/systemd", 7),
+        ];
+        let at = ProtectedLocations {
+            system: paths(&["/run"]),
+            mount_roots,
+            home: vec![PathBuf::from("/home/u")],
+            ..ProtectedLocations::default()
+        }
+        .record(mounts, &[], &identities(files))
+        .expect("record fake mounts");
+
+        // The mount point of the disk stays protected; its content does not.
+        let path = "/run/media/u/usb";
+        assert_eq!(classify(path, &at), MOUNT_ROOT, "{path}");
+        assert_eq!(
+            at.check_requested(Path::new(path), true),
+            Err(FailureReason::ProtectedMountRoot),
+            "{path} with protection on"
+        );
+        assert_eq!(at.check_requested(Path::new(path), false), Ok(()));
+        let path = "/run/media/u/usb/movie";
+        assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
+        assert_eq!(
+            at.check_requested(Path::new(path), true),
+            Ok(()),
+            "{path} with protection on"
+        );
+        // The media folder itself and what is on its filesystem stay protected.
+        for path in ["/run/systemd", "/run/media", "/run/media/u"] {
+            assert_eq!(classify(path, &at), SYSTEM, "{path}");
+            assert_eq!(
+                at.check_requested(Path::new(path), true),
+                Err(FailureReason::ProtectedSystem),
+                "{path} with protection on"
+            );
+            assert_eq!(
+                at.check_requested(Path::new(path), false),
+                Ok(()),
+                "{path} with protection off"
+            );
+        }
+        let near = "/run-notes";
+        assert_eq!(classify(near, &at), TargetDecision::Allowed, "{near}");
+        assert_eq!(at.check_requested(Path::new(near), true), Ok(()));
+
+        // Entering the disk leaves the system folder by identity too.
+        let usb = at
+            .enter(&[(1, 1), (1, 2), (1, 3), (1, 4), (1, 5)])
+            .expect("enter the disk");
+        assert!(!usb.in_system);
+        assert!(at
+            .check_item(
+                usb,
+                (1, 6),
+                Path::new("/run/media/u/usb/movie"),
+                false,
+                true
+            )
+            .is_ok());
+        let run = at.enter(&[(1, 1), (1, 2)]).expect("enter /run");
+        assert!(run.in_system);
+        assert_eq!(
+            at.check_item(run, (1, 7), Path::new("/run/systemd"), false, true),
+            Err(FailureReason::ProtectedSystem)
+        );
+        let parent = at
+            .enter(&[(1, 1), (1, 2), (1, 3), (1, 4)])
+            .expect("parent of the disk");
+        assert_eq!(
+            at.check_item(parent, (1, 5), Path::new("/run/media/u/usb"), false, true),
+            Err(FailureReason::ProtectedMountRoot)
+        );
+        assert!(at
+            .check_item(parent, (1, 5), Path::new("/run/media/u/usb"), false, false)
+            .is_ok());
     }
 }
