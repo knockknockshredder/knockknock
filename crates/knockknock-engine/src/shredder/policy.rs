@@ -196,6 +196,16 @@ fn enforce(rule: Option<Rule>, protect_system_files: bool) -> Result<(), Failure
     }
 }
 
+/// What an item is to the selection.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Role {
+    /// A selected root; `mount_crossing` marks a target on another volume than
+    /// its containing directory.
+    Root { mount_crossing: bool },
+    /// An entry met inside the selection.
+    Child,
+}
+
 /// Windows and macOS filesystems usually ignore case.
 const IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
@@ -422,6 +432,7 @@ impl ProtectedLocations {
     /// One item about to be deleted or entered: the identity and the reported
     /// path of its open handle. `fold_case` marks a volume without stable
     /// identifiers. Returns the place inside it.
+    #[cfg(test)]
     pub(crate) fn check_item(
         &self,
         place: Place,
@@ -436,7 +447,33 @@ impl ProtectedLocations {
             reported,
             fold_case,
             protect_system_files,
-            false,
+            Role::Root {
+                mount_crossing: false,
+            },
+        )
+        .map(|(place, _)| place)
+    }
+
+    /// A selected root. `mount_crossing` marks a target on another volume
+    /// than its containing directory. Ok says whether the root itself must
+    /// stay: a mount root the setting allows keeps its entry while its
+    /// contents are deleted.
+    pub(crate) fn check_root(
+        &self,
+        place: Place,
+        identity: Identity,
+        reported: &Path,
+        fold_case: bool,
+        protect_system_files: bool,
+        mount_crossing: bool,
+    ) -> Result<(Place, bool), FailureReason> {
+        self.check_item_with(
+            place,
+            identity,
+            reported,
+            fold_case,
+            protect_system_files,
+            Role::Root { mount_crossing },
         )
     }
 
@@ -456,8 +493,9 @@ impl ProtectedLocations {
             reported,
             fold_case,
             protect_system_files,
-            true,
+            Role::Child,
         )
+        .map(|(place, _)| place)
     }
 
     fn check_item_with(
@@ -467,8 +505,14 @@ impl ProtectedLocations {
         reported: &Path,
         fold_case: bool,
         protect_system_files: bool,
-        inside: bool,
-    ) -> Result<Place, FailureReason> {
+        role: Role,
+    ) -> Result<(Place, bool), FailureReason> {
+        let mount_crossing = matches!(
+            role,
+            Role::Root {
+                mount_crossing: true
+            }
+        );
         let marks = self.marks(identity);
         let by_identity = if marks.app {
             Some(Rule::App)
@@ -480,12 +524,16 @@ impl ProtectedLocations {
             (marks.system || marks.above_system || place.in_system).then_some(Rule::System)
         };
         let by_path = self.text_rule(reported, IGNORES_CASE || fold_case)?;
-        let rule = by_identity.into_iter().chain(by_path).min();
-        if inside && rule == Some(Rule::MountRoot) {
+        let rule = by_identity
+            .into_iter()
+            .chain(by_path)
+            .chain(mount_crossing.then_some(Rule::MountRoot))
+            .min();
+        if role == Role::Child && rule == Some(Rule::MountRoot) {
             return Err(Rule::MountRoot.reason());
         }
         enforce(rule, protect_system_files)?;
-        Ok(place.inside(marks))
+        Ok((place.inside(marks), rule == Some(Rule::MountRoot)))
     }
 
     fn marks(&self, identity: Identity) -> Marks {
@@ -648,12 +696,15 @@ pub fn check_target(
     let place = at.enter(&ancestors)?;
     let node = io.inspect(&dir, name).map_err(reason)?;
     let identity = io.identity(&node).map_err(reason)?;
-    at.check_item(
+    let parent_mount = ancestors.last().map(|&(mount_id, _)| mount_id);
+    let mount_crossing = parent_mount != Some(identity.mount_id());
+    at.check_root(
         place,
         (identity.mount_id(), identity.id()),
         &io.reported_path(&node).map_err(reason)?,
         !io.has_stable_ids(&dir).map_err(reason)?,
         protect_system_files,
+        mount_crossing,
     )
     .map(|_| ())
 }
@@ -1852,13 +1903,45 @@ mod tests {
         }
         // A selected root that is a mount point follows the setting.
         assert_eq!(
-            at.check_item(start, (1, 11), Path::new("/tmp/another-name"), false, false),
-            Ok(Place::default())
+            at.check_root(
+                start,
+                (1, 11),
+                Path::new("/tmp/another-name"),
+                false,
+                false,
+                false
+            ),
+            Ok((Place::default(), true))
         );
         // Other rules inside a selection still follow the setting.
         assert!(at
             .check_child(start, (1, 5), Path::new("/tmp/another-name"), false, false)
             .is_ok());
+    }
+
+    #[test]
+    fn a_selected_root_on_another_volume_is_a_mount_root() {
+        let at = recorded();
+        let start = Place::default();
+        let reported = Path::new("/tmp/another-name");
+        assert_eq!(
+            at.check_root(start, (1, 90), reported, false, true, true),
+            Err(FailureReason::ProtectedMountRoot)
+        );
+        assert_eq!(
+            at.check_root(start, (1, 90), reported, false, false, true),
+            Ok((Place::default(), true))
+        );
+        // Same volume and not listed: an ordinary allowed item.
+        assert_eq!(
+            at.check_root(start, (1, 90), reported, false, false, false),
+            Ok((Place::default(), false))
+        );
+        // The app folder stays refused wherever it is.
+        assert_eq!(
+            at.check_root(start, (1, 8), reported, false, false, true),
+            Err(FailureReason::AppFolder)
+        );
     }
 
     #[test]

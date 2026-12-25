@@ -444,6 +444,9 @@ struct Item<'a> {
     volume: Option<RecoverableReason>,
     /// Where its children are, for the protection check.
     place: Place,
+    /// A selected mount root the setting allows: its contents are deleted and
+    /// its own entry stays.
+    mount_root: bool,
 }
 
 /// The name is gone, and whether its removal was confirmed durable.
@@ -577,26 +580,41 @@ impl Run<'_> {
         identity: NodeIdentity,
         place: Place,
         stable_ids: bool,
-        inside: bool,
     ) -> Result<Place, ShredError> {
-        let checked = if inside {
-            self.protection.locations.check_child(
+        self.protection
+            .locations
+            .check_child(
                 place,
                 (identity.mount_id(), identity.id()),
                 &self.io.reported_path(node)?,
                 !stable_ids,
                 self.protection.protect_system_files,
             )
-        } else {
-            self.protection.locations.check_item(
+            .map_err(protected)
+    }
+
+    /// The protection check for a selected root. Also says whether its own
+    /// entry stays: a mount root the setting allows keeps its entry while its
+    /// contents are deleted.
+    fn check_root_protection(
+        &self,
+        node: &NodeHandle,
+        identity: NodeIdentity,
+        place: Place,
+        stable_ids: bool,
+        mount_crossing: bool,
+    ) -> Result<(Place, bool), ShredError> {
+        self.protection
+            .locations
+            .check_root(
                 place,
                 (identity.mount_id(), identity.id()),
                 &self.io.reported_path(node)?,
                 !stable_ids,
                 self.protection.protect_system_files,
+                mount_crossing,
             )
-        };
-        checked.map_err(protected)
+            .map_err(protected)
     }
 
     fn fail_root(&self, tally: &mut Tally, request: &ExecuteRootRequest, error: &ShredError) {
@@ -665,7 +683,7 @@ impl Run<'_> {
         };
         let checked = self.check_root(request, &path, &node, parent, parent_identity, place);
         let outcome = match checked {
-            Ok((identity, on_ssd, stable_ids, place)) => {
+            Ok((identity, on_ssd, stable_ids, place, mount_root)) => {
                 let volume = self.io.volume_expectation(&parent);
                 let gone = self.item(
                     &Item {
@@ -677,6 +695,7 @@ impl Run<'_> {
                         stable_ids,
                         volume,
                         place,
+                        mount_root,
                     },
                     tally,
                 ) == Presence::Gone;
@@ -703,19 +722,15 @@ impl Run<'_> {
         parent: DirHandle,
         parent_identity: NodeIdentity,
         place: Place,
-    ) -> Result<(NodeIdentity, bool, bool, Place), ShredError> {
+    ) -> Result<(NodeIdentity, bool, bool, Place, bool), ShredError> {
         let identity = self.io.identity(node)?;
         validate_root_kind(request.kind, identity.kind())?;
-        if identity.mount_id() != parent_identity.mount_id() {
-            return Err(ShredError::refused(
-                FailureReason::OtherMount,
-                "mount crossing detected at the execution root",
-            ));
-        }
+        let mount_crossing = identity.mount_id() != parent_identity.mount_id();
         let stable_ids = self.io.has_stable_ids(&parent)?;
-        let place = self.check_protection(node, identity, place, stable_ids, false)?;
+        let (place, mount_root) =
+            self.check_root_protection(node, identity, place, stable_ids, mount_crossing)?;
         let on_ssd = self.check_media(path, identity.mount_id())?;
-        Ok((identity, on_ssd, stable_ids, place))
+        Ok((identity, on_ssd, stable_ids, place, mount_root))
     }
 
     /// One classification per volume. The legacy 3-pass method needs a
@@ -856,6 +871,10 @@ impl Run<'_> {
             tally.stopped = true;
             return Presence::Left;
         }
+        if item.mount_root {
+            // A selected mount root stays in place; its contents are deleted.
+            return Presence::Left;
+        }
         match self.io.remove_empty_dir(&item.parent, &item.node) {
             Ok(removal) => {
                 let presence = self.settle(item, removal, tally);
@@ -899,13 +918,8 @@ impl Run<'_> {
         let presence = match self.io.identity(&node) {
             Ok(identity) if self.skip_identities.contains(&identity) => Presence::Left,
             Ok(identity) if identity.mount_id() == directory.identity.mount_id() => {
-                match self.check_protection(
-                    &node,
-                    identity,
-                    directory.place,
-                    directory.stable_ids,
-                    true,
-                ) {
+                match self.check_protection(&node, identity, directory.place, directory.stable_ids)
+                {
                     Ok(place) => self.item(
                         &Item {
                             parent: dir,
@@ -916,6 +930,7 @@ impl Run<'_> {
                             stable_ids: directory.stable_ids,
                             volume: directory.volume,
                             place,
+                            mount_root: false,
                         },
                         tally,
                     ),
@@ -1006,6 +1021,16 @@ impl Run<'_> {
         tally.write_check = tally.write_check.max(Some(result.write_check_status));
 
         let overwritten = result.bytes_shredded > 0;
+        if item.mount_root {
+            // Never rename or remove a selected mount root: its content is
+            // overwritten in place and the entry itself stays.
+            let error = ShredError::refused(
+                FailureReason::ProtectedMountRoot,
+                "the selected mount root stays in place",
+            );
+            self.fail_file(tally, item.path, &error, overwritten);
+            return Presence::Left;
+        }
         let removed = match self.remove_file(item) {
             Ok(removed) => removed,
             Err(failure) => {

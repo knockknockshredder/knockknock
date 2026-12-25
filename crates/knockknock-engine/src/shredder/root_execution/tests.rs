@@ -76,6 +76,8 @@ struct FakeIo {
     reported: HashMap<u64, PathBuf>,
     /// Directories passed on the way to a parent, when not just the parent.
     passed: HashMap<PathBuf, Vec<NodeIdentity>>,
+    /// Mount ID reported for a parent directory handle.
+    parent_mounts: HashMap<PathBuf, u64>,
     fail_reported_path: HashSet<u64>,
     /// Nodes whose name was removed and must not be found again.
     removed: Mutex<HashSet<u64>>,
@@ -109,6 +111,7 @@ impl FakeIo {
             found: Mutex::new(HashMap::new()),
             reported: HashMap::new(),
             passed: HashMap::new(),
+            parent_mounts: HashMap::new(),
             fail_reported_path: HashSet::new(),
             removed: Mutex::new(HashSet::new()),
             unconfirmed_present: false,
@@ -127,6 +130,12 @@ impl FakeIo {
     fn root(mut self, path: PathBuf, handle: u64, node: FakeNode) -> Self {
         self.roots.insert(path, handle);
         self.nodes.insert(handle, node);
+        self
+    }
+
+    /// The mount ID of a parent directory opened by path.
+    fn parent_mount(mut self, path: PathBuf, mount_id: u64) -> Self {
+        self.parent_mounts.insert(path, mount_id);
         self
     }
 
@@ -365,7 +374,11 @@ impl SecureTreeIo for FakeIo {
     fn identity(&self, node: &NodeHandle) -> Result<NodeIdentity, ShredError> {
         self.record("identity");
         if let Some(path) = self.parent_path(node.id()) {
-            // A parent sits on the same volume as the items selected in it.
+            // A parent sits on the same volume as the items selected in it,
+            // unless the fixture reports another volume.
+            if let Some(&mount_id) = self.parent_mounts.get(&path) {
+                return Ok(NodeIdentity::directory(u128::from(node.id()), mount_id));
+            }
             let mount_id = self
                 .roots
                 .iter()
@@ -2974,4 +2987,152 @@ fn protection_off_allows_a_system_location_in_the_execution_path() {
 
     assert_eq!(refusals(&result), []);
     assert_eq!(io.count("unlink"), 1);
+}
+
+#[test]
+fn a_root_on_another_volume_follows_the_mount_root_rule() {
+    let root = home_child("volume-root");
+    let parent = root.parent().expect("parent").to_path_buf();
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory_on(1, 2, vec![(2, "inside"), (3, "folder")]),
+        )
+        .add_node(2, regular_on(2, 2))
+        .add_node(3, directory_on(3, 2, vec![(4, "inner")]))
+        .add_node(4, regular_on(4, 2))
+        .parent_mount(parent, 1);
+
+    // Protection on: refused as a mount root before anything is changed.
+    let refused = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+    assert_eq!(
+        failed(&refused.roots[0]),
+        vec![(root.clone(), FailureReason::ProtectedMountRoot, false)]
+    );
+    assert!(!refused.roots[0].root_removed);
+    assert_nothing_changed(&io);
+
+    // Protection off: the contents go, the mount root itself stays.
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        ProtectedLocations::default(),
+        false,
+    );
+
+    assert_eq!(refusals(&result), []);
+    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(result.roots[0].files_overwritten, 2);
+    assert_eq!(result.roots[0].directories_removed, 1);
+    assert_eq!(io.count("unlink"), 2);
+    assert_eq!(io.count("remove_dir"), 1, "only the folder inside");
+}
+
+#[test]
+fn a_listed_mount_root_is_kept_even_when_the_volume_matches() {
+    let root = home_child("bound-root");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "inside")]))
+        .add_node(2, regular(2));
+    let locations = recorded_locations(
+        ProtectedLocations {
+            mount_roots: vec![root.clone()],
+            ..ProtectedLocations::default()
+        },
+        &[(root.clone(), 1)],
+    );
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        locations,
+        false,
+    );
+
+    assert_eq!(refusals(&result), []);
+    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(io.count("unlink"), 1);
+    assert_eq!(io.count("remove_dir"), 0, "the mount root itself stays");
+}
+
+#[test]
+fn a_kept_mount_root_still_refuses_the_app_inside_it() {
+    let root = home_child("volume-app-root");
+    let parent = root.parent().expect("parent").to_path_buf();
+    let app = home_child("fake-app");
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory_on(1, 2, vec![(2, "app"), (3, "mine")]),
+        )
+        .add_node(2, directory_on(2, 2, vec![(4, "data")]))
+        .add_node(3, regular_on(3, 2))
+        .add_node(4, regular_on(4, 2))
+        .parent_mount(parent, 1);
+    let locations = ProtectedLocations {
+        app: vec![app.clone()],
+        ..ProtectedLocations::default()
+    }
+    .record(Vec::new(), &[], &|path: &Path| {
+        if path == app {
+            Ok((2, 2))
+        } else {
+            Err(std::io::ErrorKind::NotFound.into())
+        }
+    })
+    .expect("record the fake app location");
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        locations,
+        false,
+    );
+
+    assert_eq!(
+        refusals(&result),
+        [(root.join("app"), FailureReason::AppFolder)]
+    );
+    assert_eq!(io.count("unlink"), 1, "the file beside the app");
+    assert_eq!(
+        io.count("remove_dir"),
+        0,
+        "neither the app nor the kept root is removed"
+    );
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(result.roots[0].status, RootStatus::Failed);
+}
+
+#[test]
+fn a_kept_file_mount_root_is_never_renamed_or_removed() {
+    let root = home_child("volume-file-root");
+    let parent = root.parent().expect("parent").to_path_buf();
+    let io = FakeIo::new()
+        .root(root.clone(), 1, regular_on(1, 2))
+        .parent_mount(parent, 1);
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::File)]),
+        ProtectedLocations::default(),
+        false,
+    );
+
+    assert_eq!(io.count("open_regular"), 1, "the content is overwritten");
+    assert_eq!(io.count("rename"), 0);
+    assert_eq!(io.count("unlink"), 0);
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(root.clone(), FailureReason::ProtectedMountRoot, true)]
+    );
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(result.roots[0].status, RootStatus::Failed);
 }
