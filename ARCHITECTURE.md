@@ -594,7 +594,7 @@ It is not proof of physical-media sanitization, and no mode is ranked as providi
 
 Cancellation is coordinated through a shared cancellation token observed at safe file and root boundaries.
 
-Stop is stop-after-current-file: an active file completes its overwrite passes, optional final check, journal, rename, and deletion before Stop takes effect. No further file or target is started. Items not started are reported as not started. On large files, cancellation latency is bounded by the time to finish the current file. Stop also skips optional free-space cleanup for the run.
+Stop is stop-after-current-file: an active file completes its overwrite passes, optional final check, journal, rename, and deletion before Stop takes effect. Files of the folder that are already overwritten and waiting are still renamed and deleted. No further file or target is started. Items not started are reported as not started. On large files, cancellation latency is bounded by the time to finish the current file. Stop also skips optional free-space cleanup for the run.
 
 The design intentionally does not present cancellation as data restoration.
 
