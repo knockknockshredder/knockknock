@@ -733,11 +733,6 @@ fn app_locations() -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn system_paths(_home: &Path, _points: &[(PathBuf, bool)]) -> io::Result<Vec<PathBuf>> {
-    Ok(SYSTEM_PATHS.iter().map(PathBuf::from).collect())
-}
-
 #[cfg(target_os = "linux")]
 fn system_paths(home: &Path, _points: &[(PathBuf, bool)]) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
@@ -948,7 +943,6 @@ fn or_users_folder(users: &Path, listed: io::Result<Vec<PathBuf>>) -> Vec<PathBu
 /// left out.
 fn account_folders(root: &Path, home: &Path, excluded: &Path) -> io::Result<Vec<PathBuf>> {
     let excluded_key = key(excluded, IGNORES_CASE);
-    let home_key = key(home, IGNORES_CASE);
     let mut folders = Vec::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
@@ -960,8 +954,7 @@ fn account_folders(root: &Path, home: &Path, excluded: &Path) -> io::Result<Vec<
             continue;
         }
         let path = entry.path();
-        let folded = key(&path, IGNORES_CASE);
-        if folded == excluded_key || folded == home_key || within(home, &path, IGNORES_CASE) {
+        if key(&path, IGNORES_CASE) == excluded_key || within(home, &path, IGNORES_CASE) {
             continue;
         }
         folders.push(path);
