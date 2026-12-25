@@ -367,6 +367,7 @@ mod tests {
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::progress::NoopProgressReporter;
     use crate::shredder::types::DeletionMethod;
+    use crate::shredder::types::ShredResult;
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::types::{DeletionPolicy, WriteCheck};
     #[cfg(feature = "disposable-tests")]
@@ -649,10 +650,24 @@ mod tests {
     #[test]
     fn write_check_read_error_yields_completed_with_failed() {
         crate::test_support::require_disposable();
-        // A write-only handle accepts the overwrite but cannot be read back:
-        // the final check fails with a read error, which must surface as an
-        // Ok(Completed) outcome with write_check Failed + the original I/O
-        // issue (M2 rule 3 — only pre-destructive failures are Err).
+        // The file is cut short after the pass, so the final check fails with
+        // a read error, which must surface as an Ok(Completed) outcome with
+        // write_check Failed + the original I/O issue (M2 rule 3: only
+        // pre-destructive failures are Err).
+        struct CutAfterPass(std::path::PathBuf);
+        impl ProgressReporter for CutAfterPass {
+            fn on_file_start(&self, _: &Path, _: u64) {}
+            fn on_pass_start(&self, _: u32, _: u32) {}
+            fn on_progress(&self, _: u64, _: u64) {}
+            fn on_pass_complete(&self, _: u32, _: u32) {
+                let file = File::options().write(true).open(&self.0).unwrap();
+                file.set_len(0).unwrap();
+            }
+            fn on_file_complete(&self, _: &Path, _: &ShredResult, _: u32) {}
+            fn on_error(&self, _: &Path, _: &ShredError) {}
+            fn on_warning(&self, _: &Path, _: &str) {}
+        }
+
         let mut temp = NamedTempFile::new().unwrap();
         temp.write_all(&[0xAA; 256 * KIB as usize]).unwrap();
         temp.flush().unwrap();
@@ -661,7 +676,7 @@ mod tests {
             .write(true)
             .open(temp.path())
             .unwrap();
-        let progress = NoopProgressReporter;
+        let progress = CutAfterPass(temp.path().to_path_buf());
         let outcome = overwrite_file(
             &mut file,
             256 * KIB,

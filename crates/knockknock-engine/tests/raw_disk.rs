@@ -67,6 +67,9 @@ fn result_errors(result: &RootResultDto) -> Vec<String> {
         return Vec::new();
     };
     let mut messages = Vec::new();
+    if let Some(reasons) = value.get("recoverable_reasons") {
+        messages.push(format!("recoverable_reasons {reasons}"));
+    }
     for key in ["errors", "failures"] {
         let Some(items) = value.get(key).and_then(|value| value.as_array()) else {
             continue;
