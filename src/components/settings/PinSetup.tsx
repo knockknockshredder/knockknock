@@ -32,9 +32,17 @@ interface PinSetupProps {
   /** When true, an "Old PIN" field is shown and `change_pin` is called
    *  instead of `setup_pin` so the vault gets re-encrypted. */
   requireOldPin?: boolean;
+  /** The app cannot be used without a PIN yet, so no way out is offered. */
+  required?: boolean;
 }
 
-export function PinSetup({ open, onOpenChange, onPinSet, requireOldPin = false }: PinSetupProps) {
+export function PinSetup({
+  open,
+  onOpenChange,
+  onPinSet,
+  requireOldPin = false,
+  required = false,
+}: PinSetupProps) {
   const { changeVaultPin } = useShred();
   const [oldPin, setOldPin] = useState("");
   const [pin, setPin] = useState("");
@@ -108,7 +116,7 @@ export function PinSetup({ open, onOpenChange, onPinSet, requireOldPin = false }
         if (next || !submitting) onOpenChange(next);
       }}
     >
-      <DialogContent>
+      <DialogContent showCloseButton={!required}>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">
             <Lock size={16} className="text-accent" />
@@ -117,8 +125,7 @@ export function PinSetup({ open, onOpenChange, onPinSet, requireOldPin = false }
           <DialogDescription>
             {requireOldPin
               ? "Enter your current PIN, then choose a new one."
-              : `Choose a ${MIN_PIN_LEN} to ${MAX_PIN_LEN} digit PIN. You will be
-            asked for it to open the app and before each deletion operation.`}
+              : `Choose a ${MIN_PIN_LEN} to ${MAX_PIN_LEN} digit PIN to open the app. Settings can also require it before each deletion.`}
           </DialogDescription>
         </DialogHeader>
 
@@ -191,14 +198,16 @@ export function PinSetup({ open, onOpenChange, onPinSet, requireOldPin = false }
           </p>
 
           <DialogFooter>
-            <button
-              type="button"
-              onClick={() => onOpenChange(false)}
-              disabled={submitting}
-              className="px-4 py-2 font-mono text-xs uppercase tracking-wider border border-border text-foreground transition-colors hover:bg-elevated disabled:opacity-50"
-            >
-              Cancel
-            </button>
+            {!required && (
+              <button
+                type="button"
+                onClick={() => onOpenChange(false)}
+                disabled={submitting}
+                className="px-4 py-2 font-mono text-xs uppercase tracking-wider border border-border text-foreground transition-colors hover:bg-elevated disabled:opacity-50"
+              >
+                Cancel
+              </button>
+            )}
             <button
               type="submit"
               disabled={!canSubmit}

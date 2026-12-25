@@ -5,6 +5,15 @@ All notable changes to KnockKnock will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.7.1] — 2026-12-26
+
+### Fixed
+
+- **macOS signature** — The app bundle now has a complete ad-hoc signature. In 0.7.0 it was incomplete, so macOS could report a downloaded copy as damaged. The app is still not notarized by Apple, so macOS may ask for approval on first launch; see the [README](https://github.com/knockknockshredder/knockknock/blob/main/README.md#macos).
+- **First PIN screen** — It no longer says that the PIN is asked for before every deletion, which is a setting that is off at first. Cancel and ✕, which did nothing there, are gone.
+- **Recycle Bin / Trash messages** — The log counts items instead of items plus their hidden records, and no longer starts with a line about 0 files.
+- **Forecast** — It says "at least" when a selected folder's files were not looked at, since more items may stay recoverable.
+
 ## [0.7.0] — 2026-12-25
 
 ### "Reliable Deletion & Honest Results"

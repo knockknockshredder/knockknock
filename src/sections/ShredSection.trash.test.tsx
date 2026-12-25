@@ -215,6 +215,26 @@ describe("ShredSection bin deletion", () => {
     expect(lines).not.toContain("Complete:");
   });
 
+  it("counts items, not their records, and does not mention 0 files", async () => {
+    const stored = { reason: "stored_in_metadata" as const, count: 2 };
+    roots = ["Home|a", "Home|b"].map((target_id) =>
+      result({
+        target_id,
+        status: "may_be_recoverable",
+        recoverable_reasons: [stored],
+      })
+    );
+    const user = await openDialog();
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    expect(log()).toContain(
+      "Trash: File data is stored in filesystem metadata (2 items)"
+    );
+    expect(log()).toContain("Processing 2 item(s) in the Trash...");
+    expect(log().join("\n")).not.toContain("Processing 0 file(s)");
+  });
+
   it.each([
     ["fails", () => Promise.reject(new Error("io"))],
     ["finds nothing", () => Promise.resolve({ bins: [] })],

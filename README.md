@@ -146,7 +146,7 @@ Download the latest release from the [Releases page](https://github.com/knockkno
 | **macOS Apple Silicon** | `KnockKnock_<version>_aarch64.dmg`    | Open the DMG and drag `KnockKnock.app` to a writable folder |
 | **Linux x64**           | `KnockKnock_<version>_amd64.AppImage` | Make executable and run                                     |
 
-> **Note:** current Windows and macOS builds are unsigned, so the operating system may display a security warning.
+> **Note:** current Windows builds are unsigned, and macOS builds are neither signed with an Apple developer certificate nor notarized, so the operating system may display a security warning.
 
 #### Windows
 
@@ -158,7 +158,7 @@ Windows SmartScreen may warn about the current unsigned build.
 
 1. Open the `.dmg`.
 2. Drag `KnockKnock.app` to a writable folder.
-3. On first launch, macOS Gatekeeper may display a warning because the current build is unsigned.
+3. macOS may block the first launch because the build is not notarized by Apple. If it does, open **System Settings → Privacy & Security** and choose **Open Anyway**.
 
 #### Linux
 
