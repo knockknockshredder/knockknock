@@ -61,7 +61,7 @@ const LINUX_SYSTEM_PATHS: &[&str] = &[
 
 /// The running macOS system: configuration, core dumps and mounted volumes.
 #[cfg(any(target_os = "macos", test))]
-const MACOS_SYSTEM_PATHS: &[&str] = &["/private/etc", "/private/var", "/cores", "/Volumes"];
+const MACOS_SYSTEM_PATHS: &[&str] = &["/private/etc", "/private/var", "/cores", "/Volumes", "/nix"];
 
 /// What must not be deleted on this computer.
 #[derive(Debug, Default)]
@@ -2577,13 +2577,14 @@ mod tests {
                 PathBuf::from("/private/var"),
                 PathBuf::from("/cores"),
                 PathBuf::from("/Volumes"),
+                PathBuf::from("/nix"),
                 other.clone(),
             ]
         );
         let at = ProtectedLocations::from_paths(system, Some(home.clone()), Vec::new(), Vec::new())
             .expect("fake locations");
 
-        for path in ["/private/etc", "/private/var", "/cores", "/Volumes"] {
+        for path in ["/private/etc", "/private/var", "/cores", "/Volumes", "/nix"] {
             assert_eq!(classify(path, &at), SYSTEM, "{path}");
             assert_eq!(
                 at.check_requested(Path::new(path), true),
