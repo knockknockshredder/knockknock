@@ -166,6 +166,8 @@ detach_ours() {
     device=$(attached_device || true)
     if [ -n "$device" ]; then
       hdiutil detach -force "$device" >/dev/null 2>&1 || true
+    else
+      hdiutil detach -force "$image" >/dev/null 2>&1 || true
     fi
   fi
   if image_attached; then
@@ -174,26 +176,13 @@ detach_ours() {
   return 0
 }
 
-detach_for_cleanup() {
-  if is_mounted_at_target; then
-    hdiutil detach "$mount" >/dev/null 2>&1 || hdiutil detach -force "$mount" >/dev/null 2>&1 || true
-    return 0
-  fi
-  local device
-  device=$(attached_device || true)
-  if [ -n "$device" ]; then
-    hdiutil detach "$device" >/dev/null 2>&1 || hdiutil detach -force "$device" >/dev/null 2>&1 || true
-  elif image_attached; then
-    hdiutil detach -force "$image" >/dev/null 2>&1 || true
-  fi
-}
-
 on_exit() {
   local rc=$?
   trap - EXIT
   if [ "$rc" -ne 0 ]; then
     echo "raw-disk: operation failed, cleaning up" >&2
-    detach_for_cleanup
+    # In a subshell: a failed detach must not end the cleanup or replace rc.
+    (detach_ours) || true
     if [ -f "$image" ] && [ ! -L "$image" ]; then
       rm -f "$image" || true
     fi
@@ -233,9 +222,7 @@ unmount() {
 }
 
 cleanup() {
-  if image_attached; then
-    detach_for_cleanup
-  fi
+  (detach_ours) || true
   if [ -e "$image" ] || [ -L "$image" ]; then
     [ -f "$image" ] && [ ! -L "$image" ] || die "refusing to remove non-regular image: $image"
     rm -f "$image"
