@@ -157,6 +157,19 @@ export function ConfirmationDialog({
   const runningNow = review?.browsers_to_close ?? [];
   const forecast = review?.forecast ?? [];
   const atRisk = forecast.filter((item) => item.reason !== null).length;
+  // A clean forecast names what was checked: it says nothing about browser
+  // profiles, and a folder's files were not looked at.
+  const checkedFolders = forecast.filter((item) => item.folder).length;
+  const checkedFiles = forecast.length - checkedFolders;
+  const checked = [
+    checkedFiles > 0 && `${checkedFiles} file${checkedFiles === 1 ? "" : "s"}`,
+    checkedFolders > 0 &&
+      `${checkedFolders} folder${
+        checkedFolders === 1 ? "" : "s"
+      } (drive check only)`,
+  ]
+    .filter(Boolean)
+    .join(" and ");
 
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
@@ -209,7 +222,7 @@ export function ConfirmationDialog({
                       ? `Forecast: ${atRisk} of ${forecast.length} item${
                           forecast.length === 1 ? "" : "s"
                         } may stay recoverable`
-                      : "Forecast: overwrite in place expected"
+                      : `Forecast: overwrite in place expected for ${checked}`
                   }
                   listLabel="Forecast"
                   items={forecast.map((item, index) => (

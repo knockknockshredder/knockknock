@@ -393,10 +393,56 @@ describe("ConfirmationDialog forecast", () => {
 
     expect(
       screen.getByRole("button", {
-        name: "Forecast: overwrite in place expected",
+        name: "Forecast: overwrite in place expected for 1 file",
       })
     ).toBeInTheDocument();
     expect(screen.queryByText(/shadow copies/)).not.toBeInTheDocument();
+  });
+
+  it("limits a clean forecast to the files, not the selected profile", () => {
+    renderDialog({
+      profileCount: 1,
+      review: emptyReview({
+        forecast: [{ path: "/a", folder: false, reason: null }],
+      }),
+    });
+
+    expect(
+      screen.getByRole("button", { name: /Forecast/ })
+    ).toHaveTextContent(/^Forecast: overwrite in place expected for 1 file$/);
+  });
+
+  it("says that a folder was only checked by its drive", () => {
+    renderDialog({
+      review: emptyReview({
+        forecast: [{ path: "/dir", folder: true, reason: null }],
+      }),
+    });
+
+    expect(
+      screen.getByRole("button", { name: /Forecast/ })
+    ).toHaveTextContent(
+      /^Forecast: overwrite in place expected for 1 folder \(drive check only\)$/
+    );
+  });
+
+  it("counts files and folders apart in a clean forecast", () => {
+    renderDialog({
+      review: emptyReview({
+        forecast: [
+          { path: "/a", folder: false, reason: null },
+          { path: "/b", folder: false, reason: null },
+          { path: "/c", folder: true, reason: null },
+          { path: "/d", folder: true, reason: null },
+        ],
+      }),
+    });
+
+    expect(
+      screen.getByRole("button", {
+        name: "Forecast: overwrite in place expected for 2 files and 2 folders (drive check only)",
+      })
+    ).toBeInTheDocument();
   });
 
   it("shows no forecast when nothing was forecast", () => {
