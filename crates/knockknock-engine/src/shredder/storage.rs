@@ -327,18 +327,8 @@ fn normalize(mut ranges: Vec<Range>) -> Vec<Range> {
     ranges
 }
 
-/// Whether the node's volume says it has no named streams.
 #[cfg(windows)]
-pub(crate) fn lacks_named_streams(node: std::os::windows::io::BorrowedHandle) -> bool {
-    platform::lacks_named_streams(node)
-}
-
-/// Whether an unbuffered read of this file is served by the device: not for
-/// content in the MFT record, compressed or encrypted.
-#[cfg(windows)]
-pub(crate) fn reads_reach_the_device(file: &File) -> bool {
-    platform::reads_reach_the_device(file)
-}
+pub(crate) use platform::{lacks_named_streams, reads_reach_the_device};
 
 fn decide_volume(facts: Option<VolumeFacts>) -> OverwriteExpectation {
     use RecoverableReason as Reason;
@@ -1376,7 +1366,7 @@ mod platform {
 
     /// Whether the volume says it has no named streams. A failed query is not
     /// such an answer.
-    pub(super) fn lacks_named_streams(node: BorrowedHandle) -> bool {
+    pub(crate) fn lacks_named_streams(node: BorrowedHandle) -> bool {
         volume_information(node).is_some_and(|(_, flags)| flags & FILE_NAMED_STREAMS == 0)
     }
 
@@ -1410,7 +1400,9 @@ mod platform {
         })
     }
 
-    pub(super) fn reads_reach_the_device(file: &File) -> bool {
+    /// Whether an unbuffered read of this file is served by the device: not for
+    /// content in the MFT record, compressed or encrypted.
+    pub(crate) fn reads_reach_the_device(file: &File) -> bool {
         let Ok(metadata) = file.metadata() else {
             return false;
         };
