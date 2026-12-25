@@ -162,13 +162,39 @@ describe("FileListItem", () => {
     ];
     for (const status of statuses) {
       const { unmount } = render(
-        <FileListItem file={resultFile(status, {}, { id: status, name: `${status}.txt` })} />
+        <FileListItem file={resultFile(status, status === "not_started" ? { files_overwritten: 0, bytes_overwritten: 0 } : {}, { id: status, name: `${status}.txt` })} />
       );
       expect(
         screen.getByRole("img", { name: ROOT_STATUS_COPY[status] })
       ).toBeInTheDocument();
       unmount();
     }
+  });
+
+  it("says Stopped when a not started folder was partly processed", async () => {
+    const user = userEvent.setup();
+    render(
+      <FileListItem
+        file={resultFile(
+          "not_started",
+          { files_overwritten: 1, files_not_started: 2 },
+          { name: "dir", kind: "directory" }
+        )}
+      />
+    );
+
+    expect(screen.getByRole("img", { name: "Stopped" })).toBeInTheDocument();
+    expect(
+      screen.queryByRole("img", { name: "Not started" })
+    ).not.toBeInTheDocument();
+    await user.click(
+      screen.getByRole("button", { name: "Stopped details for dir" })
+    );
+    expect(
+      within(
+        screen.getByRole("region", { name: "Details for dir" })
+      ).getByText("Stopped")
+    ).toBeInTheDocument();
   });
 
   it("keeps failure details and technical text out of the main row until opened", async () => {
@@ -307,7 +333,7 @@ describe("FileListItem", () => {
     expect(within(items[0]).getByText("C:\\dir\\locked.txt")).toBeInTheDocument();
     expect(within(items[0]).getByText("Permission denied")).toBeInTheDocument();
     expect(
-      within(items[0]).queryByText("Content was already overwritten")
+      within(items[0]).queryByText("Not deleted, but its content was already changed")
     ).not.toBeInTheDocument();
     expect(
       within(items[0]).getByText("open for writing: refused")
@@ -315,7 +341,7 @@ describe("FileListItem", () => {
     expect(within(items[1]).getByText("C:\\dir\\busy.log")).toBeInTheDocument();
     expect(within(items[1]).getByText("File is in use")).toBeInTheDocument();
     expect(
-      within(items[1]).getByText("Content was already overwritten")
+      within(items[1]).getByText("Not deleted, but its content was already changed")
     ).toBeInTheDocument();
     expect(
       within(items[1]).getByText("sharing violation")

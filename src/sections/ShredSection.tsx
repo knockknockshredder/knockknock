@@ -10,7 +10,11 @@ import { useShred } from "@/contexts/ShredContext";
 import { useBrowser } from "@/contexts/BrowserContext";
 import { useSettings } from "@/contexts/SettingsContext";
 import { isNextRunTarget } from "@/lib/shred-targets";
-import { cleanupStatusCopy, FAILURE_REASON_COPY } from "@/lib/outcome-copy";
+import {
+  cleanupStatusCopy,
+  FAILURE_REASON_COPY,
+  isStoppedPartway,
+} from "@/lib/outcome-copy";
 import { isWindows } from "@/lib/utils";
 import { PinVerify } from "@/components/settings/PinVerify";
 import type {
@@ -420,6 +424,7 @@ export function ShredSection() {
       removed: 0,
       failed: 0,
       notStarted: 0,
+      stoppedPartway: 0,
       unconfirmed: 0,
       browserProfilesCompleted: 0,
       browserProfilesFailed: 0,
@@ -436,6 +441,7 @@ export function ShredSection() {
     const recordRootOutcome = (report: BatchRootResult) => {
       for (const root of report.roots) {
         if (root.status === "failed") outcome.failed += 1;
+        else if (isStoppedPartway(root)) outcome.stoppedPartway += 1;
         else if (root.status === "not_started") outcome.notStarted += 1;
         else if (root.root_removed) outcome.removed += 1;
         else outcome.unconfirmed += 1;
@@ -619,7 +625,11 @@ export function ShredSection() {
         outcome.unconfirmed > 0
           ? `, ${outcome.unconfirmed} removal not confirmed`
           : "";
-      const rootSummary = `${outcome.removed} removed, ${outcome.failed} failed, ${outcome.notStarted} not started${unconfirmedSummary}`;
+      const stoppedSummary =
+        outcome.stoppedPartway > 0
+          ? `, ${outcome.stoppedPartway} stopped`
+          : "";
+      const rootSummary = `${outcome.removed} removed, ${outcome.failed} failed, ${outcome.notStarted} not started${stoppedSummary}${unconfirmedSummary}`;
       const browserSummary =
         selectedProfiles.length > 0
           ? `; ${outcome.browserProfilesCompleted} browser profiles completed, ${outcome.browserProfilesFailed} failed, ${outcome.browserProfilesCancelled} cancelled`
@@ -635,6 +645,7 @@ export function ShredSection() {
       const wasStopped =
         outcome.stopped ||
         outcome.notStarted > 0 ||
+        outcome.stoppedPartway > 0 ||
         outcome.browserProfilesCancelled > 0;
       const cleanSuccess = !hasFailures && !wasStopped && !outcome.hasWriteCheckFailure;
 

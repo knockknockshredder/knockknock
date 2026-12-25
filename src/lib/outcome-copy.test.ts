@@ -1,5 +1,6 @@
 import { describe, expect, it } from "vitest";
 import type {
+  RootResultDto,
   CleanupStatus,
   FailureReason,
   RecoverableReason,
@@ -11,6 +12,7 @@ import {
   FAILURE_REASON_COPY,
   RECOVERABLE_REASON_COPY,
   ROOT_STATUS_COPY,
+  rootStatusCopy,
   WINDOWS_CLEANUP_STATUS_COPY,
   WRITE_CHECK_OUTCOME_COPY,
   cleanupStatusCopy,
@@ -192,5 +194,47 @@ describe("outcome copy", () => {
       ...Object.values(CLEANUP_STATUS_COPY),
     ].join(" ");
     expect(allCopy).not.toMatch(/securely|permanently|unrecoverable/i);
+  });
+});
+
+describe("root status text", () => {
+  const untouched: RootResultDto = {
+    target_id: "1",
+    requested_path: "/dir",
+    kind: "directory",
+    status: "not_started",
+    root_removed: false,
+    files_overwritten: 0,
+    files_may_be_recoverable: 0,
+    files_failed: 0,
+    files_not_started: 3,
+    directories_removed: 0,
+    links_removed: 0,
+    bytes_overwritten: 0,
+    write_check: "not_run",
+    recoverable_reasons: [],
+    failures: [],
+    on_ssd: false,
+  };
+
+  it("keeps Not started for an untouched item", () => {
+    expect(rootStatusCopy(untouched)).toBe("Not started");
+  });
+
+  it.each([
+    "files_overwritten",
+    "files_may_be_recoverable",
+    "files_failed",
+    "directories_removed",
+    "links_removed",
+    "bytes_overwritten",
+  ] as const)("says Stopped once %s is above zero", (count) => {
+    expect(rootStatusCopy({ ...untouched, [count]: 1 })).toBe("Stopped");
+  });
+
+  it("leaves other statuses alone", () => {
+    expect(
+      rootStatusCopy({ ...untouched, status: "failed", files_failed: 1 })
+    ).toBe("Failed");
   });
 });

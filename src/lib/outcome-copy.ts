@@ -2,6 +2,7 @@ import type {
   CleanupStatus,
   FailureReason,
   RecoverableReason,
+  RootResultDto,
   RootStatus,
   WriteCheckOutcome,
 } from "@/types";
@@ -16,6 +17,25 @@ export const ROOT_STATUS_COPY: Record<RootStatus, string> = {
   failed: "Failed",
   not_started: "Not started",
 };
+
+/** Stop reports a root as not started even when part of it was processed. */
+export function isStoppedPartway(result: RootResultDto): boolean {
+  return (
+    result.status === "not_started" &&
+    [
+      result.files_overwritten,
+      result.files_may_be_recoverable,
+      result.files_failed,
+      result.directories_removed,
+      result.links_removed,
+      result.bytes_overwritten,
+    ].some((count) => count > 0)
+  );
+}
+
+export function rootStatusCopy(result: RootResultDto): string {
+  return isStoppedPartway(result) ? "Stopped" : ROOT_STATUS_COPY[result.status];
+}
 
 export const RECOVERABLE_REASON_COPY: Record<RecoverableReason, string> = {
   filesystem_not_in_place: "Filesystem does not overwrite files in place",

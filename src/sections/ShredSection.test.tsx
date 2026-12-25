@@ -1731,6 +1731,44 @@ describe("ShredSection policy wiring", () => {
     );
   });
 
+  it("counts a partly processed item as stopped, not as not started", async () => {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(true);
+      if (command === "load_vault") {
+        return Promise.resolve({
+          source_schema: "v2",
+          migration_required: false,
+          targets: [target("C:\\a.txt")],
+        });
+      }
+      if (command === "validate_targets") return Promise.resolve([metadata("C:\\a.txt")]);
+      if (command === "is_pin_enabled") return Promise.resolve(false);
+      if (command === "get_all_drive_info") return Promise.resolve([]);
+      if (command === "execute_roots") {
+        return Promise.resolve({
+          run_id: "run",
+          roots: [{ ...rootResult("not_started"), files_overwritten: 1 }],
+        });
+      }
+      if (command === "is_shred_operation_cancelled") return Promise.resolve(false);
+      return Promise.resolve(undefined);
+    });
+
+    await renderWithOneFile();
+    await confirmDeletion();
+
+    const summary = "0 removed, 0 failed, 0 not started, 1 stopped";
+    await waitFor(() =>
+      expect(
+        latest.logEntries.map((entry) => entry.message)
+      ).toContain(`Stopped: ${summary}`)
+    );
+    expect(invokeMock).toHaveBeenCalledWith("send_notification", {
+      title: "Deletion Stopped",
+      body: summary,
+    });
+  });
+
   it("retries failed and not started targets with the normal confirmation and shows them running", async () => {
     const secondRun = deferred<{ run_id: string; roots: ReturnType<typeof rootResult>[] }>();
     invokeMock.mockImplementation((command: string, args?: unknown) => {

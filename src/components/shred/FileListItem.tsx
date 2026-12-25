@@ -15,6 +15,7 @@ import {
   FAILURE_REASON_COPY,
   RECOVERABLE_REASON_COPY,
   ROOT_STATUS_COPY,
+  rootStatusCopy,
   WRITE_CHECK_OUTCOME_COPY,
 } from "@/lib/outcome-copy";
 import { isVaultSaveError } from "@/lib/vault-errors";
@@ -71,7 +72,7 @@ function StatusIcon({ file }: { file: ShredFile }) {
         );
       case "not_started":
         return (
-          <StatusGlyph label={ROOT_STATUS_COPY.not_started}>
+          <StatusGlyph label={rootStatusCopy(result)}>
             <Minus
               size={16}
               aria-hidden="true"
@@ -185,7 +186,7 @@ function OutcomeDetails({ id, file }: { id: string; file: ShredFile }) {
     >
       {file.error && <p className="text-red-500">{file.error}</p>}
       <p className="font-medium text-foreground">
-        {ROOT_STATUS_COPY[result.status]}
+        {rootStatusCopy(result)}
       </p>
       <p className="text-muted-foreground">
         {WRITE_CHECK_OUTCOME_COPY[result.write_check]}
@@ -219,7 +220,7 @@ function OutcomeDetails({ id, file }: { id: string; file: ShredFile }) {
               <p className="break-all text-foreground">{failure.path}</p>
               <p>{FAILURE_REASON_COPY[failure.reason]}</p>
               {failure.content_overwritten && (
-                <p>Content was already overwritten</p>
+                <p>Not deleted, but its content was already changed</p>
               )}
               {failure.detail && <p className="break-all">{failure.detail}</p>}
             </li>
@@ -258,7 +259,7 @@ export function FileListItem({ file }: { file: ShredFile }) {
       ? "Saved list was not updated"
       : null;
   const detailsLabel = result
-    ? `${ROOT_STATUS_COPY[result.status]} details for ${file.name}${
+    ? `${rootStatusCopy(result)} details for ${file.name}${
         saveErrorLine ? `, ${saveErrorLine.toLowerCase()}` : ""
       }`
     : undefined;
