@@ -20,27 +20,26 @@ impl Default for MacOsIo {
     }
 }
 
-pub(crate) fn ensure_local_volume(path: &Path) -> Result<(), ShredError> {
-    use std::ffi::CString;
-    use std::os::unix::ffi::OsStrExt;
+pub(crate) fn ensure_local_volume(
+    fd: &std::os::fd::OwnedFd,
+    shown: &Path,
+) -> Result<(), ShredError> {
+    use std::os::fd::AsRawFd;
 
-    let c_path = CString::new(path.as_os_str().as_bytes()).map_err(|_| {
-        ShredError::ValidationFailed("volume path contains an embedded NUL byte".to_string())
-    })?;
     let mut stats = std::mem::MaybeUninit::<libc::statfs>::zeroed();
-    // SAFETY: `c_path` is NUL-terminated and `stats` points to writable
+    // SAFETY: `fd` is an open descriptor and `stats` points to writable
     // storage for the platform's `statfs` structure.
-    let result = unsafe { libc::statfs(c_path.as_ptr(), stats.as_mut_ptr()) };
+    let result = unsafe { libc::fstatfs(fd.as_raw_fd(), stats.as_mut_ptr()) };
     if result != 0 {
         return Err(ShredError::from_io_error(
-            path.to_path_buf(),
+            shown.to_path_buf(),
             std::io::Error::last_os_error(),
         ));
     }
-    // SAFETY: `statfs` returned success and initialized `stats`.
+    // SAFETY: `fstatfs` returned success and initialized `stats`.
     let stats = unsafe { stats.assume_init() };
     if stats.f_flags & libc::MNT_LOCAL as u32 == 0 {
-        return Err(ShredError::NetworkDrive(path.to_path_buf()));
+        return Err(ShredError::NetworkDrive(shown.to_path_buf()));
     }
     Ok(())
 }
@@ -75,5 +74,13 @@ mod tests {
         for (drive_type, expected) in cases {
             assert_eq!(map_drive_type(drive_type), expected);
         }
+    }
+
+    #[test]
+    fn accepts_a_local_directory_handle() {
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let directory = std::fs::File::open(fixture.path()).expect("open fixture root");
+        let fd: std::os::fd::OwnedFd = directory.into();
+        super::ensure_local_volume(&fd, fixture.path()).expect("temporary fixture is local");
     }
 }

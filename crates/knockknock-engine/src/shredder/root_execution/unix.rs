@@ -181,6 +181,12 @@ impl UnixSecureTreeIo {
         validate_component(name)?;
         let mut table = self.lock_table()?;
         let (fd, stat) = inspect_at(table.directory(parent.id())?, name, cross_mount)?;
+        if cross_mount {
+            if let Some(fd) = fd.as_ref() {
+                let shown = path_of(fd).unwrap_or_else(|_| PathBuf::from(name));
+                ensure_local_volume(fd, &shown)?;
+            }
+        }
         let id = Self::insert_entry(
             &mut table,
             HandleEntry {
@@ -200,7 +206,6 @@ impl UnixSecureTreeIo {
 impl SecureTreeIo for UnixSecureTreeIo {
     fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
         validate_absolute_path(path)?;
-        ensure_local_volume(path)?;
 
         let mut current = open_root_directory()?;
         let mut stat = rustix::fs::fstat(&current)
@@ -231,6 +236,9 @@ impl SecureTreeIo for UnixSecureTreeIo {
             stat = opened;
             ancestors.push(identity_from_stat(&stat));
         }
+        // The opened containing directory decides which filesystem the
+        // removal happens on.
+        ensure_local_volume(&current, path)?;
 
         let mut table = self.lock_table()?;
         let id = Self::insert_entry(
@@ -715,18 +723,18 @@ fn identity_from_stat(stat: &rustix::fs::Stat) -> NodeIdentity {
     NodeIdentity::new(stat.st_ino as u128, stat.st_dev as u64, kind)
 }
 
-fn ensure_local_volume(path: &Path) -> Result<(), ShredError> {
+fn ensure_local_volume(fd: &OwnedFd, shown: &Path) -> Result<(), ShredError> {
     #[cfg(target_os = "linux")]
     {
-        crate::shredder::platform::linux::ensure_local_volume(path)
+        crate::shredder::platform::linux::ensure_local_volume(fd, shown)
     }
     #[cfg(target_os = "macos")]
     {
-        crate::shredder::platform::macos::ensure_local_volume(path)
+        crate::shredder::platform::macos::ensure_local_volume(fd, shown)
     }
     #[cfg(not(any(target_os = "linux", target_os = "macos")))]
     {
-        let _ = path;
+        let _ = (fd, shown);
         Err(ShredError::ValidationFailed(
             "secure Unix adapter has no local-volume policy for this platform".to_string(),
         ))

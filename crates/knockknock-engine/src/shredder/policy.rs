@@ -1165,13 +1165,43 @@ fn mount_points_from(table: &[u8]) -> Option<Vec<(PathBuf, bool)>> {
     )
 }
 
+/// The filesystem type of the mount with this ID in a `/proc/self/mountinfo`
+/// table.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub(crate) fn filesystem_of_mount(table: &[u8], mount_id: u64) -> Option<String> {
+    let text = std::str::from_utf8(table).ok()?;
+    for line in text.lines() {
+        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
+        if fields.first().and_then(|field| field.parse::<u64>().ok()) != Some(mount_id) {
+            continue;
+        }
+        // Mount ID, parent ID, device, root, mount point, options, optional
+        // fields, "-", filesystem type.
+        let separator = fields.iter().skip(6).position(|&field| field == "-")? + 6;
+        return fields.get(separator + 1).map(|kind| (*kind).to_string());
+    }
+    None
+}
+
 /// Whether a mounted filesystem type is reached over the network. FUSE on a
 /// local block device (`fuseblk`) is local; every other FUSE type is refused.
 #[cfg(all(unix, any(target_os = "linux", test)))]
 pub(crate) fn is_network_filesystem(kind: &str) -> bool {
     matches!(
         kind,
-        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "9p" | "afs" | "ncpfs"
+        "nfs"
+            | "nfs4"
+            | "cifs"
+            | "smb"
+            | "smb2"
+            | "smb3"
+            | "smbfs"
+            | "ceph"
+            | "9p"
+            | "afs"
+            | "coda"
+            | "ncp"
+            | "ncpfs"
     ) || (kind.starts_with("fuse") && kind != "fuseblk")
 }
 
@@ -2275,6 +2305,48 @@ mod tests {
                 .find(|(path, _)| path == Path::new(point))
                 .unwrap_or_else(|| panic!("{point} is in the table"));
             assert_eq!(found.1, network, "{point}");
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn reads_the_filesystem_type_of_a_mount_by_id() {
+        let table = b"36 35 98:0 / /mnt/ntfs rw - fuseblk /dev/sdb1 rw\n\
+37 35 98:1 / /mnt/ssh rw,noatime shared:1 - fuse.sshfs sshfs rw\n\
+38 35 0:45 / /mnt/nfs rw - nfs4 server:/ rw\n";
+        assert_eq!(filesystem_of_mount(table, 36).as_deref(), Some("fuseblk"));
+        assert_eq!(
+            filesystem_of_mount(table, 37).as_deref(),
+            Some("fuse.sshfs")
+        );
+        assert_eq!(filesystem_of_mount(table, 38).as_deref(), Some("nfs4"));
+        assert_eq!(filesystem_of_mount(table, 99), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn refuses_every_network_filesystem_type() {
+        for kind in [
+            "nfs",
+            "nfs4",
+            "cifs",
+            "smb",
+            "smb2",
+            "smb3",
+            "smbfs",
+            "ceph",
+            "9p",
+            "afs",
+            "coda",
+            "ncp",
+            "ncpfs",
+            "fuse",
+            "fuse.sshfs",
+        ] {
+            assert!(is_network_filesystem(kind), "{kind}");
+        }
+        for kind in ["ext4", "xfs", "btrfs", "fuseblk", "vfat"] {
+            assert!(!is_network_filesystem(kind), "{kind}");
         }
     }
 
