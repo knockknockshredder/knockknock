@@ -409,35 +409,6 @@ mod tests {
         assert!(review.forecast[0].reason.is_some(), "{review:?}");
     }
 
-    /// Not a check of behaviour: prints what the forecast costs.
-    #[test]
-    #[ignore = "measurement"]
-    fn forecast_cost() {
-        let temp = tempfile::tempdir().expect("temporary directory");
-        let targets: Vec<String> = (0..500)
-            .map(|index| {
-                let file = temp.path().join(format!("{index}.bin"));
-                std::fs::write(&file, vec![1u8; 8192]).expect("write file");
-                path_string(&file)
-            })
-            .collect();
-        let protection = protection(Vec::new(), true);
-        let start = std::time::Instant::now();
-        let review = review_deletion(&request(targets.clone()), &protection);
-        let all = start.elapsed();
-        let start = std::time::Instant::now();
-        for target in &targets {
-            let node = open_to_inspect(Path::new(target)).expect("open");
-            std::hint::black_box(storage::forecast(&node, false));
-        }
-        println!(
-            "review {all:?}, of which forecast {:?}, for {} files; first reason {:?}",
-            start.elapsed(),
-            targets.len(),
-            review.forecast[0].reason
-        );
-    }
-
     #[test]
     fn protected_items_use_the_shared_check_and_are_named_even_when_protection_is_off() {
         let temp = tempfile::tempdir().expect("temporary directory");
