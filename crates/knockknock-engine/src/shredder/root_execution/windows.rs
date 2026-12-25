@@ -51,6 +51,7 @@ const FILE_SYNCHRONOUS_IO_NONALERT: u32 = 0x0000_0020;
 const FILE_DISPOSITION_FLAG_DELETE: u32 = 0x0000_0001;
 const FILE_DISPOSITION_FLAG_POSIX_SEMANTICS: u32 = 0x0000_0002;
 const STATUS_INVALID_PARAMETER: i32 = 0xC000_000D_u32 as i32;
+const STATUS_ACCESS_DENIED: i32 = 0xC000_0022_u32 as i32;
 const STATUS_OBJECT_NAME_COLLISION: i32 = 0xC000_0035_u32 as i32;
 // Win32 answers of a filesystem without POSIX delete (FAT32, exFAT).
 const ERROR_INVALID_FUNCTION: i32 = 1;
@@ -307,6 +308,17 @@ enum OpenRole {
     List,
     /// An item being destroyed: full mutation access including DELETE.
     Destructive,
+}
+
+/// Access mask for the one retry after Windows refuses a parent or listing
+/// open with access denied: the same rights without FILE_DELETE_CHILD, which
+/// a folder that grants only "Modify" does not include. The item opened for
+/// destruction keeps DELETE and never retries.
+fn access_without_delete_child(role: OpenRole) -> Option<u32> {
+    match role {
+        OpenRole::RenameParent | OpenRole::List => Some(access(role) & !FILE_DELETE_CHILD),
+        OpenRole::Inspect | OpenRole::Traverse | OpenRole::Destructive => None,
+    }
 }
 
 fn access(role: OpenRole) -> u32 {
@@ -579,6 +591,43 @@ fn open_relative(
     role: OpenRole,
 ) -> Result<OpenedComponent, ShredError> {
     let name = encode_component(component)?;
+    // Only items being destroyed request DELETE. Intermediates stay
+    // traversal/read-only and a root's containing directory adds exactly the
+    // rename-destination rights (FILE_ADD_FILE | FILE_DELETE_CHILD) the
+    // no-replace rename requires on its root_directory handle. Requesting
+    // DELETE on a directory held by the shell without FILE_SHARE_DELETE fails
+    // with STATUS_SHARING_VIOLATION, which is why the containing-directory mask
+    // must never include DELETE. FILE_READ_DATA == FILE_LIST_DIRECTORY, and
+    // FILE_ADD_FILE (== FILE_WRITE_DATA) also satisfies FlushFileBuffers.
+    let mut attempt = open_relative_once(parent, &name, access(role));
+    if attempt.0 == STATUS_ACCESS_DENIED {
+        if let Some(fallback) = access_without_delete_child(role) {
+            attempt = open_relative_once(parent, &name, fallback);
+        }
+    }
+    let (status, handle) = attempt;
+    if status != STATUS_SUCCESS {
+        return Err(nt_error("open relative component", status));
+    }
+    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+        return Err(ShredError::ValidationFailed(
+            "relative native open returned an invalid handle".to_string(),
+        ));
+    }
+    // SAFETY: NtOpenFile returned a valid handle and this function assumes its
+    // ownership exactly once.
+    let owned = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
+    let identity = query_identity(owned.as_raw_handle())?;
+    Ok(OpenedComponent {
+        handle: owned,
+        identity,
+    })
+}
+
+/// One RootDirectory-relative open, including the compatibility retry for
+/// Windows releases that reject OBJ_DONT_REPARSE with STATUS_INVALID_PARAMETER.
+/// Returns the final NTSTATUS and handle.
+fn open_relative_once(parent: RawHandle, name: &[u16], desired_access: u32) -> (i32, HANDLE) {
     let mut unicode = windows_sys::Win32::Foundation::UNICODE_STRING {
         Length: (name.len() * 2) as u16,
         MaximumLength: (name.len() * 2) as u16,
@@ -597,15 +646,6 @@ fn open_relative(
         Anonymous: IO_STATUS_BLOCK_0 { Status: 0 },
         Information: 0,
     };
-    // Only items being destroyed request DELETE. Intermediates stay
-    // traversal/read-only and a root's containing directory adds exactly the
-    // rename-destination rights (FILE_ADD_FILE | FILE_DELETE_CHILD) the
-    // no-replace rename requires on its root_directory handle. Requesting
-    // DELETE on a directory held by the shell without FILE_SHARE_DELETE fails
-    // with STATUS_SHARING_VIOLATION, which is why the containing-directory mask
-    // must never include DELETE. FILE_READ_DATA == FILE_LIST_DIRECTORY, and
-    // FILE_ADD_FILE (== FILE_WRITE_DATA) also satisfies FlushFileBuffers.
-    let desired_access = access(role);
     let share_access = FILE_SHARE_READ_VALUE | FILE_SHARE_WRITE_VALUE | FILE_SHARE_DELETE_VALUE;
     // Synchronous handles only: the open-file shredder (and any other std
     // file I/O) issues synchronous ReadFile/WriteFile calls with a null
@@ -648,25 +688,9 @@ fn open_relative(
                 open_options,
             )
         } as i32;
-        if retry_status != STATUS_SUCCESS {
-            return Err(nt_error("open relative component", retry_status));
-        }
-    } else if status != STATUS_SUCCESS {
-        return Err(nt_error("open relative component", status));
+        return (retry_status, handle);
     }
-    if handle.is_null() || handle == INVALID_HANDLE_VALUE {
-        return Err(ShredError::ValidationFailed(
-            "relative native open returned an invalid handle".to_string(),
-        ));
-    }
-    // SAFETY: NtOpenFile returned a valid handle and this function assumes its
-    // ownership exactly once.
-    let owned = unsafe { OwnedHandle::from_raw_handle(handle as RawHandle) };
-    let identity = query_identity(owned.as_raw_handle())?;
-    Ok(OpenedComponent {
-        handle: owned,
-        identity,
-    })
+    (status, handle)
 }
 
 fn enumerate_handle(handle: RawHandle) -> Result<Vec<ChildName>, ShredError> {
@@ -1098,7 +1122,7 @@ mod tests {
     #[cfg(feature = "disposable-tests")]
     use std::fs;
     #[cfg(feature = "disposable-tests")]
-    use std::io::Write;
+    use std::io::{Read, Seek, SeekFrom, Write};
     #[cfg(feature = "disposable-tests")]
     use std::os::windows::fs::{symlink_dir, symlink_file};
     #[cfg(feature = "disposable-tests")]
@@ -1296,7 +1320,6 @@ mod tests {
         assert!(!root_path.exists());
     }
 
-    #[cfg(feature = "disposable-tests")]
     fn open_directory_handle(path: &Path, access: u32, share: u32) -> std::io::Result<OwnedHandle> {
         let wide = path
             .as_os_str()
@@ -1328,34 +1351,221 @@ mod tests {
         Ok(unsafe { OwnedHandle::from_raw_handle(handle.0 as RawHandle) })
     }
 
-    /// A drive that grants "Modify" does not let its users delete a folder's
-    /// children by the folder's rights. Checking a target only reads.
+    /// A deny entry on `folder` for the current user, removed on drop.
+    struct DeniedAcl {
+        folder: PathBuf,
+        user: String,
+    }
+
+    impl DeniedAcl {
+        fn deny(folder: &Path, rights: &str) -> Self {
+            let user = std::env::var("USERNAME").expect("user name");
+            let status = std::process::Command::new("icacls")
+                .arg(folder)
+                .args(["/deny", &format!("{user}:{rights}")])
+                .stdout(std::process::Stdio::null())
+                .status()
+                .expect("run icacls");
+            assert!(status.success(), "deny {rights}");
+            Self {
+                folder: folder.to_path_buf(),
+                user,
+            }
+        }
+    }
+
+    impl Drop for DeniedAcl {
+        fn drop(&mut self) {
+            if self.folder.exists() {
+                let _ = std::process::Command::new("icacls")
+                    .arg(&self.folder)
+                    .args(["/remove:d", &self.user])
+                    .stdout(std::process::Stdio::null())
+                    .status();
+            }
+        }
+    }
+
+    fn canonical_folder(folder: &Path) -> PathBuf {
+        crate::shredder::policy::without_verbatim_prefix(
+            std::fs::canonicalize(folder).expect("canonical folder"),
+        )
+    }
+
+    /// A drive that grants "Modify" does not grant FILE_DELETE_CHILD. Parent
+    /// and listing opens retry once without it on access denied, while
+    /// checking a target only reads.
     #[test]
     fn checking_needs_no_rename_rights_on_the_containing_folder() {
         let directory = tempfile::tempdir().expect("temporary directory");
         let folder = directory.path().join("modify-only");
         std::fs::create_dir(&folder).expect("create folder");
-        let user = std::env::var("USERNAME").expect("user name");
-        let icacls = |arguments: &[&str]| {
-            let status = std::process::Command::new("icacls")
-                .arg(&folder)
-                .args(arguments)
-                .stdout(std::process::Stdio::null())
-                .status()
-                .expect("run icacls");
-            assert!(status.success(), "{arguments:?}");
-        };
-        icacls(&["/deny", &format!("{user}:(DC)")]);
+        let denied = DeniedAcl::deny(&folder, "(DC)");
         let io = WindowsSecureTreeIo::new();
-        let folder_path = std::fs::canonicalize(&folder).expect("canonical folder");
-        let folder_path = crate::shredder::policy::without_verbatim_prefix(folder_path);
+        let folder_path = canonical_folder(&folder);
+        let share = FILE_SHARE_READ_VALUE | FILE_SHARE_WRITE_VALUE | FILE_SHARE_DELETE_VALUE;
 
+        let full_mask = open_directory_handle(&folder_path, access(OpenRole::RenameParent), share);
         let for_deletion = io.open_dir_nofollow(&folder_path).map(|_| ());
         let for_check = io.open_dir_for_check(&folder_path).map(|_| ());
+        drop(denied);
 
-        icacls(&["/remove:d", &user]);
-        assert!(for_deletion.is_err(), "the denial did not take effect");
+        assert_eq!(
+            full_mask
+                .expect_err("the denial did not take effect")
+                .raw_os_error(),
+            Some(5)
+        );
+        for_deletion.expect("parent open retries without FILE_DELETE_CHILD");
         for_check.expect("open for checking");
+    }
+
+    /// FILE_ADD_FILE is needed to rename in the folder, so the retry drops
+    /// only FILE_DELETE_CHILD: a refused add-file open still fails.
+    #[test]
+    fn refused_add_file_is_not_dropped_by_the_retry() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let folder = directory.path().join("no-add-file");
+        std::fs::create_dir(&folder).expect("create folder");
+        let denied = DeniedAcl::deny(&folder, "(WD)");
+        let io = WindowsSecureTreeIo::new();
+        let folder_path = canonical_folder(&folder);
+
+        let opened = io.open_dir_nofollow(&folder_path);
+
+        drop(denied);
+        let error = opened.expect_err("the FILE_ADD_FILE denial did not take effect");
+        assert_eq!(error.failure_reason(), FailureReason::PermissionDenied);
+        io.open_dir_nofollow(&folder_path)
+            .expect("open after removing the deny");
+    }
+
+    /// Only parent and listing opens may drop FILE_DELETE_CHILD; the item open
+    /// keeps DELETE and never retries.
+    #[test]
+    fn only_parent_and_listing_opens_retry_without_delete_child() {
+        for role in [OpenRole::RenameParent, OpenRole::List] {
+            let retry = access_without_delete_child(role).expect("parent and listing retry");
+            assert_eq!(retry & FILE_DELETE_CHILD, 0);
+            assert_eq!(retry, access(role) & !FILE_DELETE_CHILD);
+            assert_ne!(retry & FILE_ADD_FILE, 0);
+        }
+        for role in [OpenRole::Inspect, OpenRole::Traverse, OpenRole::Destructive] {
+            assert!(access_without_delete_child(role).is_none());
+        }
+        assert_ne!(access(OpenRole::Destructive) & DELETE, 0);
+    }
+
+    /// A folder that denies FILE_DELETE_CHILD can still lose a file root:
+    /// the parent open retries without it, rename and delete do not need it.
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn denied_delete_child_folder_still_deletes_a_file_root() {
+        crate::test_support::require_disposable();
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let folder = fixture.path().join("modify-only");
+        fs::create_dir(&folder).expect("create folder");
+        let file_path = folder.join("secret.txt");
+        fs::write(&file_path, b"top secret").expect("target file");
+        let denied = DeniedAcl::deny(&folder, "(DC)");
+        let folder_path = canonical_folder(&folder);
+        let io = WindowsSecureTreeIo::new();
+
+        execute_file_root_through_real_adapter(&io, &folder_path.join("secret.txt"));
+
+        drop(denied);
+        assert!(!file_path.exists(), "file root must be destroyed");
+        assert!(folder.exists(), "containing folder must survive");
+    }
+
+    /// Listing a folder that denies FILE_DELETE_CHILD retries without it too.
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn denied_delete_child_folder_is_listed_and_emptied() {
+        crate::test_support::require_disposable();
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let folder = fixture.path().join("modify-only");
+        fs::create_dir(&folder).expect("create folder");
+        let child_path = folder.join("secret.txt");
+        fs::write(&child_path, b"top secret").expect("child file");
+        let denied = DeniedAcl::deny(&folder, "(DC)");
+        let io = WindowsSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open parent");
+        let root = io
+            .inspect(&parent, OsStr::new("modify-only"))
+            .expect("inspect folder");
+        let listing = io
+            .open_directory(&root)
+            .expect("list folder without FILE_DELETE_CHILD");
+        let names: Vec<OsString> = io
+            .enumerate(&listing)
+            .expect("enumerate folder")
+            .into_iter()
+            .map(|name| name.as_os_str().to_os_string())
+            .collect();
+        assert_eq!(names, vec![OsString::from("secret.txt")]);
+        let child = io
+            .inspect(&listing, OsStr::new("secret.txt"))
+            .expect("inspect child");
+        let mut file = io
+            .open_regular_for_shred(&child)
+            .expect("open child for shred");
+        file.write_all(&[0u8; 10]).expect("overwrite child");
+        drop(file);
+        io.rename_noreplace(&listing, &child, OsStr::new("renamed.txt"))
+            .expect("rename child without FILE_DELETE_CHILD");
+        assert_eq!(
+            io.unlink_leaf(&listing, &child).expect("unlink child"),
+            Removal::Confirmed
+        );
+        io.remove_empty_dir(&parent, &root)
+            .expect("remove emptied folder");
+
+        drop(denied);
+        assert!(!child_path.exists(), "child file must be destroyed");
+        assert!(!folder.join("renamed.txt").exists());
+        assert!(!folder.exists(), "folder must be removed");
+    }
+
+    /// When the folder starts refusing FILE_ADD_FILE after the parent handle
+    /// is open, the overwrite still happens and the rename fails after it.
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn refused_add_file_makes_rename_fail_after_overwrite() {
+        crate::test_support::require_disposable();
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let folder = fixture.path().join("no-add-file");
+        fs::create_dir(&folder).expect("create folder");
+        let file_path = folder.join("secret.txt");
+        fs::write(&file_path, b"secret-original").expect("target file");
+        let io = WindowsSecureTreeIo::new();
+        let folder_path = canonical_folder(&folder);
+        let parent = io
+            .open_dir_nofollow(&folder_path)
+            .expect("open parent before the denial");
+        let denied = DeniedAcl::deny(&folder, "(WD)");
+        let node = io
+            .inspect(&parent, OsStr::new("secret.txt"))
+            .expect("inspect target");
+        let mut file = io
+            .open_regular_for_shred(&node)
+            .expect("open target for shred");
+        file.write_all(b"overwritten-data")
+            .expect("overwrite target");
+        file.flush().expect("flush overwrite");
+        let rename = io.rename_noreplace(&parent, &node, OsStr::new("renamed.txt"));
+        let mut content = Vec::new();
+        file.seek(SeekFrom::Start(0)).expect("rewind target");
+        file.read_to_end(&mut content)
+            .expect("read overwritten target");
+        drop(file);
+        drop(denied);
+
+        let error = rename.expect_err("rename must fail when FILE_ADD_FILE is refused");
+        assert_eq!(error.failure_reason(), FailureReason::PermissionDenied);
+        assert_eq!(content, b"overwritten-data");
+        assert!(!folder.join("renamed.txt").exists());
+        assert!(file_path.exists(), "the target keeps its name");
     }
 
     /// Holds `path` open like the shell does: a share mode that excludes
