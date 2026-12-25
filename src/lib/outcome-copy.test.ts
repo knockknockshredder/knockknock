@@ -40,6 +40,7 @@ const RECOVERABLE_REASONS: RecoverableReason[] = [
   "removal_not_confirmed",
   "encrypted",
   "download_note_in_metadata",
+  "changed_after_overwrite",
 ];
 
 const FAILURE_REASONS: FailureReason[] = [
@@ -123,6 +124,7 @@ describe("outcome copy", () => {
       encrypted: "File is encrypted",
       download_note_in_metadata:
         "The small \"downloaded from\" note may remain",
+      changed_after_overwrite: "May have changed after the overwrite",
     });
   });
 

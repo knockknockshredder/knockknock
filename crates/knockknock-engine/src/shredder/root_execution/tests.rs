@@ -22,9 +22,11 @@ use crate::shredder::types::{
 };
 #[cfg(feature = "disposable-tests")]
 use crate::shredder::{validate_open_handle_link_count, PolicyFileShredder};
+use std::collections::hash_map::Entry;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
+use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
@@ -102,6 +104,12 @@ struct FakeIo {
     /// File identifiers of parent directories, when not the handle number.
     parent_ids: HashMap<PathBuf, u128>,
     fail_open_dir: HashMap<PathBuf, FailureReason>,
+    /// The content behind each node, so that its size and write time are real.
+    content: Mutex<HashMap<u64, File>>,
+    /// Another program writes into these files while they wait for removal.
+    written_while_waiting: HashSet<u64>,
+    /// The state of these files cannot be read once they wait for removal.
+    unreadable_while_waiting: HashSet<u64>,
 }
 
 impl FakeIo {
@@ -148,6 +156,9 @@ impl FakeIo {
             looked_at: Mutex::new(HashSet::new()),
             parent_ids: HashMap::new(),
             fail_open_dir: HashMap::new(),
+            content: Mutex::new(HashMap::new()),
+            written_while_waiting: HashSet::new(),
+            unreadable_while_waiting: HashSet::new(),
         }
     }
 
@@ -174,6 +185,16 @@ impl FakeIo {
 
     fn fail_open_dir(mut self, path: PathBuf, reason: FailureReason) -> Self {
         self.fail_open_dir.insert(path, reason);
+        self
+    }
+
+    fn written_while_waiting(mut self, handle: u64) -> Self {
+        self.written_while_waiting.insert(handle);
+        self
+    }
+
+    fn unreadable_while_waiting(mut self, handle: u64) -> Self {
+        self.unreadable_while_waiting.insert(handle);
         self
     }
 
@@ -568,10 +589,20 @@ impl SecureTreeIo for FakeIo {
         Ok(self.folder_streams)
     }
 
-    fn read_only(&self, _node: &NodeHandle) -> Result<File, ShredError> {
+    fn read_only(&self, node: &NodeHandle) -> Result<File, ShredError> {
         self.record("read_only");
-        tempfile::tempfile()
-            .map_err(|error| ShredError::from_io_error(PathBuf::from("fake"), error))
+        let fake = |error| ShredError::from_io_error(PathBuf::from("fake"), error);
+        if self.unreadable_while_waiting.contains(&node.id())
+            && self.renamed.lock().unwrap().contains_key(&node.id())
+        {
+            return Err(not_found());
+        }
+        let mut content = self.content.lock().unwrap();
+        let file = match content.entry(node.id()) {
+            Entry::Occupied(file) => file.into_mut(),
+            Entry::Vacant(slot) => slot.insert(tempfile::tempfile().map_err(fake)?),
+        };
+        file.try_clone().map_err(fake)
     }
 
     fn is_reparse_file(&self, node: &NodeHandle) -> Result<bool, ShredError> {
@@ -621,6 +652,12 @@ impl SecureTreeIo for FakeIo {
             ));
         }
         events.renames.push((node.id(), new_name.to_os_string()));
+        // The rename comes after the file waited for the rest of its folder.
+        if self.written_while_waiting.contains(&node.id()) {
+            if let Some(file) = self.content.lock().unwrap().get_mut(&node.id()) {
+                file.write_all(b"new content").expect("write the fake file");
+            }
+        }
         self.renamed
             .lock()
             .unwrap()
@@ -3751,3 +3788,59 @@ fn a_read_only_file_mount_root_that_is_kept_gets_its_read_only_state_back() {
 
 /// Crash recovery and the batched removal it has to undo.
 mod recovery;
+
+#[test]
+fn content_written_while_a_file_waits_is_never_reported_overwritten() {
+    for unreadable in [false, true] {
+        let root = home_child("changed-while-waiting");
+        let io = FakeIo::new()
+            .root(
+                root.clone(),
+                1,
+                directory(1, vec![(2, "first"), (3, "second")]),
+            )
+            .add_node(2, regular(2))
+            .add_node(3, regular(3));
+        let io = if unreadable {
+            io.unreadable_while_waiting(2)
+        } else {
+            io.written_while_waiting(2)
+        };
+
+        let result = run(
+            request(&[(&root, TargetKind::Directory)]),
+            &io,
+            &FakeShredder::new(),
+        );
+
+        let outcome = &result.roots[0];
+        assert!(outcome.root_removed, "{:?}", outcome.failures);
+        assert_eq!(outcome.files_overwritten, 1);
+        assert_eq!(outcome.files_may_be_recoverable, 1);
+        assert_eq!(
+            outcome.recoverable_reasons,
+            [ReasonCountDto {
+                reason: RecoverableReason::ChangedAfterOverwrite,
+                count: 1
+            }]
+        );
+    }
+}
+
+#[test]
+fn content_written_into_a_selected_file_before_its_removal_is_not_reported_overwritten() {
+    let root = home_child("changed-selected-file");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, regular(1))
+        .written_while_waiting(1);
+
+    let result = run(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert!(result.roots[0].root_removed);
+    assert_eq!(result.roots[0].files_overwritten, 0);
+    assert_eq!(result.roots[0].files_may_be_recoverable, 1);
+}

@@ -9,12 +9,14 @@ use crate::shredder::root_execution::types::{
     BatchRootResult, ExecuteRootRequest, ExecuteRootsRequest, RootResultDto, RootStatus, TargetKind,
 };
 use crate::shredder::traits::ProgressReporter;
-use crate::shredder::types::{DeletionMethod, DeletionPolicy, FailureReason, WriteCheck};
-#[cfg(unix)]
+use crate::shredder::types::{
+    DeletionMethod, DeletionPolicy, FailureReason, RecoverableReason, WriteCheck,
+};
 use crate::shredder::{ShredError, ShredResult};
 use crate::test_support::tiny_file_status;
+use std::io::Write as _;
 use std::path::PathBuf;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 /// A real directory under the real home directory, removed on drop.
 ///
@@ -1070,4 +1072,53 @@ fn deletion_works_while_fat_volumes_are_mounted() {
         assert!(!file.exists() && !folder.exists(), "{}", volume.display());
         assert_eq!(std::fs::read(&neighbour).expect("neighbour"), b"content");
     }
+}
+
+/// A file that is written again while the rest of its folder is overwritten
+/// is removed, but its new content was never overwritten.
+#[test]
+fn a_file_written_after_its_overwrite_is_not_reported_overwritten() {
+    /// Appends to the first file once the second one is started.
+    struct WriteAgain(Mutex<Option<PathBuf>>);
+    impl ProgressReporter for WriteAgain {
+        fn on_file_start(&self, path: &std::path::Path, _: u64) {
+            let mut first = self.0.lock().expect("first file");
+            match first.as_ref() {
+                None => *first = Some(path.to_path_buf()),
+                Some(first) => std::fs::OpenOptions::new()
+                    .append(true)
+                    .open(first)
+                    .and_then(|mut file| file.write_all(b"written again"))
+                    .expect("write the waiting file"),
+            }
+        }
+        fn on_pass_start(&self, _: u32, _: u32) {}
+        fn on_progress(&self, _: u64, _: u64) {}
+        fn on_pass_complete(&self, _: u32, _: u32) {}
+        fn on_file_complete(&self, _: &std::path::Path, _: &ShredResult, _: u32) {}
+        fn on_error(&self, _: &std::path::Path, _: &ShredError) {}
+        fn on_warning(&self, _: &std::path::Path, _: &str) {}
+    }
+
+    let home = temp_home();
+    let folder = home.inner().join("folder");
+    std::fs::create_dir(&folder).expect("folder");
+    for name in ["first.txt", "second.txt"] {
+        std::fs::write(folder.join(name), b"original data").expect("fixture");
+    }
+
+    let result = run_with_progress(
+        ExecuteRootsRequest {
+            roots: vec![root_request("folder", &folder, TargetKind::Directory)],
+        },
+        Arc::new(WriteAgain(Mutex::new(None))),
+    );
+
+    let root = &result.roots[0];
+    assert!(root.root_removed, "failures: {:?}", root.failures);
+    let changed = root
+        .recoverable_reasons
+        .iter()
+        .find(|entry| entry.reason == RecoverableReason::ChangedAfterOverwrite);
+    assert_eq!(changed.map(|entry| entry.count), Some(1));
 }

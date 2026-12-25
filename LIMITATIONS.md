@@ -307,6 +307,7 @@ This is intended to make unresolved operations visible and recoverable at the **
 * On Linux and macOS a different drive can reuse the device number and folder identifier of an unplugged one, such as at a drive root. The record is then dropped as already done, and the renamed file stays on the unplugged drive.
 * Two running copies of the app are not coordinated: one can recover a file the other is deleting.
 * If the journal cannot be used, files are deleted under their original names.
+* A change made to an overwritten file before its removal is noticed by size and write time only: a write that keeps both (coarse file times, a reset time, some memory-mapped writes, a program that still holds the file open) goes unnoticed.
 
 Unexpected conditions can still occur, including:
 

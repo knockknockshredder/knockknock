@@ -219,7 +219,8 @@ export type RecoverableReason =
   | "stream_overwrite_failed"
   | "removal_not_confirmed"
   | "encrypted"
-  | "download_note_in_metadata";
+  | "download_note_in_metadata"
+  | "changed_after_overwrite";
 
 export type FailureReason =
   | "not_found"

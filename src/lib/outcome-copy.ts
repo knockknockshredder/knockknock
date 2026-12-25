@@ -53,6 +53,7 @@ export const RECOVERABLE_REASON_COPY: Record<RecoverableReason, string> = {
   removal_not_confirmed: "Removal could not be confirmed",
   encrypted: "File is encrypted",
   download_note_in_metadata: "The small \"downloaded from\" note may remain",
+  changed_after_overwrite: "May have changed after the overwrite",
 };
 
 export const FAILURE_REASON_COPY: Record<FailureReason, string> = {

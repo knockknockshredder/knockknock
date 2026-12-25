@@ -37,6 +37,9 @@ pub enum RecoverableReason {
     Encrypted,
     /// Only the small "downloaded from" stream stayed in the MFT record.
     DownloadNoteInMetadata,
+    /// Another program changed the file, or may have, while it waited to be
+    /// removed.
+    ChangedAfterOverwrite,
 }
 
 /// Why an item is still there.
@@ -300,6 +303,7 @@ mod tests {
             (RemovalNotConfirmed, "removal_not_confirmed"),
             (Encrypted, "encrypted"),
             (DownloadNoteInMetadata, "download_note_in_metadata"),
+            (ChangedAfterOverwrite, "changed_after_overwrite"),
         ] {
             assert_snake_case_round_trip(reason, expected);
         }

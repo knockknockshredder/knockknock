@@ -44,6 +44,7 @@ describe("root execution contract", () => {
       | "removal_not_confirmed"
       | "encrypted"
       | "download_note_in_metadata"
+      | "changed_after_overwrite"
     >();
     expectTypeOf<FailureReason>().toEqualTypeOf<
       | "not_found"

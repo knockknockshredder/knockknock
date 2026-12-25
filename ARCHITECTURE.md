@@ -455,6 +455,8 @@ ask again where the content and streams are stored
    ↓
 close destructive write handle
    ↓
+note the file's size and write time
+   ↓
 journal the pending names (one write for a folder's files)
    ↓
 randomized rename
@@ -470,7 +472,7 @@ clear the journal entries
 
 Zero-length files skip the overwrite, sync, and write-check stages of their main content.
 
-A file is reported overwritten only when the storage kept its content and streams in place, the length is unchanged, every pass and sync succeeded, the write check did not fail and the removal was confirmed. On Windows, a folder's named streams are overwritten after its contents and before it is removed, and a reparse file that is no link is removed without being written to.
+A file is reported overwritten only when the storage kept its content and streams in place, the length is unchanged, every pass and sync succeeded, the write check did not fail and the removal was confirmed. Right before the unlink the size and write time are compared with those noted after the overwrite; a file that differs, or cannot be read, is still removed and reported as possibly recoverable. On Windows, a folder's named streams are overwritten after its contents and before it is removed, and a reparse file that is no link is removed without being written to.
 
 The v2 lifecycle contains no truncate step and does not request TRIM or other deallocation. Optional free-space cleanup is a separate step after deletion (see `cleanup`).
 

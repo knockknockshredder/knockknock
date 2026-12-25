@@ -14,6 +14,7 @@ use crate::shredder::types::{
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
+use std::time::SystemTime;
 
 const MAX_DEPTH: usize = 50;
 
@@ -456,7 +457,13 @@ struct Item<'a> {
 struct Removed {
     gone: bool,
     confirmed: bool,
+    /// The content was not shown to be what the overwrite left.
+    changed: bool,
 }
+
+/// Size and write time. Our own rename and restored read-only state leave both
+/// alone, unlike the change time.
+type ContentState = (u64, SystemTime);
 
 /// Why an item was not removed, and the path its name has now.
 struct FailedRemoval {
@@ -470,6 +477,8 @@ struct FailedRemoval {
 struct Queued {
     path: PathBuf,
     identity: NodeIdentity,
+    /// What the overwrite left, None when it could not be read.
+    state: Option<ContentState>,
     /// Where the file is, for the protection check.
     within: Place,
     /// The handle the file was overwritten through, when the file is removed
@@ -867,7 +876,7 @@ impl Run<'_> {
     }
 
     fn confirm(&self, parent: &DirHandle, removal: Removal) -> Removed {
-        removed(removal, self.io.sync_parent(parent).is_ok())
+        removed(removal, self.io.sync_parent(parent).is_ok(), false)
     }
 
     fn directory(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
@@ -1166,6 +1175,7 @@ impl Run<'_> {
         let mut queued = Queued {
             path: item.path.to_path_buf(),
             identity: item.identity,
+            state: None,
             within: item.within,
             held: None,
             read_only,
@@ -1175,10 +1185,18 @@ impl Run<'_> {
         match queue {
             // Restoring a read-only state needs the handle that cleared it.
             Some(queue) if !read_only => {
+                // Windows can set the write time as late as the close of the
+                // handle that wrote, so the state is read on a new one.
+                self.io.close(&item.node);
+                let name = item.path.file_name().unwrap_or_default();
+                queued.state = self
+                    .on_same_file(item.parent, &queued, name, |node| self.content_state(node))
+                    .ok();
                 queue.push(queued);
                 Presence::Queued
             }
             _ => {
+                queued.state = self.content_state(&item.node).ok();
                 queued.held = Some(item.node);
                 self.remove_queued(item.parent, std::slice::from_ref(&queued), tally)
             }
@@ -1289,10 +1307,12 @@ impl Run<'_> {
         for (file, outcome) in files.iter().zip(outcomes) {
             match outcome {
                 Ok(removed) => {
-                    let reason = if removed.confirmed {
-                        file.reason
-                    } else {
+                    let reason = if !removed.confirmed {
                         Some(RecoverableReason::RemovalNotConfirmed)
+                    } else if removed.changed {
+                        Some(RecoverableReason::ChangedAfterOverwrite)
+                    } else {
+                        file.reason
                     };
                     self.record_file(&file.path, tally, reason);
                     if presence == Presence::Gone {
@@ -1367,9 +1387,7 @@ impl Run<'_> {
                     &format!("removed without hiding its name: {why}"),
                 );
                 let name = file.path.file_name().unwrap_or_default();
-                self.on_file(parent, file, name, |node| {
-                    self.io.unlink_leaf(&parent, node)
-                })
+                self.unlink_overwritten(parent, file, name)
             })
             .collect();
         let synced = self.io.sync_parent(&parent).is_ok();
@@ -1378,7 +1396,7 @@ impl Run<'_> {
             .zip(removals)
             .map(|(file, removal)| {
                 removal
-                    .map(|removal| removed(removal, synced))
+                    .map(|(removal, changed)| removed(removal, synced, changed))
                     .map_err(|error| FailedRemoval {
                         path: file.path.clone(),
                         error,
@@ -1429,7 +1447,7 @@ impl Run<'_> {
                 }
             }
         }
-        let removals: Vec<Result<Removal, FailedRemoval>> = files
+        let removals: Vec<Result<(Removal, bool), FailedRemoval>> = files
             .iter()
             .zip(records)
             .zip(failures)
@@ -1437,16 +1455,14 @@ impl Run<'_> {
                 if let Some(failure) = failure {
                     return Err(failure);
                 }
-                self.on_file(parent, file, name, |node| {
-                    self.io.unlink_leaf(&parent, node)
-                })
-                .map_err(|error| self.roll_back(parent, file, name, error, "deletion failed"))
+                self.unlink_overwritten(parent, file, name)
+                    .map_err(|error| self.roll_back(parent, file, name, error, "deletion failed"))
             })
             .collect();
         let synced = removals.iter().all(Result::is_err) || self.io.sync_parent(&parent).is_ok();
         let outcomes: Vec<Result<Removed, FailedRemoval>> = removals
             .into_iter()
-            .map(|removal| removal.map(|removal| removed(removal, synced)))
+            .map(|removal| removal.map(|(removal, changed)| removed(removal, synced, changed)))
             .collect();
 
         // A file that is gone, or back at its own name, needs no record. Any
@@ -1464,6 +1480,27 @@ impl Run<'_> {
             self.progress.on_warning(&files[0].path, &error.to_string());
         }
         outcomes
+    }
+
+    /// Unlink a file that was overwritten earlier. Also says whether its
+    /// content may have changed since.
+    fn unlink_overwritten(
+        &self,
+        parent: DirHandle,
+        file: &Queued,
+        name: &OsStr,
+    ) -> Result<(Removal, bool), ShredError> {
+        self.on_file(parent, file, name, |node| {
+            let unchanged = file.state.is_some() && self.content_state(node).ok() == file.state;
+            Ok((self.io.unlink_leaf(&parent, node)?, !unchanged))
+        })
+    }
+
+    fn content_state(&self, node: &NodeHandle) -> Result<ContentState, ShredError> {
+        let metadata = self.io.read_only(node)?.metadata();
+        metadata
+            .and_then(|metadata| Ok((metadata.len(), metadata.modified()?)))
+            .map_err(|error| ShredError::refused(FailureReason::Io, error.to_string()))
     }
 
     /// Run `act` on a handle to the file at `name`, after checking there that
@@ -1559,11 +1596,12 @@ impl Run<'_> {
     }
 }
 
-fn removed(removal: Removal, synced: bool) -> Removed {
+fn removed(removal: Removal, synced: bool, changed: bool) -> Removed {
     let gone = removal == Removal::Confirmed;
     Removed {
         gone,
         confirmed: gone && synced,
+        changed,
     }
 }
 
