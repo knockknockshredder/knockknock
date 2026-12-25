@@ -2,7 +2,7 @@
 //! node is deleted. Every stream is opened relative to the node's own handle,
 //! so no path is resolved again.
 
-use crate::shredder::engine::{self, OverwriteState};
+use crate::shredder::engine::{self, OverwriteOutcome, OverwriteState};
 use crate::shredder::errors::ShredError;
 use crate::shredder::progress::NoopProgressReporter;
 use crate::shredder::storage::{
@@ -40,6 +40,22 @@ pub struct OverwrittenStreams {
     listed: Vec<Listed>,
     expectation: OverwriteExpectation,
     bytes: u64,
+    write_check: WriteCheckOutcome,
+}
+
+/// Not every named stream could be overwritten.
+#[derive(Debug)]
+pub struct StreamFailure {
+    pub error: ShredError,
+    /// What was written all the same, into any stream of the node.
+    pub bytes: u64,
+}
+
+/// One overwritten stream, or the sum of them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Written {
+    bytes: u64,
+    write_check: WriteCheckOutcome,
 }
 
 impl OverwrittenStreams {
@@ -51,6 +67,11 @@ impl OverwrittenStreams {
     /// How many bytes the passes wrote into them.
     pub fn bytes(&self) -> u64 {
         self.bytes
+    }
+
+    /// The worst of the write checks of all streams.
+    pub fn write_check(&self) -> WriteCheckOutcome {
+        self.write_check
     }
 
     /// The answer for the node and its streams. Call it just before the node is
@@ -74,7 +95,7 @@ impl OverwrittenStreams {
 
 /// Overwrite every named stream of `node` (a file or a folder) with `policy`.
 ///
-/// A stream that cannot be overwritten or fails its write check is an error;
+/// A stream that cannot be overwritten or fails its write check is a failure;
 /// the other streams are still overwritten first. The main stream is not
 /// touched.
 ///
@@ -84,28 +105,52 @@ impl OverwrittenStreams {
 pub fn overwrite_named_streams(
     node: BorrowedHandle,
     policy: DeletionPolicy,
-) -> Result<OverwrittenStreams, ShredError> {
-    let listed = list_streams(node)?;
+) -> Result<OverwrittenStreams, StreamFailure> {
+    let listed = list_streams(node).map_err(|error| StreamFailure { error, bytes: 0 })?;
     let mut found = Vec::new();
+    let all = total(listed.iter().map(|(name, _)| {
+        overwrite_stream(node, name, policy).map(|(expectation, written)| {
+            found.push((name.as_slice(), expectation));
+            written
+        })
+    }))?;
+    let expectation = combine(&found);
+    Ok(OverwrittenStreams {
+        listed,
+        expectation,
+        bytes: all.bytes,
+        write_check: all.write_check,
+    })
+}
+
+/// Add up the streams. Every one is tried; the first failure is returned, with
+/// the bytes written into all of them.
+fn total(
+    streams: impl Iterator<Item = Result<Written, StreamFailure>>,
+) -> Result<Written, StreamFailure> {
+    let mut all = Written {
+        bytes: 0,
+        write_check: WriteCheckOutcome::NotRun,
+    };
     let mut failure = None;
-    let mut bytes = 0;
-    for (name, _) in &listed {
-        match overwrite_stream(node, name, policy) {
-            Ok((expectation, written)) => {
-                bytes += written;
-                found.push((name.as_slice(), expectation));
+    for stream in streams {
+        match stream {
+            Ok(written) => {
+                all.bytes += written.bytes;
+                all.write_check = all.write_check.max(written.write_check);
             }
-            Err(error) => failure = failure.or(Some(error)),
+            Err(StreamFailure { error, bytes }) => {
+                all.bytes += bytes;
+                failure = failure.or(Some(error));
+            }
         }
     }
-    let expectation = combine(&found);
     match failure {
-        Some(error) => Err(error),
-        None => Ok(OverwrittenStreams {
-            listed,
-            expectation,
-            bytes,
+        Some(error) => Err(StreamFailure {
+            error,
+            bytes: all.bytes,
         }),
+        None => Ok(all),
     }
 }
 
@@ -145,28 +190,43 @@ fn overwrite_stream(
     node: BorrowedHandle,
     name: &[u16],
     policy: DeletionPolicy,
-) -> Result<(OverwriteExpectation, u64), ShredError> {
+) -> Result<(OverwriteExpectation, Written), StreamFailure> {
     // Only for error messages; nothing is opened by this.
     let label = PathBuf::from(OsString::from_wide(name));
-    let io_error = |error| ShredError::from_io_error(label.clone(), error);
+    let unwritten = |error| StreamFailure { error, bytes: 0 };
+    let io_error = |error| unwritten(ShredError::from_io_error(label.clone(), error));
     let mut stream = open_stream(node, name).map_err(io_error)?;
     let before = record_before_write(&stream, Backing::named_stream()).map_err(io_error)?;
-    let mut outcome = engine::overwrite_file(
+    let outcome = engine::overwrite_file(
         &mut stream,
         before.len(),
         policy,
         &NoopProgressReporter,
         &label,
-    )?;
+    )
+    .map_err(unwritten)?;
+    let written = judge(outcome, label)?;
+    Ok((before.after_sync(&stream), written))
+}
+
+/// A stream counts as overwritten only when every pass was written and synced
+/// and the write check did not fail.
+fn judge(mut outcome: OverwriteOutcome, label: PathBuf) -> Result<Written, StreamFailure> {
     if outcome.state != OverwriteState::Completed
         || outcome.write_check == WriteCheckOutcome::Failed
     {
-        return Err(outcome
-            .issues
-            .pop()
-            .unwrap_or(ShredError::WriteCheckFailed { path: label }));
+        return Err(StreamFailure {
+            error: outcome
+                .issues
+                .pop()
+                .unwrap_or(ShredError::WriteCheckFailed { path: label }),
+            bytes: outcome.bytes_written,
+        });
     }
-    Ok((before.after_sync(&stream), outcome.bytes_written))
+    Ok(Written {
+        bytes: outcome.bytes_written,
+        write_check: outcome.write_check,
+    })
 }
 
 /// The streams other than the main one.
@@ -359,6 +419,67 @@ mod tests {
         }
     }
 
+    fn outcome(state: OverwriteState, write_check: WriteCheckOutcome) -> OverwriteOutcome {
+        OverwriteOutcome {
+            state,
+            bytes_written: 7,
+            passes_completed: 1,
+            write_check,
+            issues: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_stream_that_was_not_fully_written_or_checked_is_a_failure() {
+        use WriteCheckOutcome::{Failed, NotRun, Passed, PassedCached};
+        let judged = |state, check| judge(outcome(state, check), PathBuf::from("s"));
+        for (state, check) in [
+            (OverwriteState::Completed, Failed),
+            (OverwriteState::Partial, NotRun),
+        ] {
+            let failure = judged(state, check).expect_err("not overwritten");
+            assert_eq!(failure.bytes, 7, "{state:?} {check:?}");
+        }
+        for check in [NotRun, Passed, PassedCached] {
+            let written = judged(OverwriteState::Completed, check).expect("overwritten");
+            assert_eq!((written.bytes, written.write_check), (7, check));
+        }
+    }
+
+    #[test]
+    fn a_failure_keeps_the_bytes_of_every_stream() {
+        let written = |bytes| {
+            Ok(Written {
+                bytes,
+                write_check: WriteCheckOutcome::Passed,
+            })
+        };
+        let failed = |bytes| {
+            Err(StreamFailure {
+                error: ShredError::WriteCheckFailed {
+                    path: PathBuf::from("s"),
+                },
+                bytes,
+            })
+        };
+        let failure =
+            total([written(1), failed(2), written(4)].into_iter()).expect_err("one stream failed");
+        assert_eq!(failure.bytes, 7);
+    }
+
+    #[test]
+    fn one_cached_write_check_makes_all_streams_cached() {
+        use WriteCheckOutcome::{Passed, PassedCached};
+        let streams = [PassedCached, Passed].map(|write_check| {
+            Ok(Written {
+                bytes: 1,
+                write_check,
+            })
+        });
+        let all = total(streams.into_iter()).expect("no failure");
+        assert_eq!(all.write_check, PassedCached);
+    }
+
     fn open_node(path: &std::path::Path) -> File {
         use std::os::windows::fs::OpenOptionsExt;
         use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
@@ -383,6 +504,7 @@ mod tests {
             listed: list_streams(node.as_handle()).unwrap(),
             expectation: OverwriteExpectation::InPlace,
             bytes: 0,
+            write_check: WriteCheckOutcome::NotRun,
         };
         let incomplete = not_in_place(RecoverableReason::OverwriteIncomplete);
         let confirm = |streams: OverwrittenStreams| {

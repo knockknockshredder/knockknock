@@ -167,9 +167,12 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
         #[cfg(windows)]
         let streams = streams::overwrite_named_streams(file.as_handle(), self.policy);
         #[cfg(windows)]
-        let stream_bytes = streams.as_ref().map_or(0, |streams| streams.bytes());
+        let (stream_bytes, stream_check) = match &streams {
+            Ok(streams) => (streams.bytes(), streams.write_check()),
+            Err(failure) => (failure.bytes, WriteCheckOutcome::NotRun),
+        };
         #[cfg(not(windows))]
-        let stream_bytes = 0;
+        let (stream_bytes, stream_check) = (0, WriteCheckOutcome::NotRun);
         let outcome = match engine::overwrite_file(
             &mut file,
             file_size,
@@ -204,8 +207,8 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
         #[cfg(windows)]
         let reason = match streams {
             Ok(streams) => streams.confirm(file.as_handle(), main).reason(),
-            Err(error) => {
-                issues.push(error);
+            Err(failure) => {
+                issues.push(failure.error);
                 main.reason()
                     .or(Some(RecoverableReason::StreamOverwriteFailed))
             }
@@ -219,7 +222,7 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
         });
         let result = FileShredResult {
             overwrite_state: outcome.state,
-            write_check_status: outcome.write_check,
+            write_check_status: outcome.write_check.max(stream_check),
             bytes_shredded: outcome.bytes_written + stream_bytes,
             issues,
             recoverable,
