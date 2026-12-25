@@ -346,7 +346,7 @@ This protects target metadata managed by KnockKnock.
 
 It does **not** encrypt the target files themselves.
 
-If a PIN change is interrupted, only one PIN works afterwards: the previous one if the saved list had not been re-encrypted yet, otherwise the new one, also when the list is then damaged or missing. While the saved list cannot be read, no PIN is accepted. Do not go back to version 0.6.0 while a change is unfinished: it only knows the new PIN, which may not open the list; unlock once in this version first. A list left unreadable by an interrupted PIN change in version 0.6.0 or earlier cannot be repaired.
+If a PIN change is interrupted, only one PIN works afterwards: the previous one if the saved list is still the one saved under it, otherwise the new one, including when the list is damaged or missing. While the saved list cannot be read, no PIN is accepted. Do not go back to version 0.6.0 while a change is unfinished: it only knows the new PIN, which may not open the list; unlock once in this version first. A list left unreadable by an interrupted PIN change in version 0.6.0 or earlier cannot be repaired.
 
 The list is saved when it changes, and an empty list removes the saved-list file. Your PIN and settings stay when the saved list is removed. Failed and not-started targets stay in the saved list.
 
