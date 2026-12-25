@@ -231,11 +231,6 @@ export interface BlockedReviewItem {
   reason: FailureReason;
 }
 
-export interface ReviewBrowser {
-  browser_id: string;
-  profile_paths: string[];
-}
-
 export interface ReviewBrowserToClose {
   browser_id: string;
   name: string;
@@ -277,11 +272,6 @@ export interface CleanupStepDto {
   volume: string;
   status: CleanupStatus;
   detail: string;
-}
-
-export interface CleanupRequest {
-  run_ids: string[];
-  free_space: boolean;
 }
 
 export type VaultSchemaSource = "v1" | "v2";
