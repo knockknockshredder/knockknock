@@ -418,7 +418,7 @@ The execution layer is responsible for:
 * reporting per-item results, with failures and their reasons;
 * preserving actionable failures.
 
-Selected roots may be on any local drive and do not have to be inside the home folder. On Windows, only fixed local volumes are accepted. A network location is refused, and a volume mounted inside a selected folder is refused whatever the protection setting. A filesystem root is never an execution root.
+Selected roots may be on any local drive and do not have to be inside the home folder. On Windows, fixed, removable and RAM drives are accepted; network, CD-ROM and unrecognised drives are refused. A network location is refused, including a `subst` letter that points to a share, and a volume mounted inside a selected folder is refused whatever the protection setting. A drive or filesystem root is a mount root: it can be selected only with [Protect System Files](#protect-system-files) off.
 
 The frontend sends only the targets and browser profiles captured when the confirmation opened. Targets added later stay in the list and are not sent.
 
@@ -510,7 +510,7 @@ The setting does not protect these places:
 * `/srv` and `/mnt` (`/srv` is refused when a service account's home is there);
 * your own `~/Library` (it is inside your home folder).
 
-With the setting off, protected system locations, mount roots, and the home folder can be selected. A selected mount root stays in place and its contents are deleted. The refusals under [Destructive Root Execution](#destructive-root-execution) still apply, and KnockKnock's own program and data folder stay refused.
+With the setting off, protected system locations, mount roots, and the home folder can be selected. A selected mount root, such as a drive root, stays in place and its contents are deleted. The refusals under [Destructive Root Execution](#destructive-root-execution) still apply, and KnockKnock's own program and data folder stay refused.
 
 ## Link and Path Safety
 

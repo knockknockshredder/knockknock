@@ -180,7 +180,7 @@ chmod +x KnockKnock-linux-x64.AppImage
 6. **Confirm the destructive operation.** The confirmation screen lists read-only files, protected and blocked items, and available cleanup options.
 7. KnockKnock processes each item on its own and reports a result for each item. Failures stay listed with their path and reason; one failure does not stop the rest.
 
-> Files and folders on a local drive can be added; they do not have to be inside your home folder. On Windows, only fixed local volumes can be processed. Network locations and volumes mounted inside a selected folder are refused.
+> Files and folders on a local drive can be added; they do not have to be inside your home folder. On Windows, fixed, removable and RAM drives can be processed. A whole drive or filesystem root can be selected only with **Protect system files** off; its contents are deleted and the root stays. Network locations and volumes mounted inside a selected folder are refused.
 
 > The confirmation covers the targets and browser profiles shown when the dialog opens. Items added later stay in the list and are not deleted.
 

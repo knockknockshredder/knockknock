@@ -215,9 +215,15 @@ No link-handling implementation should be treated as a reason to skip target rev
 
 Some locations that may hold your own data are refused: `/srv` when a service account's home is there, a btrfs subvolume (treated as a mount root), `/var/tmp` and the macOS temporary folder (`$TMPDIR`).
 
+Other accounts' home folders that sit one level deeper (`/home/<domain>/<user>` beside your own) or behind a link in `/home` are protected only when the account database lists them.
+
+## Drives and Filesystem Roots
+
+When a whole drive or filesystem root is selected, items the system keeps closed, such as `System Volume Information`, are listed as failures. A temporary name left by an interrupted deletion directly in such a root is not recovered automatically. A `subst` letter selected as a whole has the contents of the folder behind it deleted.
+
 ## Network Filesystems
 
-KnockKnock refuses detected network filesystems in destructive execution paths. It also refuses a volume mounted inside a selected folder, whatever the protection setting. On Windows, only volumes reported as fixed local drives are accepted as execution roots; removable, CD-ROM, and RAM disks are refused. On systems without `openat2`, a same-device bind mount created after detection is not seen. On Linux, shared folders of virtual machines (virtiofs, vboxsf) count as network filesystems, so a system whose own root is virtiofs is refused.
+KnockKnock refuses detected network filesystems in destructive execution paths. It also refuses a volume mounted inside a selected folder, whatever the protection setting. On Windows, only drives reported as fixed, removable or RAM disks are accepted as execution roots. On systems without `openat2`, a same-device bind mount created after detection is not seen. On Linux, shared folders of virtual machines (virtiofs, vboxsf) count as network filesystems, so a system whose own root is virtiofs is refused.
 
 Network storage can have:
 
