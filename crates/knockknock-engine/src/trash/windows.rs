@@ -52,9 +52,7 @@ fn list_entries(bin: &Path, drive: &str) -> Listing {
         }
         let path = entry.path();
         match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => {
-                entries.push((item_id(drive, name), logical_size(&path, &metadata)))
-            }
+            Ok(metadata) => entries.push((item_id(drive, name), logical_size(&path, &metadata))),
             Err(error) if error.kind() == io::ErrorKind::NotFound => {}
             Err(error) => return Err(map_io_error(error)),
         }

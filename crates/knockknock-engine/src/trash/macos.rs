@@ -84,8 +84,8 @@ fn local_mounts() -> Result<Vec<PathBuf>, TrashReason> {
 mod tests {
     use super::*;
     use crate::trash::item_id;
-    use std::fs;
     use std::ffi::OsString;
+    use std::fs;
     #[cfg(target_os = "linux")]
     use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -215,10 +215,7 @@ mod tests {
         fs::create_dir_all(volume.join(".Trashes/501")).unwrap();
         fs::write(volume.join(".Trashes/501/mine.txt"), b"mine").unwrap();
         let bin = scan_volume_trash(&volume, 501).unwrap();
-        assert_eq!(
-            bin.items,
-            [item_id(&volume.to_string_lossy(), b"mine.txt")]
-        );
+        assert_eq!(bin.items, [item_id(&volume.to_string_lossy(), b"mine.txt")]);
         assert_eq!(bin.bytes, 4);
     }
 
