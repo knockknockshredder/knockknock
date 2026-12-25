@@ -209,6 +209,8 @@ KnockKnock contains safeguards intended to stop filesystem links from redirectin
 
 Supported link/reparse scenarios are rejected or handled according to the platform execution model.
 
+Named streams attached to a link itself are not overwritten.
+
 On Windows, a file that carries a reparse point but is no link, as deduplication and cloud providers leave it, is deleted without being opened for writing and reported as may be recoverable.
 
 If the first attempt to delete a file compressed with `compact /exe` failed, older copies of it may remain although a later attempt reports it overwritten.
