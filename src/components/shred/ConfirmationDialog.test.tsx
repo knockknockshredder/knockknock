@@ -16,6 +16,8 @@ function emptyReview(overrides: Partial<DeletionReview> = {}): DeletionReview {
     browsers_to_close: [],
     cleanup: { free_space: false, restart_to_finish: false },
     protect_system_files: true,
+    forecast: [],
+    shadow_copies_possible: false,
     ...overrides,
   };
 }
@@ -350,5 +352,55 @@ describe("ConfirmationDialog free-space cleanup", () => {
     expect(
       screen.queryByRole("button", { name: /restart/i })
     ).not.toBeInTheDocument();
+  });
+});
+
+describe("ConfirmationDialog forecast", () => {
+  it("says in words how many items may stay recoverable and why", async () => {
+    renderDialog({
+      review: emptyReview({
+        forecast: [
+          { path: "C:\\a.txt", folder: false, reason: null },
+          { path: "C:\\b.txt", folder: false, reason: "compressed" },
+          { path: "C:\\dir", folder: true, reason: null },
+        ],
+        shadow_copies_possible: true,
+      }),
+    });
+
+    await userEvent.click(
+      screen.getByRole("button", {
+        name: "Forecast: 1 of 3 items may stay recoverable",
+      })
+    );
+    const list = screen.getByRole("list", { name: "Forecast" });
+    expect(list).toHaveTextContent("C:\\b.txtFile is compressed");
+    expect(list).toHaveTextContent("C:\\a.txtOverwrite in place expected");
+    expect(list).toHaveTextContent(
+      "C:\\dirOverwrite in place expected (drive check only)"
+    );
+    expect(
+      screen.getByText("Windows shadow copies may keep older versions.")
+    ).toBeInTheDocument();
+  });
+
+  it("calls a clean forecast an expectation, without the shadow copy note", () => {
+    renderDialog({
+      review: emptyReview({
+        forecast: [{ path: "/a", folder: false, reason: null }],
+      }),
+    });
+
+    expect(
+      screen.getByRole("button", {
+        name: "Forecast: overwrite in place expected",
+      })
+    ).toBeInTheDocument();
+    expect(screen.queryByText(/shadow copies/)).not.toBeInTheDocument();
+  });
+
+  it("shows no forecast when nothing was forecast", () => {
+    renderDialog();
+    expect(screen.queryByText(/Forecast/)).not.toBeInTheDocument();
   });
 });

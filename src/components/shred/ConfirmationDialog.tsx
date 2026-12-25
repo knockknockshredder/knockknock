@@ -1,6 +1,9 @@
 // src/components/shred/ConfirmationDialog.tsx
 import { useId, useState, type ReactNode } from "react";
-import { FAILURE_REASON_COPY } from "@/lib/outcome-copy";
+import {
+  FAILURE_REASON_COPY,
+  RECOVERABLE_REASON_COPY,
+} from "@/lib/outcome-copy";
 import { Checkbox } from "@/components/ui/checkbox";
 import type { DeletionReview } from "@/types";
 import {
@@ -152,6 +155,8 @@ export function ConfirmationDialog({
   const review = reviewState.status === "ready" ? reviewState.review : null;
   const confirmDisabled = reviewFailed || unknownSelectedBrowsers.length > 0;
   const runningNow = review?.browsers_to_close ?? [];
+  const forecast = review?.forecast ?? [];
+  const atRisk = forecast.filter((item) => item.reason !== null).length;
 
   return (
     <AlertDialog open={open} onOpenChange={onOpenChange}>
@@ -197,6 +202,37 @@ export function ConfirmationDialog({
           )}
           {review && (
             <div className="mt-2 flex flex-col items-start gap-2">
+              {forecast.length > 0 && (
+                <ReviewDetails
+                  summary={
+                    atRisk > 0
+                      ? `Forecast: ${atRisk} of ${forecast.length} item${
+                          forecast.length === 1 ? "" : "s"
+                        } may stay recoverable`
+                      : "Forecast: overwrite in place expected"
+                  }
+                  listLabel="Forecast"
+                  items={forecast.map((item, index) => (
+                    <li
+                      key={`${item.path}-${index}`}
+                      className="flex flex-wrap gap-x-2"
+                    >
+                      <span className="break-all">{item.path}</span>
+                      <span className="text-muted-foreground">
+                        {item.reason
+                          ? RECOVERABLE_REASON_COPY[item.reason]
+                          : "Overwrite in place expected"}
+                        {item.folder && " (drive check only)"}
+                      </span>
+                    </li>
+                  ))}
+                />
+              )}
+              {review.shadow_copies_possible && (
+                <p className="font-mono text-xs text-muted-foreground">
+                  Windows shadow copies may keep older versions.
+                </p>
+              )}
               {review.read_only.length > 0 && (
                 <ReviewDetails
                   summary={`${review.read_only.length} read-only file${

@@ -246,6 +246,15 @@ export interface CleanupOffer {
   restart_to_finish: boolean;
 }
 
+/** Expected before the run, not a result. */
+export interface ForecastItem {
+  path: string;
+  /** Judged by its drive only; the files inside were not looked at. */
+  folder: boolean;
+  /** `null` when overwriting in place is expected. */
+  reason: RecoverableReason | null;
+}
+
 export interface DeletionReview {
   read_only: string[];
   protected: ProtectedReviewItem[];
@@ -253,6 +262,8 @@ export interface DeletionReview {
   browsers_to_close: ReviewBrowserToClose[];
   cleanup: CleanupOffer;
   protect_system_files: boolean;
+  forecast: ForecastItem[];
+  shadow_copies_possible: boolean;
 }
 
 export type CleanupStatus =
