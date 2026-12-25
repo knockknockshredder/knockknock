@@ -9,6 +9,7 @@
 
 use crate::browser::paths::{browser_by_id, combine, get_browser_base_paths, BrowserPath};
 use crate::browser::types::BrowserRunningStatus;
+use crate::shredder::cancel::CancellationToken;
 use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
@@ -38,6 +39,8 @@ pub enum CloseResult {
     StillRunning,
     /// It cannot be confirmed that the profiles are unused.
     Unknown,
+    /// Stopped by the user while a process of the browser was still running.
+    Cancelled,
 }
 
 /// Time between two process listings. Two empty listings in a row mean the
@@ -46,15 +49,26 @@ const SCAN_INTERVAL: Duration = Duration::from_millis(500);
 
 /// Ask the browser that uses `profiles` to quit, end it if it has not after
 /// `wait`, and confirm it is gone. `wait` also bounds the time given to ended
-/// processes to disappear.
-pub fn close_browser(browser_id: &str, profiles: &[PathBuf], wait: Duration) -> CloseResult {
+/// processes to disappear. Once `cancel` is set nothing more is asked or ended.
+pub fn close_browser(
+    browser_id: &str,
+    profiles: &[PathBuf],
+    wait: Duration,
+    cancel: &CancellationToken,
+) -> CloseResult {
     let Some(browser) = browser_by_id(browser_id) else {
         return CloseResult::Unknown;
     };
     if profiles.is_empty() {
         return CloseResult::Unknown;
     }
-    close_installations(&installations(browser, profiles), browser, profiles, wait)
+    close_installations(
+        &installations(browser, profiles),
+        browser,
+        profiles,
+        wait,
+        cancel,
+    )
 }
 
 fn close_installations(
@@ -62,9 +76,10 @@ fn close_installations(
     browser: &BrowserPath,
     profiles: &[PathBuf],
     wait: Duration,
+    cancel: &CancellationToken,
 ) -> CloseResult {
     let mut system = Installed::new(directories, browser, profiles);
-    close(&mut system, wait)
+    close(&mut system, wait, cancel)
 }
 
 /// Whether `close_browser` would find processes to end. Uses the same
@@ -97,7 +112,7 @@ trait System {
     fn pause(&mut self);
 }
 
-fn close(system: &mut impl System, wait: Duration) -> CloseResult {
+fn close(system: &mut impl System, wait: Duration, cancel: &CancellationToken) -> CloseResult {
     let mut asked = HashSet::new();
     let (mut found, mut forced, mut empty_scans) = (false, false, 0);
     let mut deadline = Instant::now() + wait;
@@ -116,6 +131,9 @@ fn close(system: &mut impl System, wait: Duration) -> CloseResult {
                 };
             }
         } else {
+            if cancel.is_cancelled() {
+                return CloseResult::Cancelled;
+            }
             found = true;
             empty_scans = 0;
             if Instant::now() >= deadline {
@@ -419,6 +437,8 @@ mod tests {
         forced: Vec<Instance>,
         /// Instances that cannot be asked at their first request.
         not_ready: Vec<Instance>,
+        /// Stop, pressed while the first pause lasts this long.
+        stop: Option<(CancellationToken, Duration)>,
     }
 
     impl Fake {
@@ -429,6 +449,7 @@ mod tests {
                 asked: Vec::new(),
                 forced: Vec::new(),
                 not_ready: Vec::new(),
+                stop: None,
             }
         }
     }
@@ -459,7 +480,12 @@ mod tests {
         fn locks(&mut self) -> BrowserRunningStatus {
             self.locks
         }
-        fn pause(&mut self) {}
+        fn pause(&mut self) {
+            if let Some((cancel, after)) = self.stop.take() {
+                std::thread::sleep(after);
+                cancel.cancel();
+            }
+        }
     }
 
     const A: Instance = (10, 1);
@@ -468,7 +494,10 @@ mod tests {
     #[test]
     fn no_process_and_closed_locks_is_not_running() {
         let mut fake = Fake::new(&[&[]]);
-        assert_eq!(close(&mut fake, LONG), CloseResult::NotRunning);
+        assert_eq!(
+            close(&mut fake, LONG, &CancellationToken::new()),
+            CloseResult::NotRunning
+        );
         assert!(fake.asked.is_empty() && fake.forced.is_empty());
     }
 
@@ -477,7 +506,10 @@ mod tests {
         for locks in [BrowserRunningStatus::Running, BrowserRunningStatus::Unknown] {
             let mut fake = Fake::new(&[&[]]);
             fake.locks = locks;
-            assert_eq!(close(&mut fake, LONG), CloseResult::Unknown);
+            assert_eq!(
+                close(&mut fake, LONG, &CancellationToken::new()),
+                CloseResult::Unknown
+            );
         }
     }
 
@@ -485,13 +517,19 @@ mod tests {
     fn unlistable_processes_are_unknown() {
         let mut fake = Fake::new(&[&[]]);
         fake.scans = VecDeque::from([None]);
-        assert_eq!(close(&mut fake, LONG), CloseResult::Unknown);
+        assert_eq!(
+            close(&mut fake, LONG, &CancellationToken::new()),
+            CloseResult::Unknown
+        );
     }
 
     #[test]
     fn process_that_quits_is_closed_and_asked_once() {
         let mut fake = Fake::new(&[&[A], &[A], &[]]);
-        assert_eq!(close(&mut fake, LONG), CloseResult::Closed);
+        assert_eq!(
+            close(&mut fake, LONG, &CancellationToken::new()),
+            CloseResult::Closed
+        );
         assert_eq!(fake.asked, [A]);
         assert!(fake.forced.is_empty());
     }
@@ -499,7 +537,10 @@ mod tests {
     #[test]
     fn restart_between_two_scans_is_caught_and_asked_again() {
         let mut fake = Fake::new(&[&[A], &[], &[B], &[]]);
-        assert_eq!(close(&mut fake, LONG), CloseResult::Closed);
+        assert_eq!(
+            close(&mut fake, LONG, &CancellationToken::new()),
+            CloseResult::Closed
+        );
         assert_eq!(fake.asked, [A, B]);
     }
 
@@ -507,7 +548,10 @@ mod tests {
     fn a_process_that_could_not_be_asked_is_asked_again() {
         let mut fake = Fake::new(&[&[A], &[A], &[A], &[]]);
         fake.not_ready = vec![A];
-        assert_eq!(close(&mut fake, LONG), CloseResult::Closed);
+        assert_eq!(
+            close(&mut fake, LONG, &CancellationToken::new()),
+            CloseResult::Closed
+        );
         assert_eq!(fake.asked, [A]);
     }
 
@@ -515,28 +559,40 @@ mod tests {
     fn a_reused_pid_is_a_new_instance() {
         let reused = (A.0, A.1 + 1);
         let mut fake = Fake::new(&[&[A], &[reused], &[]]);
-        assert_eq!(close(&mut fake, LONG), CloseResult::Closed);
+        assert_eq!(
+            close(&mut fake, LONG, &CancellationToken::new()),
+            CloseResult::Closed
+        );
         assert_eq!(fake.asked, [A, reused]);
     }
 
     #[test]
     fn process_that_ignores_the_request_is_forced_after_the_wait() {
         let mut fake = Fake::new(&[&[A], &[]]);
-        assert_eq!(close(&mut fake, Duration::ZERO), CloseResult::Forced);
+        assert_eq!(
+            close(&mut fake, Duration::ZERO, &CancellationToken::new()),
+            CloseResult::Forced
+        );
         assert_eq!(fake.forced, [A]);
     }
 
     #[test]
     fn process_that_survives_force_is_still_running() {
         let mut fake = Fake::new(&[&[A]]);
-        assert_eq!(close(&mut fake, Duration::ZERO), CloseResult::StillRunning);
+        assert_eq!(
+            close(&mut fake, Duration::ZERO, &CancellationToken::new()),
+            CloseResult::StillRunning
+        );
     }
 
     #[test]
     fn closed_processes_with_a_held_lock_are_unknown() {
         let mut fake = Fake::new(&[&[A], &[]]);
         fake.locks = BrowserRunningStatus::Running;
-        assert_eq!(close(&mut fake, LONG), CloseResult::Unknown);
+        assert_eq!(
+            close(&mut fake, LONG, &CancellationToken::new()),
+            CloseResult::Unknown
+        );
     }
 
     #[test]
@@ -550,5 +606,30 @@ mod tests {
 
         let mut running = Fake::new(&[&[A]]);
         assert!(has_processes(&mut running));
+    }
+
+    #[test]
+    fn stopped_before_the_request_asks_nothing() {
+        let cancel = CancellationToken::new();
+        cancel.cancel();
+        let mut fake = Fake::new(&[&[A], &[]]);
+        assert_eq!(close(&mut fake, LONG, &cancel), CloseResult::Cancelled);
+        assert!(fake.asked.is_empty() && fake.forced.is_empty());
+    }
+
+    #[test]
+    fn stopped_during_the_wait_ends_nothing() {
+        // The second case stops as the wait runs out, just before forcing.
+        for (wait, pause) in [
+            (LONG, Duration::ZERO),
+            (Duration::from_millis(200), Duration::from_millis(250)),
+        ] {
+            let cancel = CancellationToken::new();
+            let mut fake = Fake::new(&[&[A], &[A], &[]]);
+            fake.stop = Some((cancel.clone(), pause));
+            assert_eq!(close(&mut fake, wait, &cancel), CloseResult::Cancelled);
+            assert_eq!(fake.asked, [A]);
+            assert!(fake.forced.is_empty());
+        }
     }
 }

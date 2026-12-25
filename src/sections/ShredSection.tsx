@@ -136,9 +136,7 @@ export function ShredSection() {
   });
   const [unknownSelectedBrowsers, setUnknownSelectedBrowsers] = useState<string[]>([]);
   const [freeSpaceCleanup, setFreeSpaceCleanup] = useState(false);
-  const [cleanupOutcome, setCleanupOutcome] = useState<CleanupStepDto[] | null>(
-    null
-  );
+  const [cleanupLines, setCleanupLines] = useState<string[]>([]);
   const [snapshot, setSnapshot] = useState<ReviewSnapshot | null>(null);
   const reviewTokenRef = useRef(0);
   const unlistenRef = useRef<(() => void) | null>(null);
@@ -329,7 +327,7 @@ export function ShredSection() {
       setDialogOpen(true);
       return;
     }
-    setCleanupOutcome(null);
+    setCleanupLines([]);
 
     let selectedProfiles = reviewed.profiles;
 
@@ -661,30 +659,30 @@ export function ShredSection() {
     } finally {
       unlisten?.();
       unlistenRef.current = null;
-      if (cleanupRequested && runIds.length > 0) {
+      if (cleanupRequested) {
         const windows = isWindows();
-        try {
-          const steps =
-            (await invoke<CleanupStepDto[]>("run_cleanup", {
-              request: { run_ids: runIds, free_space: true },
-            })) ?? [];
-          if (steps.length > 0) {
-            setCleanupOutcome(steps);
+        const show = (level: "success" | "warning" | "error", line: string) => {
+          setCleanupLines((lines) => [...lines, line]);
+          addLogEntry(level, line);
+        };
+        if (stopRequestedRef.current) {
+          show("warning", "Free-space cleanup skipped");
+        } else if (runIds.length > 0) {
+          try {
+            const steps =
+              (await invoke<CleanupStepDto[]>("run_cleanup", {
+                request: { run_ids: runIds, free_space: true },
+              })) ?? [];
             for (const step of steps) {
-              addLogEntry(
-                cleanupLogLevel(step.status),
-                cleanupStepLine(step, windows)
-              );
+              show(cleanupLogLevel(step.status), cleanupStepLine(step, windows));
             }
+          } catch (err) {
+            setCleanupLines([cleanupStatusCopy("failed", windows)]);
+            addLogEntry(
+              "error",
+              `${cleanupStatusCopy("failed", windows)}: ${String(err)}`
+            );
           }
-        } catch (err) {
-          setCleanupOutcome([
-            { volume: "", status: "failed", detail: String(err) },
-          ]);
-          addLogEntry(
-            "error",
-            `${cleanupStatusCopy("failed", windows)}: ${String(err)}`
-          );
         }
       }
       resetRunningFiles();
@@ -729,16 +727,14 @@ export function ShredSection() {
           onCancel={handleCancel}
           progress={progress}
         />
-        {cleanupOutcome && cleanupOutcome.length > 0 && (
+        {cleanupLines.length > 0 && (
           <div
             role="status"
             aria-label="Free-space cleanup"
             className="border border-border bg-surface px-3 py-2 font-mono text-xs text-muted-foreground"
           >
-            {cleanupOutcome.map((step, index) => (
-              <p key={`${step.volume}-${index}`}>
-                {cleanupStepLine(step, isWindows())}
-              </p>
+            {cleanupLines.map((line, index) => (
+              <p key={`${line}-${index}`}>{line}</p>
             ))}
           </div>
         )}

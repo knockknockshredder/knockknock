@@ -2682,6 +2682,59 @@ describe("ShredSection deletes only what was reviewed", () => {
     }
   );
 
+  async function confirmWithCleanup() {
+    await renderWithTwoFiles();
+    await openDialog();
+    await userEvent
+      .setup()
+      .click(screen.getByRole("checkbox", { name: "Free-space cleanup" }));
+    await pressDelete();
+  }
+
+  const cleanupLine = () =>
+    screen.getByRole("status", { name: "Free-space cleanup" }).textContent;
+
+  it("skips the ticked cleanup after Stop and says so", async () => {
+    const run = deferred<unknown>();
+    answer({ execute_roots: () => run.promise }, { cleanup: true });
+    await confirmWithCleanup();
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("execute_roots", expect.anything())
+    );
+    await userEvent
+      .setup()
+      .click(screen.getByRole("button", { name: "Stop Processing" }));
+    await act(async () => {
+      run.resolve({ run_id: "run-1", roots: [] });
+    });
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+
+    expect(invokeMock).not.toHaveBeenCalledWith(
+      "run_cleanup",
+      expect.anything()
+    );
+    expect(cleanupLine()).toBe("Free-space cleanup skipped");
+  });
+
+  it("still runs the ticked cleanup after a later phase fails", async () => {
+    answer(
+      {
+        is_shred_operation_cancelled: () =>
+          Promise.reject(new Error("status unavailable")),
+        run_cleanup: () =>
+          Promise.resolve([{ volume: "C:", status: "done", detail: "" }]),
+      },
+      { cleanup: true }
+    );
+    await confirmWithCleanup();
+
+    await waitFor(() =>
+      expect(invokeMock).toHaveBeenCalledWith("run_cleanup", {
+        request: { run_ids: ["run-1"], free_space: true },
+      })
+    );
+  });
+
 });
 
 describe("computeProgressPercent", () => {

@@ -6,7 +6,10 @@ use crate::browser::types::*;
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::journal::JournalStore;
 use crate::shredder::policy::Protection;
-use crate::shredder::root_execution::types::{ExecuteRootRequest, ExecuteRootsRequest, TargetKind};
+use crate::shredder::root_execution::types::{
+    BatchRootResult, ExecuteRootRequest, ExecuteRootsRequest, FileFailureDto, RootResultDto,
+    RootStatus, TargetKind,
+};
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::DeletionPolicy;
 use std::path::PathBuf;
@@ -38,7 +41,7 @@ pub fn shred_browser_core(
     progress: Arc<dyn ProgressReporter>,
     cancel: &CancellationToken,
     journal: &JournalStore,
-) -> Result<crate::shredder::root_execution::types::BatchRootResult, String> {
+) -> Result<BatchRootResult, String> {
     let profile_path = PathBuf::from(&request.profile_path);
 
     // 1. The profile must exist and be a real directory. A profile path that
@@ -66,7 +69,9 @@ pub fn shred_browser_core(
         &request.browser_id,
         std::slice::from_ref(&profile_path),
         QUIT_WAIT,
+        cancel,
     ) {
+        CloseResult::Cancelled => return Ok(stopped_browser_profile_result(&request)),
         CloseResult::NotRunning | CloseResult::Closed | CloseResult::Forced => {}
         CloseResult::StillRunning => return Err(still_running(&request.browser_name)),
         CloseResult::Unknown => {
@@ -246,7 +251,7 @@ impl BrowserCollectionError {
 fn browser_collection_error_result(
     request: &BrowserShredRequest,
     error: BrowserCollectionError,
-) -> Result<crate::shredder::root_execution::types::BatchRootResult, String> {
+) -> Result<BatchRootResult, String> {
     match error {
         BrowserCollectionError::FixedPath { path, detail } => {
             Ok(failed_browser_profile_result(request, path, detail))
@@ -259,10 +264,30 @@ fn failed_browser_profile_result(
     request: &BrowserShredRequest,
     path: PathBuf,
     detail: String,
-) -> crate::shredder::root_execution::types::BatchRootResult {
-    use crate::shredder::root_execution::types::{
-        BatchRootResult, FileFailureDto, RootResultDto, RootStatus,
+) -> BatchRootResult {
+    let failure = FileFailureDto {
+        path: path.to_string_lossy().into_owned(),
+        reason: crate::shredder::types::FailureReason::Io,
+        content_overwritten: false,
+        detail: format!(
+            "browser data collection failed at {}: {detail}",
+            path.display()
+        ),
     };
+    browser_profile_result(request, RootStatus::Failed, vec![failure])
+}
+
+/// Stop was pressed while the browser was being closed: nothing was collected.
+fn stopped_browser_profile_result(request: &BrowserShredRequest) -> BatchRootResult {
+    browser_profile_result(request, RootStatus::NotStarted, Vec::new())
+}
+
+/// The one-entry result for a profile whose files were never started.
+fn browser_profile_result(
+    request: &BrowserShredRequest,
+    status: RootStatus,
+    failures: Vec<FileFailureDto>,
+) -> BatchRootResult {
     BatchRootResult {
         // Nothing ran, so there is no run to refer back to.
         run_id: String::new(),
@@ -270,7 +295,7 @@ fn failed_browser_profile_result(
             target_id: "browser-profile".to_string(),
             requested_path: request.profile_path.clone(),
             kind: TargetKind::Directory,
-            status: RootStatus::Failed,
+            status,
             root_removed: false,
             files_overwritten: 0,
             files_may_be_recoverable: 0,
@@ -281,15 +306,7 @@ fn failed_browser_profile_result(
             bytes_overwritten: 0,
             write_check: crate::shredder::types::WriteCheckOutcome::NotRun,
             recoverable_reasons: Vec::new(),
-            failures: vec![FileFailureDto {
-                path: path.to_string_lossy().into_owned(),
-                reason: crate::shredder::types::FailureReason::Io,
-                content_overwritten: false,
-                detail: format!(
-                    "browser data collection failed at {}: {detail}",
-                    path.display()
-                ),
-            }],
+            failures,
             on_ssd: false,
         }],
     }
@@ -453,9 +470,6 @@ mod tests {
     use crate::shredder::policy::ProtectedLocations;
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::progress::NoopProgressReporter;
-    #[cfg(feature = "disposable-tests")]
-    use crate::shredder::root_execution::types::BatchRootResult;
-    use crate::shredder::root_execution::types::RootStatus;
     use crate::shredder::types::{DeletionMethod, WriteCheck};
     use std::path::Path;
 

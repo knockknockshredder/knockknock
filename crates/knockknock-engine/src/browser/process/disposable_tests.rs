@@ -222,6 +222,7 @@ impl Machine {
             browser_by_id("chrome").expect("Chrome configuration"),
             &[self.path("profile")],
             wait,
+            &CancellationToken::new(),
         )
     }
 
@@ -318,7 +319,8 @@ fn a_held_lock_without_a_recognised_process_is_unknown() {
         close_browser(
             "firefox",
             std::slice::from_ref(&profile),
-            Duration::from_secs(2)
+            Duration::from_secs(2),
+            &CancellationToken::new()
         ),
         CloseResult::Unknown
     );
@@ -453,7 +455,12 @@ fn close_launched(id: &str, program: &Path, base: &Path, run: usize) {
     std::thread::sleep(Duration::from_secs(10));
 
     let started = Instant::now();
-    let result = close_browser(id, &profiles, Duration::from_secs(60));
+    let result = close_browser(
+        id,
+        &profiles,
+        Duration::from_secs(60),
+        &CancellationToken::new(),
+    );
     let took = started.elapsed();
 
     writeln!(
