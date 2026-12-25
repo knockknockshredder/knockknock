@@ -3,6 +3,7 @@ import { useState, useEffect, useRef, useCallback } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { listen } from "@tauri-apps/api/event";
 import { ShredButton } from "@/components/shred/ShredButton";
+import { UnfinishedDeletions } from "@/components/shred/UnfinishedDeletions";
 import { DeletionMethodSelector } from "@/components/shred/DeletionMethodSelector";
 import { WriteCheckSelector } from "@/components/shred/WriteCheckSelector";
 import { ConfirmationDialog, type ConfirmationReviewState } from "@/components/shred/ConfirmationDialog";
@@ -779,6 +780,7 @@ export function ShredSection() {
           onCancel={handleCancel}
           progress={progress}
         />
+        <UnfinishedDeletions disabled={isShredding} />
         {cleanupLines.length > 0 && (
           <div
             role="status"

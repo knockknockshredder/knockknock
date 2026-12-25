@@ -4,6 +4,7 @@ import type {
   RecoverableReason,
   RootResultDto,
   RootStatus,
+  UnfinishedReason,
   WriteCheckOutcome,
 } from "@/types";
 
@@ -77,6 +78,14 @@ export const FAILURE_REASON_COPY: Record<FailureReason, string> = {
   browser_not_closed: "Browser could not be closed",
   folder_not_empty: "Folder is not empty",
   io: "Input/output error",
+};
+
+export const UNFINISHED_REASON_COPY: Record<UnfinishedReason, string> = {
+  ...FAILURE_REASON_COPY,
+  unavailable: "Folder or drive is not available",
+  different_item: "A different item is there now",
+  old_record: "Record from an older version cannot be checked",
+  damaged_journal: "Recovery journal is damaged",
 };
 
 export const WRITE_CHECK_OUTCOME_COPY: Record<WriteCheckOutcome, string> = {

@@ -40,6 +40,24 @@ export interface RefusedPath {
   reason: FailureReason;
 }
 
+/**
+ * A deletion that recovery could not finish. `id` names the journal record for
+ * discarding; `path` is the leftover file, absent when the journal itself
+ * cannot be read.
+ */
+export interface UnfinishedRecordDto {
+  id: string;
+  path: string | null;
+  reason: UnfinishedReason;
+}
+
+export type UnfinishedReason =
+  | FailureReason
+  | "unavailable"
+  | "different_item"
+  | "old_record"
+  | "damaged_journal";
+
 export type LogLevel = "info" | "success" | "warning" | "error" | "command";
 
 export interface LogEntry {
