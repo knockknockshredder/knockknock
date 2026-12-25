@@ -114,6 +114,10 @@ impl VaultStore {
     /// Make the saved list that is in place survive a power cut. `false` means
     /// an earlier one may still come back.
     pub fn sync(&self) -> bool {
+        #[cfg(test)]
+        if crate::pin::config::faults::LIST_SYNC_FAILS.get() {
+            return false;
+        }
         !self.vault_path.exists() || ProductionVaultIo.sync_parent(&self.vault_path).is_ok()
     }
 

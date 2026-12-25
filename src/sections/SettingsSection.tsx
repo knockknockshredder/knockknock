@@ -18,7 +18,10 @@ import {
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
 import type { LogObfuscation } from "@/types";
-import { SAVED_LIST_ERASE_FAILED_COPY } from "@/lib/vault-errors";
+import {
+  PIN_WARNING_COPY,
+  SAVED_LIST_ERASE_FAILED_COPY,
+} from "@/lib/vault-errors";
 import type { EraseWarning } from "@/types";
 
 const LOG_OBFUSCATION_MODES: ReadonlyArray<{
@@ -168,14 +171,14 @@ export function SettingsSection() {
           open={pinSetupOpen}
           onOpenChange={setPinSetupOpen}
           requireOldPin={pinSet}
-          onPinSet={(newPin, durabilityWarning) => {
+          onPinSet={(newPin, warning) => {
             setPinSet(true);
             // Keep the cached vault PIN in sync with the new value so the
             // next auto-save re-encrypts under the new key. Without this
             // the auto-save would silently destroy the session.
             setVaultPin(newPin);
-            if (durabilityWarning) {
-              addLogEntry("warning", durabilityWarning);
+            if (warning) {
+              addLogEntry("warning", PIN_WARNING_COPY[warning], { retain: true });
             }
             // Auto-enable ONLY when setup was triggered by toggling ON
             // with no PIN configured (first-time setup flow). The backend

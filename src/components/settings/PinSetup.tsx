@@ -20,6 +20,7 @@ import {
   DialogTitle,
 } from "@/components/ui/dialog";
 import { MIN_PIN_LEN, MAX_PIN_LEN } from "@/lib/pin-constants";
+import type { PinWarning } from "@/types";
 
 interface PinSetupProps {
   open: boolean;
@@ -27,7 +28,7 @@ interface PinSetupProps {
   /** Called after the backend confirms `setup_pin` / `change_pin`. The
    *  argument is the newly-active PIN so callers can update any cached
    *  copies (e.g. the vault auto-save key) without re-prompting. */
-  onPinSet: (newPin: string, durabilityWarning?: string) => void;
+  onPinSet: (newPin: string, warning?: PinWarning) => void;
   /** When true, an "Old PIN" field is shown and `change_pin` is called
    *  instead of `setup_pin` so the vault gets re-encrypted. */
   requireOldPin?: boolean;
@@ -74,14 +75,16 @@ export function PinSetup({ open, onOpenChange, onPinSet, requireOldPin = false }
 
     setSubmitting(true);
     try {
-      let durabilityWarning: string | undefined;
+      let warning: PinWarning | undefined;
       if (requireOldPin) {
         const outcome = await changeVaultPin(oldPin, pin);
-        durabilityWarning = outcome.durability_warning ?? undefined;
+        warning = outcome.durability_warning ?? undefined;
       } else {
-        await invoke<void>("setup_pin", { newPin: pin });
+        warning =
+          (await invoke<PinWarning | null>("setup_pin", { newPin: pin })) ??
+          undefined;
       }
-      onPinSet(pin, durabilityWarning);
+      onPinSet(pin, warning);
       onOpenChange(false);
     } catch (err) {
       setError(String(err));

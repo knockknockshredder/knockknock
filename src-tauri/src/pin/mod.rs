@@ -43,9 +43,33 @@ impl PinState {
     }
 }
 
+/// A problem with a PIN change that did take effect. The interface has the text.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum PinWarning {
+    PinChangedWithError,
+}
+
+fn changed_with(error: &str) -> PinWarning {
+    eprintln!("[KnockKnock] the PIN was changed, but: {error}");
+    PinWarning::PinChangedWithError
+}
+
+/// Store a new hash. A write can fail with the new file already in place, and
+/// then the PIN has changed, whatever the error says.
+fn save_new_hash(new_hash: &str) -> Result<Option<PinWarning>, String> {
+    match config::save_pin_hash(new_hash) {
+        Ok(()) => Ok(None),
+        Err(error) if config::load_pin_hash()?.as_deref() == Some(new_hash) => {
+            Ok(Some(changed_with(&error)))
+        }
+        Err(error) => Err(error),
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct PinChangeOutcome {
-    pub durability_warning: Option<String>,
+    pub durability_warning: Option<PinWarning>,
     pub erase_warning: Option<EraseWarning>,
 }
 
@@ -58,32 +82,39 @@ fn lock_pin_change() -> MutexGuard<'static, ()> {
     PIN_CHANGE.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Finish an interrupted PIN change, leaving the PIN that opens the saved list.
-/// Runs before a PIN is checked and before the list is saved, because a save
-/// gives the list a new salt.
-pub fn settle_pin_change() -> Result<(), String> {
-    settle_locked(&lock_pin_change())
+/// Run `save` with any interrupted change settled and none able to start: a
+/// save gives the list a new salt, which the settling relies on.
+pub fn with_pin_settled<T>(save: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    let guard = lock_pin_change();
+    settle_locked(&guard)?;
+    save()
 }
 
-fn settle_locked(_guard: &MutexGuard<'_, ()>) -> Result<(), String> {
-    let Some(change) = config::load_pin_change()? else {
-        return Ok(());
-    };
+/// Whether the saved list is still the one the previous PIN opens. An error
+/// means the list cannot be read, so neither PIN can be chosen.
+fn list_is_previous(change: &config::PinChange) -> Result<bool, String> {
     let store = VaultStore::production().map_err(String::from)?;
     if !store.path().exists() {
         // A replacement that stopped half way left only the temporary file.
         // Its warning is not lost: the start-up recovery tries again.
         store.recover().map_err(String::from)?;
     }
-    let still_previous = match store.salt() {
-        Ok(salt) => salt == Some(change.previous_vault_salt),
+    match store.salt() {
+        Ok(salt) => Ok(salt.as_ref() == Some(&change.previous_vault_salt)),
         // Damaged: not the list the previous PIN opened.
-        Err(VaultError::Decode(_)) => false,
-        Err(error) => return Err(error.into()),
+        Err(VaultError::Decode(_)) => Ok(false),
+        Err(error) => Err(error.into()),
+    }
+}
+
+/// Finish an interrupted PIN change, leaving the PIN that opens the saved list.
+fn settle_locked(_guard: &MutexGuard<'_, ()>) -> Result<(), String> {
+    let Some(change) = config::load_pin_change()? else {
+        return Ok(());
     };
-    if still_previous {
+    if list_is_previous(&change)? {
         config::save_pin_hash(&change.previous_pin_hash)
-    } else if store.sync() {
+    } else if VaultStore::production().map_err(String::from)?.sync() {
         config::save_pin_hash(&change.pin_hash)
     } else {
         // The record stays until the new list is durable.
@@ -154,7 +185,7 @@ fn persist_state(state: &PinState) -> Result<(), String> {
 /// When a PIN hash already exists, `old_pin` must be the current PIN and
 /// is verified before the new hash is written. When no hash exists,
 /// `old_pin` is ignored (forward-compat: callers can always pass `Some`).
-pub fn setup_pin(old_pin: Option<&str>, new_pin: &str) -> Result<(), String> {
+pub fn setup_pin(old_pin: Option<&str>, new_pin: &str) -> Result<Option<PinWarning>, String> {
     if config::load_pin_hash()?.is_some() {
         let old = old_pin.ok_or_else(|| "Old PIN required to replace existing PIN".to_string())?;
         if !verify_pin(old)? {
@@ -165,7 +196,7 @@ pub fn setup_pin(old_pin: Option<&str>, new_pin: &str) -> Result<(), String> {
     validate_pin_format(new_pin)?;
 
     let hashed = hash(new_pin, DEFAULT_COST).map_err(|e| format!("Failed to hash PIN: {}", e))?;
-    config::save_pin_hash(&hashed)?;
+    let warning = save_new_hash(&hashed)?;
 
     // Successful setup clears any prior lockout state.
     let mut guard = PIN_STATE
@@ -174,7 +205,7 @@ pub fn setup_pin(old_pin: Option<&str>, new_pin: &str) -> Result<(), String> {
     *guard = PinState::new();
     config::clear_lockout_state()?;
 
-    Ok(())
+    Ok(warning)
 }
 
 /// Verify a PIN attempt. Returns:
@@ -193,9 +224,13 @@ pub fn verify_pin(pin: &str) -> Result<bool, String> {
     }
 
     validate_pin_format(pin)?;
-    settle_pin_change()?;
-
-    let stored_hash = config::load_pin_hash()?;
+    // One lock for both, so that no change starts in between. It is released
+    // before the slow comparison.
+    let stored_hash = {
+        let guard = lock_pin_change();
+        settle_locked(&guard)?;
+        config::load_pin_hash()?
+    };
     let stored_hash = match stored_hash {
         Some(h) => h,
         None => return Ok(true), // No PIN configured = nothing to verify
@@ -288,41 +323,54 @@ fn change_pin_with_rekey(
         previous_pin_hash: old_hash.clone(),
         previous_vault_salt,
     });
-    match &change {
-        Some(change) => config::save_pin_change(change)?,
-        None => config::save_pin_hash(&new_hash)?,
-    }
+    // A record that fails to write leaves the list untouched, so the next
+    // settling restores the old PIN.
+    let write_warning = match &change {
+        Some(change) => {
+            config::save_pin_change(change)?;
+            None
+        }
+        None => save_new_hash(&new_hash)?,
+    };
 
     // Step 2: rekey vault to new PIN, then drop the old hash.
     match rekey(&old_pin, &new_pin) {
         Ok(outcome) => {
-            let mut durability_warning = outcome.durability_warning;
+            let mut warning =
+                write_warning.or(outcome.durability_warning.map(|error| changed_with(&error)));
             // A list that may not be durable yet keeps the record.
-            if durability_warning.is_none() && change.is_some() {
-                durability_warning = config::save_pin_hash(&new_hash).err();
+            if warning.is_none() && change.is_some() {
+                warning = config::save_pin_hash(&new_hash)
+                    .err()
+                    .map(|error| changed_with(&error));
             }
             Ok(PinChangeOutcome {
-                durability_warning,
+                durability_warning: warning,
                 erase_warning: outcome.erase_warning,
             })
         }
         Err(rekey_error) => {
-            let rollback = match change {
+            let rollback = match &change {
                 Some(_) => settle_locked(&guard),
                 None => config::save_pin_hash(&old_hash),
             };
-            if let Err(rollback_error) = rollback {
-                return Err(format!(
+            // What is on disk decides, not whether writing it succeeded.
+            let changed = match &change {
+                Some(change) => matches!(list_is_previous(change), Ok(false)),
+                None => config::load_pin_hash()?.as_deref() == Some(new_hash.as_str()),
+            };
+            if changed {
+                return Ok(PinChangeOutcome {
+                    durability_warning: Some(changed_with(&rekey_error)),
+                    // A replacement that reported failure overwrote nothing.
+                    erase_warning: change.map(|_| EraseWarning::SavedListEraseFailed),
+                });
+            }
+            Err(match rollback {
+                Ok(()) => rekey_error,
+                Err(rollback_error) => format!(
                     "PIN rekey failed: {rekey_error}; PIN hash rollback failed: {rollback_error}"
-                ));
-            }
-            if config::load_pin_hash()?.as_deref() == Some(old_hash.as_str()) {
-                return Err(rekey_error);
-            }
-            // The list is already under the new PIN: the change happened.
-            Ok(PinChangeOutcome {
-                durability_warning: Some(rekey_error),
-                erase_warning: None,
+                ),
             })
         }
     }
@@ -707,8 +755,8 @@ mod tests {
         .expect("committed rekey warning must not roll back the PIN");
 
         assert_eq!(
-            outcome.durability_warning.as_deref(),
-            Some("durability sync failed after commit")
+            outcome.durability_warning,
+            Some(PinWarning::PinChangedWithError)
         );
         assert!(!verify_pin("111111").unwrap());
         assert!(verify_pin("222222").unwrap());
@@ -1115,7 +1163,11 @@ mod tests {
         })
         .unwrap();
 
-        assert_eq!(outcome.durability_warning.as_deref(), Some("late failure"));
+        assert_eq!(
+            outcome.durability_warning,
+            Some(PinWarning::PinChangedWithError)
+        );
+        assert!(outcome.erase_warning.is_some());
         assert_only(NEW, OLD);
         assert_list_opens_with(NEW);
         clean_slate();
@@ -1248,6 +1300,213 @@ mod tests {
 
         assert_only(NEW, OLD);
         assert!(!data_file("pin.tmp").exists());
+        clean_slate();
+    }
+
+    fn hashes_in(path: &std::path::Path, hash: &str) -> bool {
+        std::fs::read(path).is_ok_and(|bytes| {
+            bytes
+                .windows(hash.len())
+                .any(|window| window == hash.as_bytes())
+        })
+    }
+
+    #[test]
+    fn a_new_hash_that_is_in_place_but_not_synced_counts_as_changed() {
+        clean_slate();
+        setup_pin(None, OLD).unwrap();
+        config::faults::PIN_SYNC_FAILS.set(true);
+
+        let outcome = change_pin(OLD.to_string(), NEW.to_string());
+
+        config::faults::PIN_SYNC_FAILS.set(false);
+        assert!(outcome.unwrap().durability_warning.is_some());
+        assert_only(NEW, OLD);
+        clean_slate();
+    }
+
+    #[test]
+    fn a_first_pin_that_is_in_place_but_not_synced_counts_as_set() {
+        clean_slate();
+        config::faults::PIN_SYNC_FAILS.set(true);
+
+        let outcome = setup_pin(None, OLD);
+
+        config::faults::PIN_SYNC_FAILS.set(false);
+        assert!(outcome.is_ok());
+        assert_only(OLD, NEW);
+        clean_slate();
+    }
+
+    #[test]
+    fn a_record_that_is_not_synced_leaves_the_old_pin_and_the_list() {
+        with_saved_list();
+        config::faults::PIN_SYNC_FAILS.set(true);
+
+        let outcome = change_with(|_, _| panic!("the list must not be re-encrypted"));
+
+        config::faults::PIN_SYNC_FAILS.set(false);
+        assert!(outcome.is_err());
+        assert_only(OLD, NEW);
+        assert_list_opens_with(OLD);
+        clean_slate();
+    }
+
+    #[test]
+    fn a_rollback_that_cannot_be_written_without_a_list_counts_as_changed() {
+        clean_slate();
+        setup_pin(None, OLD).unwrap();
+
+        let outcome = change_with(|_, _| {
+            std::fs::create_dir(data_file("pin.tmp")).unwrap();
+            Err("injected rekey failure".to_string())
+        });
+
+        std::fs::remove_dir(data_file("pin.tmp")).unwrap();
+        assert!(outcome.unwrap().durability_warning.is_some());
+        assert_only(NEW, OLD);
+        clean_slate();
+    }
+
+    #[test]
+    fn a_late_rekey_failure_that_cannot_be_settled_yet_counts_as_changed() {
+        with_saved_list();
+
+        let outcome = change_with(|old, new| {
+            rekey_list(old, new).unwrap();
+            std::fs::create_dir(data_file("pin.tmp")).unwrap();
+            Err("late failure".to_string())
+        });
+
+        std::fs::remove_dir(data_file("pin.tmp")).unwrap();
+        assert!(outcome.unwrap().erase_warning.is_some());
+        assert_only(NEW, OLD);
+        assert_list_opens_with(NEW);
+        clean_slate();
+    }
+
+    #[test]
+    fn a_new_list_that_cannot_be_synced_keeps_the_record() {
+        with_saved_list();
+        interrupt_after(|old, new| {
+            rekey_list(old, new).unwrap();
+        });
+        config::faults::LIST_SYNC_FAILS.set(true);
+
+        let accepted = verify_pin(NEW);
+        let rejected = verify_pin(OLD);
+
+        config::faults::LIST_SYNC_FAILS.set(false);
+        assert!(accepted.unwrap());
+        assert!(!rejected.unwrap());
+        assert!(pin_file().contains("previous"));
+        assert_only(NEW, OLD);
+        clean_slate();
+    }
+
+    #[test]
+    fn a_save_during_a_change_waits_for_it() {
+        with_saved_list();
+        let mut save = None;
+
+        change_with(|old, new| {
+            save = Some(std::thread::spawn(|| {
+                tauri::async_runtime::block_on(crate::commands::vault::save_vault(
+                    targets().to_vec(),
+                    NEW.to_string(),
+                ))
+            }));
+            // Time for the save to get in the way if it can.
+            std::thread::sleep(std::time::Duration::from_millis(500));
+            assert!(!save.as_ref().unwrap().is_finished());
+            rekey_list(old, new)
+        })
+        .unwrap();
+
+        save.unwrap().join().unwrap().unwrap();
+        assert_only(NEW, OLD);
+        assert_list_opens_with(NEW);
+        clean_slate();
+    }
+
+    #[test]
+    fn a_reset_that_stopped_after_removing_the_list() {
+        with_saved_list();
+        interrupt_after(|_, _| {});
+        crate::vault::storage::clear().unwrap();
+
+        assert_only(NEW, OLD);
+        reset_app_without_pin().unwrap();
+        assert!(!has_pin());
+        clean_slate();
+    }
+
+    #[test]
+    fn disabling_that_stops_after_removing_the_pin_leaves_no_pin() {
+        with_saved_list();
+        interrupt_after(|_, _| {});
+        let _ = std::fs::remove_file(data_file("pin_enabled"));
+        std::fs::create_dir(data_file("pin_enabled")).unwrap();
+
+        assert!(disable_pin(OLD).is_err());
+
+        std::fs::remove_dir(data_file("pin_enabled")).unwrap();
+        assert!(!has_pin());
+        assert!(!crate::vault::storage::exists());
+        setup_pin(None, NEW).unwrap();
+        assert_only(NEW, OLD);
+        clean_slate();
+    }
+
+    #[test]
+    fn removing_the_pin_erases_every_copy_of_the_hashes() {
+        with_saved_list();
+        interrupt_after(|_, _| {});
+        let new_hash = config::load_pin_hash().unwrap().unwrap();
+        let kept = data_file("kept.json");
+        let _ = std::fs::remove_file(&kept);
+        std::fs::hard_link(data_file("pin.json"), &kept).unwrap();
+        let tmp = data_file("pin.tmp");
+        std::fs::write(&tmp, pin_file()).unwrap();
+        let leftover = data_file(".pin.json.erase-1-2-3.tmp");
+        std::fs::write(&leftover, pin_file()).unwrap();
+
+        reset_app_without_pin().unwrap();
+
+        assert!(!hashes_in(&kept, &new_hash), "pin.json was not overwritten");
+        assert!(!tmp.exists());
+        assert!(!leftover.exists());
+        std::fs::remove_file(kept).unwrap();
+        clean_slate();
+    }
+
+    #[test]
+    fn a_temporary_pin_file_that_cannot_be_erased_does_not_fail_a_reset() {
+        with_saved_list();
+        std::fs::create_dir(data_file("pin.tmp")).unwrap();
+
+        reset_app_without_pin().unwrap();
+
+        assert!(!has_pin());
+        clean_slate();
+    }
+
+    #[test]
+    fn the_lockout_file_is_replaced_without_overwriting_it() {
+        clean_slate();
+        let state = |failed_attempts| config::LockoutState {
+            failed_attempts,
+            lockout_until_unix: None,
+        };
+        config::save_lockout_state(&state(1)).unwrap();
+        let kept = data_file("kept.json");
+        let _ = std::fs::remove_file(&kept);
+        std::fs::hard_link(data_file("lockout.json"), &kept).unwrap();
+
+        config::save_lockout_state(&state(2)).unwrap();
+
+        assert!(hashes_in(&kept, "\"failed_attempts\": 1"));
+        std::fs::remove_file(kept).unwrap();
         clean_slate();
     }
 }
