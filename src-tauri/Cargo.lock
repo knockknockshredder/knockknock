@@ -2079,7 +2079,7 @@ dependencies = [
 
 [[package]]
 name = "knockknock"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "aes-gcm",
  "arboard",
@@ -2105,7 +2105,7 @@ dependencies = [
 
 [[package]]
 name = "knockknock-engine"
-version = "0.6.0"
+version = "0.7.0"
 dependencies = [
  "chacha20",
  "getrandom 0.2.17",
