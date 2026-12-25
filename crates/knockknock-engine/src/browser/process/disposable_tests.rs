@@ -481,3 +481,23 @@ fn close_launched(id: &str, program: &Path, base: &Path, run: usize) {
     );
     assert_eq!(system.scan(), Some(Vec::new()), "{id} must be gone");
 }
+
+/// Prints what the check before every file costs on this system.
+#[test]
+fn the_check_before_each_file_is_timed() {
+    require_disposable();
+    let profiles = [std::env::temp_dir()];
+    let chrome = browser_by_id("chrome").expect("Chrome configuration");
+    // A directory that exists, so the processes are really listed.
+    let installation = [std::env::temp_dir()];
+    let started = Instant::now();
+    for _ in 0..100 {
+        is_closed(&mut Installed::new(&installation, chrome, &profiles));
+    }
+    writeln!(
+        std::io::stderr(),
+        "closed check: {:?} per file",
+        started.elapsed() / 100
+    )
+    .expect("write timing");
+}

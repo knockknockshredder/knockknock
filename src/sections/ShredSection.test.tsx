@@ -2752,6 +2752,35 @@ describe("ShredSection deletes only what was reviewed", () => {
     expect(cleanupLine()).toBe("Free-space cleanup: nothing to do");
   });
 
+  it("logs why browser data was left", async () => {
+    browserState.browsers = chrome();
+    const failure = (path: string) => ({
+      path,
+      reason: "browser_not_closed",
+      content_overwritten: false,
+      detail: "",
+    });
+    answer({
+      shred_browser_data: () =>
+        Promise.resolve({
+          run_id: "run-browser",
+          roots: ["one", "two"].map((path) => ({
+            ...rootResult("failed"),
+            failures: [failure(path)],
+          })),
+        }),
+    });
+    await renderWithTwoFiles();
+    await openDialog();
+    await pressDelete();
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+
+    expect(
+      logged().filter(
+        (message) => message === "Chrome: Browser could not be closed (2)"
+      )
+    ).toHaveLength(1);
+  });
 });
 
 describe("computeProgressPercent", () => {

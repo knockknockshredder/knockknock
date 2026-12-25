@@ -99,6 +99,25 @@ fn has_processes(system: &mut impl System) -> bool {
     system.scan().is_some_and(|running| !running.is_empty())
 }
 
+/// A check that the browser using `profiles` is closed at this moment. It never
+/// asks or ends anything, and an unknown state counts as not closed.
+pub(crate) fn closed_check<'a>(
+    browser_id: &str,
+    profiles: &'a [PathBuf],
+) -> impl Fn() -> bool + Send + Sync + 'a {
+    let browser = browser_by_id(browser_id);
+    let directories = browser.map_or_else(Vec::new, |browser| installations(browser, profiles));
+    move || {
+        browser
+            .is_some_and(|browser| is_closed(&mut Installed::new(&directories, browser, profiles)))
+    }
+}
+
+fn is_closed(system: &mut impl System) -> bool {
+    system.scan().is_some_and(|running| running.is_empty())
+        && system.locks() == BrowserRunningStatus::Closed
+}
+
 /// One process instance: PID and start time, so a reused PID is a new one.
 type Instance = (u32, u64);
 
@@ -606,6 +625,25 @@ mod tests {
 
         let mut running = Fake::new(&[&[A]]);
         assert!(has_processes(&mut running));
+    }
+
+    #[test]
+    fn closed_means_no_process_and_free_locks_without_touching_anything() {
+        assert!(is_closed(&mut Fake::new(&[&[]])));
+
+        let mut running = Fake::new(&[&[A]]);
+        assert!(!is_closed(&mut running));
+        assert!(running.asked.is_empty() && running.forced.is_empty());
+
+        let mut unlistable = Fake::new(&[&[]]);
+        unlistable.scans = VecDeque::from([None]);
+        assert!(!is_closed(&mut unlistable));
+
+        for locks in [BrowserRunningStatus::Running, BrowserRunningStatus::Unknown] {
+            let mut held = Fake::new(&[&[]]);
+            held.locks = locks;
+            assert!(!is_closed(&mut held));
+        }
     }
 
     #[test]

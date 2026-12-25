@@ -1,7 +1,8 @@
 // crates/knockknock-engine/src/browser/cleanup.rs
 
 use crate::browser;
-use crate::browser::process::{close_browser, CloseResult};
+use crate::browser::closed_io::ClosedIo;
+use crate::browser::process::{close_browser, closed_check, CloseResult};
 use crate::browser::types::*;
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::journal::JournalStore;
@@ -32,8 +33,8 @@ fn still_running(browser_name: &str) -> String {
 /// 1. profile exists AND is a real directory, not a filesystem link;
 /// 2. close the selected browser and confirm it — fail-closed, no override;
 /// 3. collect candidates (Result-propagating, no-follow — M9);
-/// 4. feed candidates into `execute_roots_core` as File roots with the
-///    request's `DeletionPolicy`;
+/// 4. feed candidates into the root executor as File roots with the request's
+///    `DeletionPolicy`, confirming before each that the browser is still closed;
 /// 5. return the structured `BatchRootResult`.
 pub fn shred_browser_core(
     request: BrowserShredRequest,
@@ -41,6 +42,19 @@ pub fn shred_browser_core(
     progress: Arc<dyn ProgressReporter>,
     cancel: &CancellationToken,
     journal: &JournalStore,
+) -> Result<BatchRootResult, String> {
+    let profiles = [PathBuf::from(&request.profile_path)];
+    let closed = closed_check(&request.browser_id, &profiles);
+    shred_while_closed(request, protection, progress, cancel, journal, &closed)
+}
+
+fn shred_while_closed(
+    request: BrowserShredRequest,
+    protection: &Protection,
+    progress: Arc<dyn ProgressReporter>,
+    cancel: &CancellationToken,
+    journal: &JournalStore,
+    closed: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<BatchRootResult, String> {
     let profile_path = PathBuf::from(&request.profile_path);
 
@@ -122,10 +136,12 @@ pub fn shred_browser_core(
         method: request.method,
         write_check: request.write_check,
     };
-    Ok(crate::shredder::execute_roots_core(
+    let adapter = crate::shredder::platform_adapter();
+    Ok(crate::shredder::execute_roots_with_io(
         ExecuteRootsRequest { roots },
         policy,
         protection,
+        &ClosedIo::new(adapter.as_ref(), closed),
         progress,
         cancel,
         journal,
@@ -948,6 +964,120 @@ mod tests {
         assert_eq!(result.roots.len(), 1);
         assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
         assert!(!profile.join("Cookies").exists(), "Cookies must be removed");
+    }
+
+    /// Runs a cleanup of two files and calls `change` before the `at`th check,
+    /// which then looks at the real processes and locks.
+    #[cfg(feature = "disposable-tests")]
+    fn changed_mid_run(at: usize, change: impl Fn(&Path) + Send + Sync) {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        let home = temp_home();
+        let profile = home.profile();
+        write(&profile.join("Cookies"), b"cookies payload");
+        write(&profile.join("History"), b"history payload");
+        let profiles = [profile.clone()];
+        let real = closed_check("chrome", &profiles);
+        let asked = AtomicUsize::new(0);
+        let closed = || {
+            if asked.fetch_add(1, Ordering::Relaxed) + 1 == at {
+                change(&profile);
+            }
+            real()
+        };
+        let journal_directory = tempfile::tempdir().expect("temporary journal directory");
+        let journal = JournalStore::at(journal_directory.path().join("journal.json"));
+
+        let result = shred_while_closed(
+            request(
+                &profile,
+                vec![BrowserDataType::Cookies, BrowserDataType::History],
+            ),
+            &Protection {
+                locations: ProtectedLocations::detect().expect("protected locations"),
+                protect_system_files: true,
+            },
+            Arc::new(NoopProgressReporter),
+            &CancellationToken::new(),
+            &journal,
+            &closed,
+        )
+        .expect("every file has a result");
+
+        assert_eq!(result.roots.len(), 2);
+        let done = at - 1;
+        for (index, (root, content)) in result
+            .roots
+            .iter()
+            .zip([&b"cookies payload"[..], b"history payload"])
+            .enumerate()
+        {
+            let path = Path::new(&root.requested_path);
+            if index < done {
+                assert_eq!(root.status, RootStatus::MayBeRecoverable);
+                assert!(!path.exists(), "a file done before the change stays done");
+            } else {
+                assert_eq!(root.status, RootStatus::Failed);
+                assert_eq!(
+                    root.failures[0].reason,
+                    crate::shredder::types::FailureReason::BrowserNotClosed
+                );
+                assert_eq!(std::fs::read(path).expect("left in place"), content);
+            }
+        }
+    }
+
+    /// Takes the lock a running Chromium holds in `profile`.
+    #[cfg(feature = "disposable-tests")]
+    fn start_browser(profile: &Path, held: &std::sync::Mutex<Vec<std::fs::File>>) {
+        #[cfg(unix)]
+        {
+            let _ = held;
+            write(&profile.join("SingletonLock"), b"lock");
+        }
+        #[cfg(windows)]
+        {
+            use std::os::windows::fs::OpenOptionsExt;
+            let lock = std::fs::OpenOptions::new()
+                .write(true)
+                .create(true)
+                .truncate(false)
+                .share_mode(0)
+                .open(profile.join("lockfile"))
+                .expect("create exclusive Chromium lock");
+            held.lock().expect("lock holder").push(lock);
+        }
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn a_browser_restarted_after_collection_leaves_every_file() {
+        let held = std::sync::Mutex::new(Vec::new());
+        changed_mid_run(1, |profile| start_browser(profile, &held));
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn a_browser_restarted_between_files_leaves_the_rest() {
+        let held = std::sync::Mutex::new(Vec::new());
+        changed_mid_run(2, |profile| start_browser(profile, &held));
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn an_unknown_browser_state_mid_run_leaves_the_rest() {
+        changed_mid_run(2, |profile| {
+            // A lock written on another host, or one that cannot be opened.
+            #[cfg(unix)]
+            std::os::unix::fs::symlink("another-host-1", profile.join("SingletonLock"))
+                .expect("create foreign lock");
+            #[cfg(windows)]
+            std::fs::create_dir(profile.join("lockfile")).expect("create unreadable lock");
+            assert_eq!(
+                browser::paths::browser_running_state("chrome", profile),
+                BrowserRunningStatus::Unknown
+            );
+        });
     }
 
     #[cfg(feature = "disposable-tests")]

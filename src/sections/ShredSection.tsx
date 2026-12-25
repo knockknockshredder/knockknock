@@ -10,7 +10,7 @@ import { useShred } from "@/contexts/ShredContext";
 import { useBrowser } from "@/contexts/BrowserContext";
 import { useSettings } from "@/contexts/SettingsContext";
 import { isNextRunTarget } from "@/lib/shred-targets";
-import { cleanupStatusCopy } from "@/lib/outcome-copy";
+import { cleanupStatusCopy, FAILURE_REASON_COPY } from "@/lib/outcome-copy";
 import { isWindows } from "@/lib/utils";
 import { PinVerify } from "@/components/settings/PinVerify";
 import type {
@@ -22,6 +22,7 @@ import type {
   DeletionReview,
   DetectedBrowser,
   ExecuteRootRequest,
+  FailureReason,
   ProgressEvent,
   RootResultDto,
   ShredStatus,
@@ -578,6 +579,20 @@ export function ShredSection() {
           );
           if (browserReport.run_id) runIds.push(browserReport.run_id);
           recordBrowserProfileOutcome(browserReport);
+          // Browser results have no rows of their own, so the log says why
+          // data was left.
+          const reasons = new Map<FailureReason, number>();
+          for (const root of browserReport.roots) {
+            for (const failure of root.failures ?? []) {
+              reasons.set(failure.reason, (reasons.get(failure.reason) ?? 0) + 1);
+            }
+          }
+          for (const [reason, count] of reasons) {
+            addLogEntry(
+              "error",
+              `${profile.browser_name}: ${FAILURE_REASON_COPY[reason]} (${count})`
+            );
+          }
         } catch (err) {
           outcome.browserProfilesFailed += 1;
           addLogEntry(

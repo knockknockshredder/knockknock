@@ -257,6 +257,8 @@ This is particularly important for SSDs.
 | Browser modified while being cleaned                    | Selected browser is closed first and confirmed exited; cleanup refused while running or state unknown |
 | SSD overwrite interpreted as physical erasure           | SSD-specific warnings and documented limitations                  |
 
+The browser is confirmed closed before each browser file is written, so one that starts between that check and the write is noticed only at the next file.
+
 ## PIN Model
 
 The PIN is an application authorization mechanism and an input to persisted-target protection.

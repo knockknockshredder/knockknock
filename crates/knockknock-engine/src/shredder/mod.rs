@@ -224,7 +224,7 @@ fn windows_link_count(handle: std::os::windows::io::RawHandle) -> Result<u64, Sh
 
 /// Build the platform's secure tree adapter. Only Windows and Unix adapters
 /// exist; KnockKnock is a desktop-only application.
-fn platform_adapter() -> Arc<dyn SecureTreeIo> {
+pub(crate) fn platform_adapter() -> Arc<dyn SecureTreeIo> {
     #[cfg(windows)]
     {
         Arc::new(crate::shredder::root_execution::windows::WindowsSecureTreeIo::new())
@@ -250,7 +250,27 @@ pub fn execute_roots_core(
     cancel: &CancellationToken,
     journal: &JournalStore,
 ) -> BatchRootResult {
-    let adapter = platform_adapter();
+    execute_roots_with_io(
+        request,
+        policy,
+        protection,
+        platform_adapter().as_ref(),
+        progress,
+        cancel,
+        journal,
+    )
+}
+
+/// `execute_roots_core` with the file system access chosen by the caller.
+pub(crate) fn execute_roots_with_io(
+    request: ExecuteRootsRequest,
+    policy: DeletionPolicy,
+    protection: &policy::Protection,
+    io: &dyn SecureTreeIo,
+    progress: Arc<dyn ProgressReporter>,
+    cancel: &CancellationToken,
+    journal: &JournalStore,
+) -> BatchRootResult {
     let file_shredder = PolicyFileShredder::new(policy, Arc::clone(&progress));
     // M7 classifier: plain media detection per path. Per-volume memoization
     // lives in plan.rs (mount_id cache); the closure itself is the raw detect
@@ -261,7 +281,7 @@ pub fn execute_roots_core(
         request,
         policy,
         protection,
-        adapter.as_ref(),
+        io,
         &file_shredder,
         journal,
         progress.as_ref(),
