@@ -5,6 +5,35 @@ All notable changes to KnockKnock will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Added
+
+- **Unfinished deletions** — Deletions interrupted after a file was renamed are finished at the next start. What cannot be finished is listed with a reason and can be discarded.
+- **Review before deletion** — The confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
+- **Per-item results** — Each selected item is processed on its own; a failure does not stop the remaining items, and every failure stays listed with its path and reason. A folder remains if something inside it could not be removed.
+- **Protect system files setting** — On by default. Covers the running system and other accounts on it, the home folder, and mount roots; a second system installed on another drive is not covered. Protected locations are re-checked in the deletion path, and KnockKnock's own program and data folder are always refused. The protected and deliberately unprotected places for each system are listed in [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files).
+- **Optional free-space cleanup** — Off by default. After deletion, KnockKnock can ask the operating system to trim free space on affected volumes. It covers all free space on the volume and never changes a deletion result. Stop skips a requested cleanup. On Linux it uses `fstrim` with one admin prompt per volume; on Windows it uses `Defrag.exe /L` and does not confirm whether the trim happened; on macOS it offers only a restart hint.
+- **Browser closing before cleanup** — Before deleting selected browser data, KnockKnock closes the selected browser and confirms it has exited. Closing the browser also closes its other profiles. KnockKnock checks the browser again before every file. If the browser cannot be confirmed closed before cleanup, its data is not touched. If it runs again, cleanup stops before writing further files. Only processes in the selected browser's recognised installation and owned by the current user are ended.
+- **Saved list erasure** — When the list changes, KnockKnock overwrites the previous saved copy; an empty list removes the saved-list file. The PIN and settings stay. Failed and not-started targets stay in the list. Some copies may remain; see [LIMITATIONS.md](LIMITATIONS.md#encrypted-target-list).
+- **Overwrite forecast** — Before deletion, the confirmation lists items whose main content may stay recoverable after the overwrite and why, and notes when Windows shadow copies may exist.
+- **Read-only files** — Read-only files and folders that KnockKnock can change are made writable for deletion; changed read-only state is put back if an item stays. On Unix only entries owned by the current user are changed; on Windows, access rights decide, not ownership.
+- **Named streams** — On Windows, named data streams of selected files and folders are overwritten before removal.
+
+### Changed
+
+- **Overwritten results** — A removed item is reported as overwritten only when the storage kept its content and streams in place, the length is unchanged, every pass and sync succeeded, the write check did not fail and the removal was confirmed. Otherwise it is reported as may be recoverable with a reason; recovery never reports a removed file as overwritten.
+- **Write check source** — A passed write check says whether it read from the drive or only from the system cache.
+- **Stopped items** — A partly processed item with no failure is shown as Stopped, not Not started.
+- **Removal of a folder's files** — The files are overwritten one by one, then renamed and deleted together, with random temporary names. The recovery journal's replaced content is overwritten.
+- **Deletion locations** — Files and folders on any local drive can be selected, not only inside the home folder. On Windows, fixed, removable and RAM drives can be processed. With **Protect system files** off, a whole drive or filesystem root can be selected; its contents are deleted and the root stays. Network locations and volumes mounted inside a selected folder are refused.
+- **Confirmation scope** — Only targets and browser profiles shown when the confirmation opens are processed; items added later stay in the list.
+- **Legacy 3-pass validation** — Each target's volume is checked before that target is changed. A volume not confirmed as a magnetic HDD fails that target while other targets continue.
+
+### Fixed
+
+- **FAT32 and exFAT on Windows** — A mounted FAT32 volume no longer stops deletion, and a drive that cannot answer for its system folders no longer stops deletion on other drives.
+
 ## [0.6.0] — 2026-08-16
 
 ### "Secure Shredding Engine V2 & Browser Cleanup Safety"

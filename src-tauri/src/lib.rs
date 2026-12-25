@@ -1,13 +1,10 @@
 // src-tauri/src/lib.rs
 
-mod browser;
 mod commands;
-mod drive;
 mod native_ui_copy;
 mod notifications;
-mod paths;
 mod pin;
-mod shredder;
+mod progress;
 mod tray;
 mod vault;
 
@@ -16,7 +13,7 @@ pub fn run() {
     // Validate portable data directory BEFORE Tauri builder — if the
     // exe is in an unwritable location, surface an error and exit
     // instead of crashing mid-startup.
-    let data_dir = match crate::paths::portable_data_dir() {
+    let data_dir = match knockknock_engine::paths::portable_data_dir() {
         Ok(d) => d,
         Err(msg) => {
             startup_fatal(&msg);
@@ -58,6 +55,9 @@ pub fn run() {
         .plugin(tauri_plugin_notification::init())
         .manage(tray::actions::TrayState::new())
         .setup(move |app| {
+            // Off the UI thread; deletion commands wait for it.
+            std::thread::spawn(commands::recovery::finish_recovery);
+
             // Tray setup is non-essential — failure shouldn't crash startup.
             if let Err(e) = tray::setup_tray(app.handle()) {
                 eprintln!("[KnockKnock] Tray setup failed (non-fatal): {e}");
@@ -81,7 +81,8 @@ pub fn run() {
             commands::shred::cancel_shred,
             commands::shred::begin_shred_operation,
             commands::shred::is_shred_operation_cancelled,
-            commands::shred::cleanup_orphans,
+            commands::recovery::unfinished_records,
+            commands::recovery::discard_unfinished_record,
             commands::shred::validate_paths,
             commands::shred::open_files_windows,
             commands::shred::open_folders_windows,
@@ -89,6 +90,8 @@ pub fn run() {
             commands::shred::get_all_drive_info,
             commands::shred::validate_targets,
             commands::shred::request_elevation,
+            commands::shred::review_deletion,
+            commands::shred::run_cleanup,
             commands::browser::detect_browsers,
             commands::browser::shred_browser_data,
             commands::browser::check_browser_running_states,
@@ -110,6 +113,7 @@ pub fn run() {
             commands::vault::load_vault,
             commands::vault::clear_vault,
             commands::vault::vault_exists,
+            commands::vault::recover_vault,
             commands::settings::get_settings,
             commands::settings::save_settings,
         ])

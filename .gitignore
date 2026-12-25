@@ -55,6 +55,7 @@ docs/
 !THREAT_MODEL.md
 !LIMITATIONS.md
 !ARCHITECTURE.md
+!AGENTS.md
 
 # AI agent artifacts
 .scripts/

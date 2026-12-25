@@ -2,7 +2,7 @@ import { act, render, waitFor } from "@testing-library/react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ShredProvider, useShred } from "./ShredContext";
 import type {
-  ChildErrorDto,
+  FileFailureDto,
   RootResultDto,
   RootStatus,
   TargetAvailability,
@@ -116,6 +116,36 @@ function configureLoadedVault(
     }
     return Promise.resolve(undefined);
   });
+}
+
+function resultFor(
+  files: Array<{ id: string; path: string }>,
+  path: string,
+  status: RootStatus,
+  rootRemoved: boolean,
+  failures: FileFailureDto[] = [],
+  writeCheck: RootResultDto["write_check"] = "not_run"
+): RootResultDto {
+  const file = files.find((candidate) => candidate.path === path);
+  expect(file).toBeDefined();
+  return {
+    target_id: file!.id,
+    requested_path: path,
+    kind: "file",
+    status,
+    root_removed: rootRemoved,
+    files_overwritten: 0,
+    files_may_be_recoverable: 0,
+    files_failed: failures.length,
+    files_not_started: 0,
+    directories_removed: 0,
+    links_removed: 0,
+    bytes_overwritten: 0,
+    write_check: writeCheck,
+    recoverable_reasons: [],
+    failures,
+    on_ssd: false,
+  };
 }
 
 describe("authoritative vault writer", () => {
@@ -474,6 +504,113 @@ describe("authoritative vault writer", () => {
   });
 });
 
+describe("saved list erasing", () => {
+  const COPY =
+    "The old saved list could not be erased. Parts of it may remain on this drive.";
+  const warnings = () =>
+    latest.logEntries.filter((entry) => entry.message === COPY);
+
+  beforeEach(() => {
+    invokeMock.mockReset();
+  });
+
+  function configure(results: Record<string, unknown>) {
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(false);
+      return Promise.resolve(results[command]);
+    });
+  }
+
+  it("saves an empty list after every target was removed", async () => {
+    configure({});
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    act(() => latest.addFiles([readyFile("C:\\a.txt")]));
+    await act(async () => {
+      await latest.flushVault();
+    });
+
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(latest.files, "C:\\a.txt", "overwritten", true),
+      ]);
+    });
+
+    expect(saveCalls()[saveCalls().length - 1]!.targets).toEqual([]);
+  });
+
+  it("finishes interrupted saves before looking for the saved list", async () => {
+    configure({ recover_vault: null });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+
+    const commands = invokeMock.mock.calls.map(([command]) => command);
+    expect(commands).toContain("recover_vault");
+    expect(commands.indexOf("recover_vault")).toBeLessThan(
+      commands.indexOf("vault_exists")
+    );
+  });
+
+  it("reports a failed erase at start and keeps it through the automatic clear", async () => {
+    configure({ recover_vault: "saved_list_erase_failed" });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    act(() => latest.addLogEntry("info", "other"));
+    expect(warnings()).toHaveLength(1);
+
+    act(() => latest.clearLog({ keepRetained: true }));
+    expect(latest.logEntries.map((entry) => entry.message)).toEqual([COPY]);
+
+    act(() => latest.clearLog());
+    expect(latest.logEntries).toEqual([]);
+  });
+
+  it("reports a failed erase without changing the deletion result", async () => {
+    configure({ save_vault: "saved_list_erase_failed" });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    act(() => latest.addFiles([readyFile("C:\\a.txt")]));
+
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(latest.files, "C:\\a.txt", "overwritten", true),
+      ]);
+    });
+
+    expect(latest.files[0]!.status).toBe("done");
+    expect(latest.files[0]!.error).toBeUndefined();
+    expect(latest.vaultState).toBe("clean");
+    expect(warnings().length).toBeGreaterThan(0);
+  });
+
+  it("reports a failed erase after a PIN change", async () => {
+    configure({
+      change_pin: {
+        durability_warning: null,
+        erase_warning: "saved_list_erase_failed",
+      },
+    });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("111111");
+    });
+
+    await act(async () => {
+      await latest.changeVaultPin("111111", "222222");
+    });
+
+    expect(warnings()).toHaveLength(1);
+  });
+});
+
 describe("deletion policy state", () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -527,30 +664,6 @@ describe("typed execution results", () => {
         : ("link" as const),
       is_shortcut: true,
       shortcut_target: target,
-    };
-  }
-
-  function resultFor(
-    files: Array<{ id: string; path: string }>,
-    path: string,
-    status: RootStatus,
-    rootRemoved: boolean,
-    errors: ChildErrorDto[] = [],
-    writeCheck: RootResultDto["write_check"] = "not_run"
-  ): RootResultDto {
-    const file = files.find((candidate) => candidate.path === path);
-    expect(file).toBeDefined();
-    return {
-      target_id: file!.id,
-      requested_path: path,
-      kind: "file",
-      status,
-      root_removed: rootRemoved,
-      files_destroyed: 0,
-      directories_removed: 0,
-      bytes_shredded: 0,
-      write_check: writeCheck,
-      errors,
     };
   }
 
@@ -608,7 +721,7 @@ describe("typed execution results", () => {
     expect(request.roots[0].kind).toBe("directory");
   });
 
-  it("removes only destroyed roots with root_removed and retains the rest with details", async () => {
+  it("keeps finished roots in the list and leaves them out of the saved list", async () => {
     renderContext();
     const paths = [
       "C:\\a.txt",
@@ -616,6 +729,7 @@ describe("typed execution results", () => {
       "C:\\c.txt",
       "C:\\d.txt",
       "C:\\e.txt",
+      "C:\\f.txt",
     ];
     configureLoadedVault(
       "v2",
@@ -626,47 +740,48 @@ describe("typed execution results", () => {
       await latest.loadVault("pin");
     });
 
-    const childError: ChildErrorDto = {
+    const failure: FileFailureDto = {
       path: "C:\\c.txt",
-      stage: "verify",
-      error_type: "write_check_failed",
-      message: "write check did not pass",
-      actionable: "Inspect the target before retrying",
+      reason: "permission_denied",
+      content_overwritten: false,
+      detail: "Access is denied",
     };
     const files = latest.files;
     await act(async () => {
       await latest.applyRootResults([
-        resultFor(files, "C:\\a.txt", "destroyed", true),
-        resultFor(files, "C:\\b.txt", "destroyed", false),
-        resultFor(files, "C:\\c.txt", "failed", false, [childError], "failed"),
-        resultFor(files, "C:\\d.txt", "cancelled", false),
-        resultFor(files, "C:\\e.txt", "skipped", false),
+        resultFor(files, "C:\\a.txt", "overwritten", true),
+        resultFor(files, "C:\\f.txt", "may_be_recoverable", true),
+        resultFor(files, "C:\\b.txt", "may_be_recoverable", false),
+        resultFor(files, "C:\\c.txt", "failed", false, [failure], "failed"),
+        resultFor(files, "C:\\d.txt", "not_started", false),
+        resultFor(files, "C:\\e.txt", "failed", true),
       ]);
     });
 
-    expect(latest.files.map((file) => file.path)).toEqual([
-      "C:\\b.txt",
-      "C:\\c.txt",
-      "C:\\d.txt",
-      "C:\\e.txt",
-    ]);
+    expect(latest.files.map((file) => file.path)).toEqual(paths);
+    const a = latest.files.find((file) => file.path === "C:\\a.txt")!;
+    expect(a.status).toBe("done");
+    expect(a.root_result?.status).toBe("overwritten");
+    expect(a.root_result?.root_removed).toBe(true);
+    const f = latest.files.find((file) => file.path === "C:\\f.txt")!;
+    expect(f.status).toBe("done");
+    expect(f.root_result?.status).toBe("may_be_recoverable");
     const b = latest.files.find((file) => file.path === "C:\\b.txt")!;
-    expect(b.status).toBe("error");
-    expect(b.root_status).toBe("destroyed");
-    expect(b.error).toContain("destroyed");
+    expect(b.status).toBe("done");
+    expect(b.root_result?.status).toBe("may_be_recoverable");
+    expect(b.root_result?.root_removed).toBe(false);
     const c = latest.files.find((file) => file.path === "C:\\c.txt")!;
     expect(c.status).toBe("error");
-    expect(c.root_status).toBe("failed");
-    expect(c.write_check).toBe("failed");
-    expect(c.child_errors).toEqual([childError]);
-    expect(c.error).toContain("verify");
-    expect(c.error).toContain("write check did not pass");
-    expect(
-      latest.files.find((file) => file.path === "C:\\d.txt")?.root_status
-    ).toBe("cancelled");
-    expect(
-      latest.files.find((file) => file.path === "C:\\e.txt")?.root_status
-    ).toBe("skipped");
+    expect(c.root_result?.status).toBe("failed");
+    expect(c.root_result?.write_check).toBe("failed");
+    expect(c.root_result?.failures).toEqual([failure]);
+    const d = latest.files.find((file) => file.path === "C:\\d.txt")!;
+    expect(d.status).toBe("error");
+    expect(d.root_result?.status).toBe("not_started");
+    const e = latest.files.find((file) => file.path === "C:\\e.txt")!;
+    expect(e.status).toBe("error");
+    expect(e.root_result?.status).toBe("failed");
+    expect(e.root_result?.root_removed).toBe(true);
 
     await waitFor(() => expect(saveCalls().length).toBeGreaterThanOrEqual(1));
     const lastSave = saveCalls()[saveCalls().length - 1];
@@ -676,9 +791,357 @@ describe("typed execution results", () => {
       "C:\\d.txt",
       "C:\\e.txt",
     ]);
+    expect(
+      latest.buildExecuteRootsRequest().roots.map((root) => root.path)
+    ).toEqual(["C:\\c.txt", "C:\\d.txt", "C:\\e.txt"]);
   });
 
-  it("retains destroyed targets and surfaces the error when the post-result save fails", async () => {
+  it("builds the next run from pending, failed and not started targets only", async () => {
+    renderContext();
+    const paths = [
+      "C:\\pending.txt",
+      "C:\\failed.txt",
+      "C:\\not-started.txt",
+      "C:\\overwritten.txt",
+      "C:\\recoverable.txt",
+      "C:\\blocked.txt",
+    ];
+    configureLoadedVault(
+      "v2",
+      paths.map((path) =>
+        target(path, path === "C:\\failed.txt" ? "directory" : "file")
+      ),
+      [
+        metadata("C:\\pending.txt", "file", "ready"),
+        metadata("C:\\failed.txt", "directory", "ready"),
+        metadata("C:\\not-started.txt", "file", "ready"),
+        metadata("C:\\overwritten.txt", "file", "ready"),
+        metadata("C:\\recoverable.txt", "file", "ready"),
+        metadata("C:\\blocked.txt", "file", "blocked"),
+      ]
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const files = latest.files;
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(files, "C:\\failed.txt", "failed", false),
+        resultFor(files, "C:\\not-started.txt", "not_started", false),
+        resultFor(files, "C:\\overwritten.txt", "overwritten", true),
+        resultFor(files, "C:\\recoverable.txt", "may_be_recoverable", true),
+      ]);
+    });
+
+    const request = latest.buildExecuteRootsRequest();
+    expect(request.roots.map((root) => root.path)).toEqual([
+      "C:\\pending.txt",
+      "C:\\failed.txt",
+      "C:\\not-started.txt",
+    ]);
+    expect(
+      request.roots.find((root) => root.path === "C:\\failed.txt")?.kind
+    ).toBe("directory");
+    expect(
+      request.roots.find((root) => root.path === "C:\\pending.txt")?.target_id
+    ).toBe(files.find((file) => file.path === "C:\\pending.txt")?.id);
+  });
+
+  it("replaces items with a result when the same path is added again", async () => {
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    await act(async () => {
+      latest.addFiles([
+        readyFile("C:\\item.txt"),
+        readyFile("C:\\failed.txt"),
+      ]);
+    });
+    const files = latest.files;
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(files, "C:\\item.txt", "overwritten", true),
+        resultFor(files, "C:\\failed.txt", "failed", false),
+      ]);
+    });
+    const oldItem = latest.files.find((file) => file.path === "C:\\item.txt")!;
+    const oldFailed = latest.files.find(
+      (file) => file.path === "C:\\failed.txt"
+    )!;
+
+    await act(async () => {
+      latest.addFiles([
+        {
+          path: "C:\\item.txt",
+          name: "item.txt",
+          size: 2,
+          kind: "directory",
+          is_shortcut: false,
+          shortcut_target: null,
+        },
+        {
+          path: "C:\\failed.txt",
+          name: "failed.txt",
+          size: 3,
+          kind: "directory",
+          is_shortcut: false,
+          shortcut_target: null,
+        },
+      ]);
+    });
+
+    expect(latest.files).toHaveLength(2);
+    const newItem = latest.files.find((file) => file.path === "C:\\item.txt")!;
+    expect(newItem.id).not.toBe(oldItem.id);
+    expect(newItem.kind).toBe("directory");
+    expect(newItem.status).toBe("pending");
+    expect(newItem.root_result).toBeUndefined();
+    const newFailed = latest.files.find(
+      (file) => file.path === "C:\\failed.txt"
+    )!;
+    expect(newFailed.id).not.toBe(oldFailed.id);
+    expect(newFailed.kind).toBe("directory");
+    expect(newFailed.root_result).toBeUndefined();
+    expect(
+      latest.buildExecuteRootsRequest().roots.map((root) => [root.path, root.kind])
+    ).toEqual([
+      ["C:\\item.txt", "directory"],
+      ["C:\\failed.txt", "directory"],
+    ]);
+    await waitFor(() => {
+      const last = saveCalls()[saveCalls().length - 1];
+      expect(last?.targets).toEqual([
+        target("C:\\item.txt", "directory"),
+        target("C:\\failed.txt", "directory"),
+      ]);
+    });
+  });
+
+  it("skips duplicates for pending and blocked items", async () => {
+    renderContext();
+    configureLoadedVault(
+      "v2",
+      [target("C:\\pending.txt"), target("C:\\blocked.txt")],
+      [
+        metadata("C:\\pending.txt", "file", "ready"),
+        metadata("C:\\blocked.txt", "file", "blocked"),
+      ]
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const before = latest.files;
+    expect(before.map((file) => file.status)).toEqual(["pending", "error"]);
+
+    await act(async () => {
+      latest.addFiles([
+        {
+          path: "C:\\pending.txt",
+          name: "pending.txt",
+          size: 9,
+          kind: "directory",
+          is_shortcut: false,
+          shortcut_target: null,
+        },
+        {
+          path: "C:\\blocked.txt",
+          name: "blocked.txt",
+          size: 9,
+          kind: "directory",
+          is_shortcut: false,
+          shortcut_target: null,
+        },
+        readyFile("C:\\new.txt"),
+        readyFile("C:\\new.txt"),
+      ]);
+    });
+
+    expect(latest.files).toHaveLength(3);
+    expect(
+      latest.files.find((file) => file.path === "C:\\pending.txt")?.id
+    ).toBe(before[0].id);
+    expect(
+      latest.files.find((file) => file.path === "C:\\pending.txt")?.kind
+    ).toBe("file");
+    expect(
+      latest.files.find((file) => file.path === "C:\\blocked.txt")?.id
+    ).toBe(before[1].id);
+    expect(
+      latest.files.find((file) => file.path === "C:\\blocked.txt")?.kind
+    ).toBe("file");
+    expect(
+      latest.files.filter((file) => file.path === "C:\\new.txt")
+    ).toHaveLength(1);
+  });
+
+  it("clears a failed-save message after the next successful save", async () => {
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    await act(async () => {
+      latest.addFiles([readyFile("C:\\a.txt")]);
+    });
+    await waitFor(() => expect(saveCalls().length).toBeGreaterThanOrEqual(1));
+
+    let failSaves = true;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "save_vault") {
+        return failSaves
+          ? Promise.reject(new Error("disk full"))
+          : Promise.resolve(undefined);
+      }
+      return Promise.resolve(undefined);
+    });
+    const files = latest.files;
+    let rejected = false;
+    await act(async () => {
+      try {
+        await latest.applyRootResults([
+          resultFor(files, "C:\\a.txt", "overwritten", true),
+        ]);
+      } catch {
+        rejected = true;
+      }
+    });
+    expect(rejected).toBe(true);
+    expect(latest.files[0].status).toBe("error");
+    expect(latest.files[0].error).toContain("Deleted but vault save failed");
+
+    failSaves = false;
+    await act(async () => {
+      await latest.flushVault();
+    });
+    await waitFor(() => {
+      expect(latest.files[0].error).toBeUndefined();
+      expect(latest.files[0].status).toBe("done");
+    });
+    expect(latest.files[0].root_result?.status).toBe("overwritten");
+  });
+
+  it("stores the full typed result on the kept file", async () => {
+    renderContext();
+    configureLoadedVault(
+      "v2",
+      [target("C:\\a.txt")],
+      [metadata("C:\\a.txt")]
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const failure: FileFailureDto = {
+      path: "C:\\a.txt",
+      reason: "in_use",
+      content_overwritten: true,
+      detail: "sharing violation",
+    };
+    const files = latest.files;
+    const result: RootResultDto = {
+      ...resultFor(files, "C:\\a.txt", "failed", true, [failure], "passed_cached"),
+      files_overwritten: 2,
+      files_may_be_recoverable: 1,
+      files_failed: 1,
+      files_not_started: 3,
+      directories_removed: 4,
+      links_removed: 5,
+      bytes_overwritten: 4096,
+      recoverable_reasons: [{ reason: "sparse", count: 2 }],
+      on_ssd: true,
+    };
+
+    await act(async () => {
+      await latest.applyRootResults([result]);
+    });
+
+    expect(latest.files).toHaveLength(1);
+    expect(latest.files[0].root_result).toEqual(result);
+  });
+
+  it("excludes finished targets from later saved snapshots", async () => {
+    renderContext();
+    configureLoadedVault(
+      "v2",
+      [target("C:\\a.txt"), target("C:\\b.txt"), target("C:\\c.txt")],
+      [metadata("C:\\a.txt"), metadata("C:\\b.txt"), metadata("C:\\c.txt")]
+    );
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    const files = latest.files;
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(files, "C:\\a.txt", "overwritten", true),
+        resultFor(files, "C:\\b.txt", "failed", false),
+        resultFor(files, "C:\\c.txt", "not_started", false),
+      ]);
+    });
+    await waitFor(() =>
+      expect(
+        saveCalls()[saveCalls().length - 1]?.targets.map((entry) => entry.path)
+      ).toEqual(["C:\\b.txt", "C:\\c.txt"])
+    );
+
+    await act(async () => {
+      latest.addFiles([readyFile("C:\\d.txt")]);
+    });
+    await waitFor(() =>
+      expect(
+        saveCalls()[saveCalls().length - 1]?.targets.map((entry) => entry.path)
+      ).toEqual(["C:\\b.txt", "C:\\c.txt", "C:\\d.txt"])
+    );
+    expect(latest.files.map((file) => file.path)).toEqual([
+      "C:\\a.txt",
+      "C:\\b.txt",
+      "C:\\c.txt",
+      "C:\\d.txt",
+    ]);
+  });
+
+  it("keeps finished targets until removed or cleared", async () => {
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+    await act(async () => {
+      latest.addFiles([
+        readyFile("C:\\a.txt"),
+        readyFile("C:\\b.txt"),
+      ]);
+    });
+    const files = latest.files;
+    await act(async () => {
+      await latest.applyRootResults([
+        resultFor(files, "C:\\a.txt", "overwritten", true),
+        resultFor(files, "C:\\b.txt", "failed", false),
+      ]);
+    });
+    expect(latest.files.map((file) => file.path)).toEqual([
+      "C:\\a.txt",
+      "C:\\b.txt",
+    ]);
+    await waitFor(() =>
+      expect(saveCalls()[saveCalls().length - 1]?.targets).toEqual([
+        target("C:\\b.txt"),
+      ])
+    );
+
+    const aId = latest.files.find((file) => file.path === "C:\\a.txt")!.id;
+    await act(async () => {
+      latest.removeFile(aId);
+    });
+    expect(latest.files.map((file) => file.path)).toEqual(["C:\\b.txt"]);
+
+    await act(async () => {
+      latest.clearFiles();
+    });
+    expect(latest.files).toEqual([]);
+    await waitFor(() =>
+      expect(saveCalls()[saveCalls().length - 1]?.targets).toEqual([])
+    );
+  });
+
+  it("keeps finished targets visible and surfaces the error when the post-result save fails", async () => {
     renderContext();
     const paths = ["C:\\a.txt", "C:\\b.txt"];
     configureLoadedVault(
@@ -700,8 +1163,8 @@ describe("typed execution results", () => {
     await act(async () => {
       try {
         await latest.applyRootResults([
-          resultFor(files, "C:\\a.txt", "destroyed", true),
-          resultFor(files, "C:\\b.txt", "destroyed", true),
+          resultFor(files, "C:\\a.txt", "may_be_recoverable", true),
+          resultFor(files, "C:\\b.txt", "may_be_recoverable", true),
         ]);
       } catch (reason) {
         rejected = true;
@@ -717,8 +1180,104 @@ describe("typed execution results", () => {
     ]);
     expect(latest.files.every((file) => file.status === "error")).toBe(true);
     expect(
-      latest.files.every((file) => file.root_status === "destroyed")
+      latest.files.every(
+        (file) => file.root_result?.status === "may_be_recoverable"
+      )
     ).toBe(true);
-    expect(latest.files[0].error).toContain("Destroyed but vault save failed");
+    expect(
+      latest.files.every((file) =>
+        file.error?.includes("Deleted but vault save failed")
+      )
+    ).toBe(true);
+  });
+});
+
+describe("unsaved removals", () => {
+  const COPY =
+    "The saved list was not updated. Removed items may return at the next start.";
+
+  const reports = () =>
+    latest.logEntries.filter((entry) => entry.message === COPY);
+
+  async function loadTwo() {
+    renderContext();
+    configureLoadedVault("v2", [target("C:\\a.txt"), target("C:\\b.txt")]);
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+  }
+
+  function failSaves() {
+    invokeMock.mockImplementation((command: string) =>
+      command === "save_vault"
+        ? Promise.reject(new Error("disk full"))
+        : Promise.resolve(undefined)
+    );
+  }
+
+  it("reports a failed save after an item is removed, and keeps the warning", async () => {
+    await loadTwo();
+    failSaves();
+
+    await act(async () => latest.removeFile(latest.files[0]!.id));
+
+    expect(reports()).toHaveLength(1);
+    expect(reports()[0]).toMatchObject({ level: "warning", retain: true });
+  });
+
+  it("reports a failed save after the list is cleared", async () => {
+    await loadTwo();
+    failSaves();
+
+    await act(async () => latest.clearFiles());
+
+    expect(reports()).toHaveLength(1);
+  });
+
+  it.each(["save after an added item", "save after an earlier removal"])(
+    "reports once when a removal waits behind a failing %s",
+    async (first) => {
+      await loadTwo();
+      const save = deferred<void>();
+      invokeMock.mockImplementation((command: string) =>
+        command === "save_vault" ? save.promise : Promise.resolve(undefined)
+      );
+      await act(async () => {
+        if (first === "save after an added item") {
+          latest.addFiles([readyFile("C:\\c.txt")]);
+        } else {
+          latest.removeFile(latest.files[1]!.id);
+        }
+      });
+      await act(async () => latest.removeFile(latest.files[0]!.id));
+
+      await act(async () => save.reject(new Error("disk full")));
+
+      expect(reports()).toHaveLength(1);
+    }
+  );
+
+  it("does not report a failed save that removed nothing", async () => {
+    await loadTwo();
+    failSaves();
+
+    await act(async () => latest.addFiles([readyFile("C:\\c.txt")]));
+
+    expect(reports()).toHaveLength(0);
+  });
+
+  it("leaves a failed save of deletion results to its caller", async () => {
+    await loadTwo();
+    failSaves();
+
+    await act(async () => {
+      await latest
+        .applyRootResults([
+          resultFor(latest.files, "C:\\a.txt", "overwritten", true),
+        ])
+        .catch(() => {});
+    });
+
+    expect(reports()).toHaveLength(0);
   });
 });

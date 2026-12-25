@@ -18,6 +18,8 @@ import {
 } from "@/components/ui/alert-dialog";
 import { cn } from "@/lib/utils";
 import type { LogObfuscation } from "@/types";
+import { SAVED_LIST_ERASE_FAILED_COPY } from "@/lib/vault-errors";
+import type { EraseWarning } from "@/types";
 
 const LOG_OBFUSCATION_MODES: ReadonlyArray<{
   value: LogObfuscation;
@@ -34,6 +36,8 @@ export function SettingsSection() {
     setAutoClearLog,
     logObfuscation,
     setLogObfuscation,
+    protectSystemFiles,
+    setProtectSystemFiles,
   } = useSettings();
   const { setVaultPin, addLogEntry } = useShred();
   const [pinEnabled, setPinEnabled] = useState(false);
@@ -42,6 +46,7 @@ export function SettingsSection() {
   const [pinSetupFromToggle, setPinSetupFromToggle] = useState(false);
   const [pinVerifyOpen, setPinVerifyOpen] = useState(false);
   const [confirmDisableOpen, setConfirmDisableOpen] = useState(false);
+  const [confirmProtectOffOpen, setConfirmProtectOffOpen] = useState(false);
   // Tracks which PIN-gated action follows a successful PinVerify, since
   // enabling and disabling both reuse the same dialog.
   const [pendingPinAction, setPendingPinAction] = useState<"enable" | "disable" | null>(null);
@@ -69,6 +74,49 @@ export function SettingsSection() {
           checked={autoClearLog}
           onCheckedChange={setAutoClearLog}
         />
+      </section>
+
+      <section>
+        <h2 className="mb-2 font-mono text-xs uppercase tracking-wider text-muted-foreground">
+          Protection
+        </h2>
+        <ToggleSetting
+          label="Protect system files"
+          description="Refuse system files, other users' files, drive roots, and your home folder"
+          checked={protectSystemFiles}
+          onCheckedChange={(enabled) => {
+            if (enabled) {
+              setProtectSystemFiles(true);
+            } else {
+              setConfirmProtectOffOpen(true);
+            }
+          }}
+        />
+        <AlertDialog
+          open={confirmProtectOffOpen}
+          onOpenChange={setConfirmProtectOffOpen}
+        >
+          <AlertDialogContent>
+            <AlertDialogHeader>
+              <AlertDialogTitle>Turn off system file protection?</AlertDialogTitle>
+              <AlertDialogDescription>
+                System files, other users' files, drive roots, and your home
+                folder will no longer be protected.
+              </AlertDialogDescription>
+            </AlertDialogHeader>
+            <AlertDialogFooter>
+              <AlertDialogCancel>Cancel</AlertDialogCancel>
+              <AlertDialogAction
+                onClick={() => {
+                  setConfirmProtectOffOpen(false);
+                  setProtectSystemFiles(false);
+                }}
+              >
+                Turn off
+              </AlertDialogAction>
+            </AlertDialogFooter>
+          </AlertDialogContent>
+        </AlertDialog>
       </section>
 
       <section>
@@ -148,8 +196,13 @@ export function SettingsSection() {
           }}
           onVerified={(pin) => {
             if (pendingPinAction === "disable") {
-              invoke<void>("disable_pin", { currentPin: pin })
-                .then(() => {
+              invoke<EraseWarning | null>("disable_pin", { currentPin: pin })
+                .then((eraseWarning) => {
+                  if (eraseWarning) {
+                    addLogEntry("warning", SAVED_LIST_ERASE_FAILED_COPY, {
+                      retain: true,
+                    });
+                  }
                   setPinEnabled(false);
                   setPinSet(false);
                   // Backend just wiped the hash AND the on-disk vault.

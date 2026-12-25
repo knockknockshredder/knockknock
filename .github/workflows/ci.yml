@@ -6,6 +6,13 @@ on:
     paths:
       - 'src/**'
       - 'src-tauri/**'
+      - 'crates/**'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.github/workflows/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
@@ -18,6 +25,13 @@ on:
     paths:
       - 'src/**'
       - 'src-tauri/**'
+      - 'crates/**'
+      - 'scripts/**'
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - '**/Cargo.toml'
+      - '**/Cargo.lock'
+      - '.github/workflows/**'
       - 'package.json'
       - 'pnpm-lock.yaml'
       - 'pnpm-workspace.yaml'
@@ -34,7 +48,7 @@ jobs:
         include:
           - platform: ubuntu-22.04
           - platform: windows-latest
-          - platform: macos-14
+          - platform: macos-15
 
     runs-on: ${{ matrix.platform }}
     steps:
@@ -45,6 +59,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-4-dev
+          sudo apt-get install -y btrfs-progs dosfstools policykit-1
 
       - name: Install pnpm
         uses: pnpm/action-setup@v5
@@ -63,17 +78,303 @@ jobs:
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt, clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
         with:
           workspaces: './src-tauri -> target'
 
+      - name: Check Rust formatting
+        if: matrix.platform == 'ubuntu-22.04'
+        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+
+      - name: Check engine has no Tauri dependency
+        shell: bash
+        run: |
+          set -euo pipefail
+          tree="$(cargo tree --manifest-path src-tauri/Cargo.toml -p knockknock-engine --target all)"
+          if printf '%s\n' "$tree" | grep -qi tauri; then
+            echo "::error::knockknock-engine must not depend on a tauri package"
+            printf '%s\n' "$tree" | grep -i tauri
+            exit 1
+          fi
+
+      - name: Run Clippy
+        run: cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --features knockknock-engine/disposable-tests -- -D warnings
+
       - name: Check frontend build
         run: pnpm build
 
       - name: Check Rust compilation
-        run: cargo check --manifest-path src-tauri/Cargo.toml
+        run: cargo check --manifest-path src-tauri/Cargo.toml --workspace
 
       - name: Run Rust tests
-        run: cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1
+        shell: bash
+        env:
+          KNOCKKNOCK_DISPOSABLE: "1"
+        run: |
+          set -euo pipefail
+          # Minimum number of passed tests with the disposable-tests
+          # feature enabled. Update the matching OS count when tests are added
+          # or removed; do not lower it to hide missing tests.
+          case "${{ matrix.platform }}" in
+            ubuntu-22.04) minimum=475 ;;
+            windows-latest) minimum=492 ;;
+            macos-15) minimum=435 ;;
+            *) echo "::error::no recorded test count for ${{ matrix.platform }}"; exit 1 ;;
+          esac
+          log="$RUNNER_TEMP/rust-tests.log"
+          set +e
+          cargo test --manifest-path src-tauri/Cargo.toml --workspace \
+            --features knockknock-engine/disposable-tests -- --test-threads=1 2>&1 | tee "$log"
+          status=${PIPESTATUS[0]}
+          set -e
+          count="$(awk '/^test result: (ok|FAILED)\./ { total += $4 } END { print total + 0 }' "$log")"
+          echo "Rust tests with disposable-tests: $count (recorded minimum $minimum)"
+          if [ "$status" -ne 0 ]; then
+            exit "$status"
+          fi
+          if [ "$count" -lt "$minimum" ]; then
+            echo "::error::Rust test count $count is lower than recorded minimum $minimum"
+            exit 1
+          fi
+
+      # Each step requires the number of tests it runs to have passed, so that
+      # a renamed test cannot turn it into a silent no-op.
+      - name: Run storage tests on disk images (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04'
+        env:
+          KNOCKKNOCK_DISPOSABLE: "1"
+        run: |
+          set -euo pipefail
+          images="$RUNNER_TEMP/storage-images"
+          bash scripts/storage-images.sh "$images"
+          KNOCKKNOCK_IMAGES="$images/mnt" cargo test --manifest-path src-tauri/Cargo.toml \
+            -p knockknock-engine --features disposable-tests --lib on_prepared_images \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/images.log"
+          grep -q '^test result: ok\. 4 passed' "$RUNNER_TEMP/images.log"
+          KNOCKKNOCK_IMAGES="$images/mnt" cargo test --manifest-path src-tauri/Cargo.toml \
+            -p knockknock-engine --features disposable-tests --test honest_results an_xfs_reflink \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/reflink.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/reflink.log"
+
+      - name: Run stream tests on FAT32 and exFAT images (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          KNOCKKNOCK_DISPOSABLE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          foreach ($volume in @(@('fat32', 'K'), @('exfat', 'L'))) {
+            $format, $letter = $volume
+            if (Test-Path "${letter}:\") { throw "drive $letter is already in use" }
+            $script = "$env:RUNNER_TEMP\$format.diskpart"
+            @(
+              "create vdisk file=`"$env:RUNNER_TEMP\$format.vhd`" maximum=128 type=expandable"
+              'attach vdisk'
+              'create partition primary'
+              "format fs=$format quick"
+              "assign letter=$letter"
+            ) | Set-Content $script
+            diskpart /s $script
+            if ($LASTEXITCODE -ne 0) { throw "diskpart failed for $format" }
+          }
+          $env:KNOCKKNOCK_FAT_DIRS = 'K:\;L:\'
+          $log = "$env:RUNNER_TEMP\fat.log"
+          cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine `
+            --features disposable-tests --lib `
+            -- a_volume_without_streams deletion_works_while_fat `
+            --ignored --test-threads=1 --nocapture 2>&1 | Tee-Object $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path $log -Pattern '^test result: ok\. 2 passed' -Quiet)) {
+            throw 'the FAT tests did not run'
+          }
+
+      - name: Run whole-volume tests on virtual disks (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          KNOCKKNOCK_DISPOSABLE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $holder = "$env:RUNNER_TEMP\mount-holder"
+          New-Item -ItemType Directory -Force "$holder\mounted" | Out-Null
+          foreach ($volume in @(@('root', 'P'), @('mounted', 'Q'))) {
+            $name, $letter = $volume
+            if (Test-Path "${letter}:\") { throw "drive $letter is already in use" }
+            $lines = @(
+              "create vdisk file=`"$env:RUNNER_TEMP\$name.vhd`" maximum=128 type=expandable"
+              'attach vdisk'
+              'create partition primary'
+              'format fs=ntfs quick'
+              "assign letter=$letter"
+            )
+            if ($name -eq 'mounted') { $lines += "assign mount=`"$holder\mounted`"" }
+            $script = "$env:RUNNER_TEMP\$name.diskpart"
+            $lines | Set-Content $script
+            diskpart /s $script
+            if ($LASTEXITCODE -ne 0) { throw "diskpart failed for $name" }
+          }
+          $env:KNOCKKNOCK_ROOT_VOLUME = 'P:\'
+          $env:KNOCKKNOCK_MOUNT_HOLDER = $holder
+          $env:KNOCKKNOCK_MOUNTED_LETTER = 'Q:\'
+          $log = "$env:RUNNER_TEMP\volumes.log"
+          cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine `
+            --features disposable-tests --lib on_a_disposable_volume `
+            -- --ignored --test-threads=1 --nocapture 2>&1 | Tee-Object $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path $log -Pattern '^test result: ok\. 4 passed' -Quiet)) {
+            throw 'the whole-volume tests did not run'
+          }
+
+      - name: Run the whole-volume test on a loop mount (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04'
+        env:
+          KNOCKKNOCK_DISPOSABLE: "1"
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/root-volume.img"
+          mount="$RUNNER_TEMP/root-volume"
+          truncate -s 64M "$image"
+          mkfs.ext4 -q "$image"
+          mkdir "$mount"
+          sudo mount -o loop "$image" "$mount"
+          trap 'sudo umount "$mount"' EXIT
+          sudo chown "$(id -u):$(id -g)" "$mount"
+          KNOCKKNOCK_ROOT_VOLUME="$mount" cargo test --manifest-path src-tauri/Cargo.toml \
+            -p knockknock-engine --features disposable-tests --lib on_a_disposable_volume \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/volume.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/volume.log"
+
+  raw-disk:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: ubuntu-22.04
+            fs: ext4
+            image_name: raw-disk.img
+          - platform: ubuntu-22.04
+            fs: xfs
+            image_name: raw-disk.img
+          - platform: ubuntu-22.04
+            fs: btrfs
+            image_name: raw-disk.img
+          - platform: ubuntu-22.04
+            fs: fat32
+            image_name: raw-disk.img
+          - platform: ubuntu-22.04
+            fs: exfat
+            image_name: raw-disk.img
+          - platform: windows-latest
+            fs: ntfs
+            image_name: raw-disk.vhdx
+          - platform: windows-latest
+            fs: fat32
+            image_name: raw-disk.vhdx
+          - platform: windows-latest
+            fs: exfat
+            image_name: raw-disk.vhdx
+          - platform: macos-15
+            fs: apfs
+            image_name: raw-disk.dmg
+
+    runs-on: ${{ matrix.platform }}
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install raw-disk tools (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y xfsprogs btrfs-progs dosfstools exfatprogs util-linux
+
+      - name: Load exfat kernel driver (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04' && matrix.fs == 'exfat'
+        run: |
+          if ! sudo modprobe exfat; then
+            sudo apt-get install -y "linux-modules-extra-$(uname -r)"
+            sudo modprobe exfat
+          fi
+          grep -qw exfat /proc/filesystems
+
+      - name: Report Windows runner rights
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        run: |
+          $isAdmin = ([Security.Principal.WindowsPrincipal][Security.Principal.WindowsIdentity]::GetCurrent()).IsInRole([Security.Principal.WindowsBuiltInRole]::Administrator)
+          Write-Output "Windows runner account $env:USERNAME has administrator rights: $isAdmin (GitHub-hosted runner, UAC off)"
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          workspaces: './src-tauri -> target'
+
+      - name: Set raw-disk paths
+        shell: bash
+        run: |
+          set -euo pipefail
+          echo "KNOCKKNOCK_RAW_FS=${{ matrix.fs }}" >> "$GITHUB_ENV"
+          echo "KNOCKKNOCK_RAW_IMAGE=${{ runner.temp }}/${{ matrix.image_name }}" >> "$GITHUB_ENV"
+
+      - name: Set raw-disk mount point (Unix)
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          mount="$RUNNER_TEMP/raw-disk-mount"
+          mkdir -p "$mount"
+          echo "KNOCKKNOCK_RAW_MOUNT=$mount" >> "$GITHUB_ENV"
+
+      - name: Set raw-disk mount point (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $used = [System.IO.DriveInfo]::GetDrives() | ForEach-Object { $_.Name.Substring(0, 1).ToUpperInvariant() }
+          $letter = 'M','N','O','P','Q','R','S','T','U','V','W','X','Y','Z' | Where-Object { $used -notcontains $_ } | Select-Object -First 1
+          if (-not $letter) { throw 'no free drive letter M-Z for the raw-disk VHDX' }
+          "KNOCKKNOCK_RAW_MOUNT=${letter}:\" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
+          Write-Output "Raw-disk VHDX will use drive ${letter}:"
+
+      - name: Scan the ${{ matrix.fs }} image for deleted data
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine --test raw_disk \
+            -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/raw-disk.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/raw-disk.log"
+
+      - name: Cleanup raw-disk resources
+        if: always()
+        shell: bash
+        run: |
+          set -u
+          if [ -z "${KNOCKKNOCK_RAW_FS:-}" ] || [ -z "${KNOCKKNOCK_RAW_IMAGE:-}" ] || [ -z "${KNOCKKNOCK_RAW_MOUNT:-}" ]; then
+            exit 0
+          fi
+          if [ "$RUNNER_OS" = "Windows" ]; then
+            mount="${KNOCKKNOCK_RAW_MOUNT%\\}"
+            powershell -NoProfile -NonInteractive -ExecutionPolicy Bypass -File "$GITHUB_WORKSPACE/scripts/raw-disk/windows.ps1" cleanup -Fs "$KNOCKKNOCK_RAW_FS" -Image "$KNOCKKNOCK_RAW_IMAGE" -Mount "$mount"
+          elif [ "$RUNNER_OS" = "macOS" ]; then
+            sudo -n "$GITHUB_WORKSPACE/scripts/raw-disk/macos.sh" cleanup --fs "$KNOCKKNOCK_RAW_FS" --image "$KNOCKKNOCK_RAW_IMAGE" --mount "$KNOCKKNOCK_RAW_MOUNT"
+          else
+            sudo -n "$GITHUB_WORKSPACE/scripts/raw-disk/linux.sh" cleanup --fs "$KNOCKKNOCK_RAW_FS" --image "$KNOCKKNOCK_RAW_IMAGE" --mount "$KNOCKKNOCK_RAW_MOUNT"
+          fi
+
+  advisories:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Check Rust advisories
+        uses: EmbarkStudios/cargo-deny-action@v2
+        continue-on-error: true
+        with:
+          rust-version: stable
+          command: check advisories
+          manifest-path: src-tauri/Cargo.toml

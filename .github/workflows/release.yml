@@ -15,7 +15,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
-          - platform: macos-14
+          - platform: macos-15
             target: aarch64-apple-darwin
             build_cmd: pnpm tauri build --bundles dmg --target aarch64-apple-darwin
             artifact_name: KnockKnock-macos-arm64.dmg

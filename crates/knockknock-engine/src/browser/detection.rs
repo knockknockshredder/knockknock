@@ -1,0 +1,125 @@
+// src-tauri/src/browser/detection.rs
+
+use crate::browser::paths::{find_browser_profiles, get_browser_base_paths, BROWSER_PATHS};
+use crate::browser::types::*;
+use std::path::Path;
+
+/// Map browser name to icon identifier for frontend
+fn browser_icon(name: &str) -> String {
+    match name {
+        "Chrome" => "GoogleChrome",
+        "Firefox" => "FirefoxLogo",
+        "Edge" => "MicrosoftEdge",
+        "Brave" => "BraveLogo",
+        "Opera" => "OperaLogo",
+        "Vivaldi" => "VivaldiLogo",
+        "Tor Browser" => "TorBrowser",
+        "Chromium" => "Chromium",
+        _ => "Globe",
+    }
+    .to_string()
+}
+
+/// Detect all installed browsers on the system
+pub fn detect_browsers() -> Vec<DetectedBrowser> {
+    eprintln!("[detect_browsers] starting");
+    let mut browsers = Vec::new();
+
+    for browser_path in BROWSER_PATHS {
+        let base_paths = get_browser_base_paths(browser_path);
+
+        for base_path in &base_paths {
+            if base_path.exists() {
+                // Find all profiles in this browser
+                let profile_paths = find_browser_profiles(base_path, browser_path);
+                let mut profiles = Vec::new();
+
+                for profile_path in &profile_paths {
+                    if profile_path.exists() {
+                        let name = profile_path
+                            .file_name()
+                            .unwrap_or_default()
+                            .to_string_lossy()
+                            .to_string();
+                        let size = estimate_directory_size(profile_path);
+
+                        profiles.push(BrowserProfile {
+                            id: format!(
+                                "{}-{}",
+                                browser_path.name.to_lowercase(),
+                                name.to_lowercase().replace(' ', "-")
+                            ),
+                            name,
+                            path: profile_path.to_string_lossy().to_string(),
+                            size,
+                            selected: false,
+                        });
+                    }
+                }
+
+                if !profiles.is_empty() {
+                    browsers.push(DetectedBrowser {
+                        id: browser_path.id.to_string(),
+                        name: browser_path.name.to_string(),
+                        icon: browser_icon(browser_path.name),
+                        running_state: profiles.iter().fold(
+                            crate::browser::types::BrowserRunningStatus::Closed,
+                            |state, profile| {
+                                let profile_state = crate::browser::paths::browser_running_state(
+                                    browser_path.id,
+                                    std::path::Path::new(&profile.path),
+                                );
+                                match (state, profile_state) {
+                                    (_, crate::browser::types::BrowserRunningStatus::Running)
+                                    | (crate::browser::types::BrowserRunningStatus::Running, _) => {
+                                        crate::browser::types::BrowserRunningStatus::Running
+                                    }
+                                    (_, crate::browser::types::BrowserRunningStatus::Unknown)
+                                    | (crate::browser::types::BrowserRunningStatus::Unknown, _) => {
+                                        crate::browser::types::BrowserRunningStatus::Unknown
+                                    }
+                                    _ => crate::browser::types::BrowserRunningStatus::Closed,
+                                }
+                            },
+                        ),
+                        profiles,
+                    });
+                }
+
+                break; // Found this browser, move to next
+            }
+        }
+    }
+
+    eprintln!("[detect_browsers] done, found {} browsers", browsers.len());
+    browsers
+}
+
+/// Estimate directory size in bytes (iterative, capped, symlink-safe)
+pub fn estimate_directory_size(path: &Path) -> u64 {
+    let mut size = 0u64;
+    let mut stack = vec![path.to_path_buf()];
+    let mut visited = 0usize;
+    const MAX_VISITS: usize = 50_000;
+
+    while let Some(current) = stack.pop() {
+        if let Ok(entries) = std::fs::read_dir(&current) {
+            for entry in entries.flatten() {
+                visited += 1;
+                if visited > MAX_VISITS {
+                    return size;
+                }
+                let Ok(meta) = std::fs::symlink_metadata(entry.path()) else {
+                    continue;
+                };
+                if meta.is_file() {
+                    size += meta.len();
+                } else if meta.is_dir() {
+                    stack.push(entry.path());
+                }
+                // symlinks skipped — no loops
+            }
+        }
+    }
+    size
+}

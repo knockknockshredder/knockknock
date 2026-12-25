@@ -4,16 +4,22 @@
 // salt and nonce, so the file is safe to keep on disk without the PIN.
 //
 // File layout: <KnockKnock-data>/vault.json
+//
+// Content the vault no longer holds is overwritten, not only unlinked. An
+// empty list is saved by removing the vault; a missing vault loads as empty.
 
 use super::crypto::{self, EncryptedData};
 use crate::pin::config::set_owner_only;
-use crate::shredder::root_execution::types::{
+use knockknock_engine::erase::{self, EraseError, EraseSteps, ReplaceError};
+use knockknock_engine::shredder::root_execution::types::{
     TargetKind, VaultError, VaultSchemaSource, VaultTarget,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Serialize, Deserialize)]
@@ -39,9 +45,33 @@ pub struct VaultLoadDto {
     pub targets: Vec<VaultTarget>,
 }
 
+/// The list was saved or removed, but its old content could not be erased.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EraseWarning {
+    SavedListEraseFailed,
+}
+
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct RekeyOutcome {
     pub durability_warning: Option<String>,
+    pub erase_warning: Option<EraseWarning>,
+}
+
+/// One writer at a time, so that tidying up cannot take a temporary file a
+/// save is still using.
+static VAULT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Vaults whose replaced content was left in free space without the user being
+/// told, until the next successful save says so.
+static UNREPORTED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn unreported() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    UNREPORTED.lock().unwrap_or_else(PoisonError::into_inner)
+}
+
+fn lock() -> MutexGuard<'static, ()> {
+    VAULT_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 pub struct VaultStore {
@@ -50,19 +80,22 @@ pub struct VaultStore {
 
 impl VaultStore {
     pub fn production() -> Result<Self, VaultError> {
-        let data_dir = crate::paths::portable_data_dir().map_err(|message| VaultError::Io {
-            action: "resolve vault path",
-            source: std::io::Error::other(message),
-        })?;
+        let data_dir =
+            knockknock_engine::paths::portable_data_dir().map_err(|message| VaultError::Io {
+                action: "resolve vault path",
+                source: std::io::Error::other(message),
+            })?;
         Ok(Self {
             vault_path: data_dir.join("vault.json"),
         })
     }
 
+    #[cfg(test)]
     pub fn at(vault_path: PathBuf) -> Self {
         Self { vault_path }
     }
 
+    #[cfg(test)]
     pub(crate) fn path(&self) -> &std::path::Path {
         &self.vault_path
     }
@@ -76,12 +109,7 @@ impl VaultStore {
             });
         }
 
-        let json = std::fs::read(&self.vault_path).map_err(|source| VaultError::Io {
-            action: "read vault",
-            source,
-        })?;
-        let vault_file: VaultFile = serde_json::from_slice(&json)
-            .map_err(|source| VaultError::Decode(source.to_string()))?;
+        let vault_file = read_vault_file(&self.vault_path)?;
 
         if vault_file.version != crypto::VAULT_VERSION {
             return Err(VaultError::UnsupportedSchema(vault_file.version));
@@ -97,14 +125,18 @@ impl VaultStore {
         decode_payload(&plaintext)
     }
 
-    pub fn save_v2(&self, targets: &[VaultTarget], pin: &str) -> Result<(), VaultError> {
-        let io = ProductionVaultIo;
-        self.save_v2_with_io(targets, pin, &io)
+    pub fn save_v2(
+        &self,
+        targets: &[VaultTarget],
+        pin: &str,
+    ) -> Result<Option<EraseWarning>, VaultError> {
+        let _lock = lock();
+        self.save_v2_with_io(targets, pin, &ProductionVaultIo)
     }
 
     pub fn rekey(&self, old_pin: &str, new_pin: &str) -> Result<RekeyOutcome, VaultError> {
-        let io = ProductionVaultIo;
-        self.rekey_with_io(old_pin, new_pin, &io)
+        let _lock = lock();
+        self.rekey_with_io(old_pin, new_pin, &ProductionVaultIo)
     }
 
     pub(crate) fn rekey_with_io(
@@ -120,10 +152,18 @@ impl VaultStore {
         let loaded = self.load(old_pin)?;
 
         match self.save_v2_with_io(&loaded.targets, new_pin, io) {
-            Ok(()) => Ok(RekeyOutcome::default()),
-            Err(error @ VaultError::Committed { .. }) => Ok(RekeyOutcome {
-                durability_warning: Some(error.to_string()),
+            Ok(erase_warning) => Ok(RekeyOutcome {
+                durability_warning: None,
+                erase_warning,
             }),
+            // The old content is left alone when the new one may not be durable.
+            Err(error @ VaultError::Committed { .. }) => {
+                unreported().remove(&self.vault_path);
+                Ok(RekeyOutcome {
+                    durability_warning: Some(error.to_string()),
+                    erase_warning: Some(EraseWarning::SavedListEraseFailed),
+                })
+            }
             Err(error) => Err(error),
         }
     }
@@ -133,7 +173,25 @@ impl VaultStore {
         targets: &[VaultTarget],
         pin: &str,
         io: &dyn VaultIo,
-    ) -> Result<(), VaultError> {
+    ) -> Result<Option<EraseWarning>, VaultError> {
+        let warning = self.write_v2(targets, pin, io)?;
+        let owed = unreported().remove(&self.vault_path);
+        Ok(warning.or(owed.then_some(EraseWarning::SavedListEraseFailed)))
+    }
+
+    fn write_v2(
+        &self,
+        targets: &[VaultTarget],
+        pin: &str,
+        io: &dyn VaultIo,
+    ) -> Result<Option<EraseWarning>, VaultError> {
+        if targets.is_empty() {
+            return self.erase_with_io(io).map_err(|source| VaultError::Io {
+                action: "remove saved list",
+                source,
+            });
+        }
+
         let payload = VaultPayloadV2 {
             schema_version: 2,
             targets: targets.to_vec(),
@@ -161,24 +219,127 @@ impl VaultStore {
         }
         drop(temporary_file);
 
-        let replacement = if self.vault_path.exists() {
+        let had_vault = self.vault_path.exists();
+        let replaced = erase::replace_file(&self.vault_path, io, || {
+            if !had_vault {
+                return io.replace(&temporary_path, &self.vault_path);
+            }
             io.replace_existing(&temporary_path, &self.vault_path)
-        } else {
-            io.replace(&temporary_path, &self.vault_path)
-        };
-        if let Err(error) = replacement {
-            return Err(save_failure_with_cleanup(io, &temporary_path, error));
-        }
+                .or_else(|error| {
+                    // Windows can fail after the old file is already gone.
+                    if self.vault_path.exists() {
+                        return Err(error);
+                    }
+                    io.replace(&temporary_path, &self.vault_path)
+                        .map_err(|_| error)
+                })
+        });
 
-        if let Err(error) = io.sync_parent(&self.vault_path) {
-            return Err(VaultError::Committed {
-                path: self.vault_path.clone(),
-                source: std::io::Error::other(error.to_string()),
-            });
+        match replaced {
+            Ok(true) => Ok(None),
+            Ok(false) => Ok(Some(EraseWarning::SavedListEraseFailed)),
+            // Without a vault the temporary file may be the only copy of the
+            // list; the next start restores it.
+            Err(ReplaceError::Replace(error)) if had_vault && !self.vault_path.exists() => {
+                Err(error)
+            }
+            Err(ReplaceError::Replace(error)) => {
+                Err(save_failure_with_cleanup(io, &temporary_path, error))
+            }
+            Err(ReplaceError::NotDurable(source)) => {
+                if had_vault {
+                    unreported().insert(self.vault_path.clone());
+                }
+                Err(VaultError::Committed {
+                    path: self.vault_path.clone(),
+                    source,
+                })
+            }
         }
-
-        Ok(())
     }
+
+    /// Remove the saved list and erase its content.
+    pub fn clear(&self) -> Result<Option<EraseWarning>, String> {
+        let _lock = lock();
+        self.clear_with_io(&ProductionVaultIo)
+    }
+
+    pub(crate) fn clear_with_io(&self, io: &dyn VaultIo) -> Result<Option<EraseWarning>, String> {
+        self.erase_with_io(io)
+            .map_err(|e| format!("Failed to delete vault: {}", e))
+    }
+
+    /// `Err` means the list was not removed: the vault, if there was one, is
+    /// still there, unchanged.
+    fn erase_with_io(&self, io: &dyn VaultIo) -> std::io::Result<Option<EraseWarning>> {
+        // Temporary files go first: once the vault is gone, a start-up could
+        // take one of them for an unfinished save. One that could not be
+        // retired keeps the vault in place.
+        let leftovers = erase::retire_leftovers(&self.vault_path, io)?;
+        let mut erased = erase_all(&leftovers, io);
+        match erase::erase_file(&self.vault_path, io) {
+            Ok(()) => {}
+            Err(EraseError::Kept(error)) => return Err(error),
+            Err(EraseError::NotErased(_)) => erased = false,
+        }
+        Ok((!erased).then_some(EraseWarning::SavedListEraseFailed))
+    }
+
+    /// Finish what an interrupted save or erase left behind. `Err` means a
+    /// list waits to be restored and could not be.
+    pub fn recover(&self) -> Result<Option<EraseWarning>, VaultError> {
+        let _lock = lock();
+        self.recover_with_io(&ProductionVaultIo)
+    }
+
+    pub(crate) fn recover_with_io(
+        &self,
+        io: &dyn VaultIo,
+    ) -> Result<Option<EraseWarning>, VaultError> {
+        let mut leftovers =
+            erase::leftovers(&self.vault_path).map_err(|source| VaultError::Io {
+                action: "look for an unfinished save",
+                source,
+            })?;
+        // A complete temporary file without a vault is a save that stopped
+        // before its rename: it may be the only copy of the list.
+        if !self.vault_path.exists() {
+            let newest = leftovers
+                .iter()
+                .enumerate()
+                .filter(|(_, path)| {
+                    !erase::is_erase_name(path, &self.vault_path) && read_vault_file(path).is_ok()
+                })
+                .max_by_key(|(_, path)| std::fs::metadata(path).and_then(|m| m.modified()).ok())
+                .map(|(index, _)| index);
+            if let Some(index) = newest {
+                io.replace(&leftovers[index], &self.vault_path)?;
+                leftovers.remove(index);
+                if io.sync_parent(&self.vault_path).is_err() {
+                    // Keep every other copy until the restored one is durable.
+                    return Ok(Some(EraseWarning::SavedListEraseFailed));
+                }
+            }
+        }
+        Ok((!erase_all(&leftovers, io)).then_some(EraseWarning::SavedListEraseFailed))
+    }
+}
+
+fn erase_all(paths: &[PathBuf], io: &dyn VaultIo) -> bool {
+    // Every file is tried; `all` would stop at the first failure.
+    let failed = paths
+        .iter()
+        .filter(|path| erase::erase_leftover(path, io).is_err())
+        .count();
+    failed == 0
+}
+
+fn read_vault_file(path: &Path) -> Result<VaultFile, VaultError> {
+    let json = std::fs::read(path).map_err(|source| VaultError::Io {
+        action: "read vault",
+        source,
+    })?;
+    serde_json::from_slice(&json).map_err(|source| VaultError::Decode(source.to_string()))
 }
 
 fn save_failure_with_cleanup(
@@ -238,6 +399,7 @@ fn is_already_exists(error: &VaultError) -> bool {
     )
 }
 
+#[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum VaultIoFailure {
     CreateTemp,
@@ -247,9 +409,13 @@ pub(crate) enum VaultIoFailure {
     ReplaceExisting,
     SyncParent,
     CleanupTemp,
+    Overwrite,
+    RenameErase,
+    /// Renaming a temporary copy fails; renaming the vault itself works.
+    RenameLeftover,
 }
 
-pub(crate) trait VaultIo {
+pub(crate) trait VaultIo: EraseSteps {
     fn create_temp(&self, path: &std::path::Path) -> Result<File, VaultError>;
     fn write_temp(
         &self,
@@ -273,6 +439,8 @@ pub(crate) trait VaultIo {
 }
 
 pub(crate) struct ProductionVaultIo;
+
+impl EraseSteps for ProductionVaultIo {}
 
 impl VaultIo for ProductionVaultIo {
     fn create_temp(&self, path: &std::path::Path) -> Result<File, VaultError> {
@@ -335,37 +503,19 @@ impl VaultIo for ProductionVaultIo {
     }
 
     fn sync_parent(&self, vault_path: &std::path::Path) -> Result<(), VaultError> {
-        let Some(parent) = vault_path.parent() else {
-            return Ok(());
-        };
-
-        #[cfg(unix)]
-        {
-            let parent_file = File::open(parent).map_err(|source| VaultError::Sync {
-                path: parent.to_path_buf(),
+        erase::FsSteps
+            .sync_rename(vault_path)
+            .map_err(|source| VaultError::Sync {
+                path: vault_path.to_path_buf(),
                 source,
-            })?;
-            parent_file.sync_all().map_err(|source| VaultError::Sync {
-                path: parent.to_path_buf(),
-                source,
-            })?;
-        }
-
-        #[cfg(not(unix))]
-        let _ = parent;
-
-        Ok(())
+            })
     }
 
     fn cleanup_temp(&self, temporary_path: &std::path::Path) -> Result<(), VaultError> {
-        match std::fs::remove_file(temporary_path) {
-            Ok(()) => Ok(()),
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(source) => Err(VaultError::Io {
-                action: "cleanup temporary vault",
-                source,
-            }),
-        }
+        erase::erase_leftover(temporary_path, self).map_err(|source| VaultError::Io {
+            action: "cleanup temporary vault",
+            source,
+        })
     }
 }
 
@@ -396,6 +546,32 @@ impl FaultInjectingVaultIo {
             });
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+impl EraseSteps for FaultInjectingVaultIo {
+    fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
+        if self.failures.contains(&VaultIoFailure::RenameErase) {
+            return Err(std::io::Error::other("fault at RenameErase"));
+        }
+        if self.failures.contains(&VaultIoFailure::RenameLeftover)
+            && from.extension().is_some_and(|extension| extension == "tmp")
+        {
+            return Err(std::io::Error::other("fault at RenameLeftover"));
+        }
+        ProductionVaultIo.rename(from, to)
+    }
+
+    fn sync_rename(&self, renamed: &Path) -> std::io::Result<()> {
+        self.sync_parent(renamed).map_err(std::io::Error::other)
+    }
+
+    fn overwrite(&self, file: &mut File, path: &Path) -> std::io::Result<()> {
+        if self.failures.contains(&VaultIoFailure::Overwrite) {
+            return Err(std::io::Error::other("fault at Overwrite"));
+        }
+        ProductionVaultIo.overwrite(file, path)
     }
 }
 
@@ -537,25 +713,16 @@ fn decode_payload(plaintext: &[u8]) -> Result<VaultLoadDto, VaultError> {
     }
 }
 
-fn vault_path() -> Result<PathBuf, String> {
-    let app_dir = crate::paths::portable_data_dir()?;
-    Ok(app_dir.join("vault.json"))
-}
-
 /// Delete the on-disk vault if present. No-op if it doesn't exist.
-pub fn clear() -> Result<(), String> {
-    let path = vault_path()?;
-
-    if path.exists() {
-        std::fs::remove_file(&path).map_err(|e| format!("Failed to delete vault: {}", e))?;
-    }
-
-    Ok(())
+pub fn clear() -> Result<Option<EraseWarning>, String> {
+    VaultStore::production().map_err(String::from)?.clear()
 }
 
 /// True if a vault file currently exists on disk.
 pub fn exists() -> bool {
-    vault_path().map(|p| p.exists()).unwrap_or(false)
+    VaultStore::production()
+        .map(|store| store.vault_path.exists())
+        .unwrap_or(false)
 }
 
 /// Re-encrypt the on-disk vault from `old_pin` to `new_pin`.

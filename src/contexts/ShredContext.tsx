@@ -9,9 +9,17 @@ import {
   type ReactNode,
 } from "react";
 import { invoke } from "@tauri-apps/api/core";
+import { isNextRunTarget } from "@/lib/shred-targets";
+import {
+  isVaultSaveError,
+  REMOVED_ITEMS_NOT_SAVED_COPY,
+  SAVED_LIST_ERASE_FAILED_COPY,
+  SavedListSaveError,
+  VAULT_SAVE_ERROR_PREFIX,
+} from "@/lib/vault-errors";
 import type {
-  ChildErrorDto,
   DeletionMethod,
+  EraseWarning,
   ExecuteRootsRequest,
   FileMetadata,
   LogEntry,
@@ -29,6 +37,7 @@ export type VaultState = "locked" | "loading" | "clean" | "dirty" | "saving" | "
 
 export interface PinChangeOutcome {
   durability_warning: string | null;
+  erase_warning: EraseWarning | null;
 }
 
 interface VaultLoadDto {
@@ -42,6 +51,8 @@ interface VaultSnapshot {
   readonly pinEpoch: number;
   readonly pin: string;
   readonly targets: readonly VaultTarget[];
+  /** A failed save of this snapshot must say that removals may return. */
+  readonly reportFailure?: boolean;
 }
 
 interface WriterError {
@@ -66,8 +77,12 @@ interface ShredState {
   setDeletionMethod: (method: DeletionMethod) => void;
   setWriteCheck: (writeCheck: WriteCheck) => void;
   setIsShredding: (v: boolean) => void;
-  addLogEntry: (level: LogEntry["level"], message: string) => void;
-  clearLog: () => void;
+  addLogEntry: (
+    level: LogEntry["level"],
+    message: string,
+    options?: { retain: boolean }
+  ) => void;
+  clearLog: (options?: { keepRetained: boolean }) => void;
   setProgress: (progress: ProgressState | null) => void;
   updateFileStatus: (id: string, status: ShredFile["status"], error?: string) => void;
   setVaultPin: (pin: string | null) => void;
@@ -76,6 +91,8 @@ interface ShredState {
   flushVault: () => Promise<void>;
   buildExecuteRootsRequest: () => ExecuteRootsRequest;
   applyRootResults: (results: RootResultDto[]) => Promise<void>;
+  markFilesRunning: (ids: string[]) => void;
+  resetRunningFiles: () => void;
 }
 
 const ShredContext = createContext<ShredState | null>(null);
@@ -84,11 +101,28 @@ function toError(reason: unknown): Error {
   return reason instanceof Error ? reason : new Error(String(reason));
 }
 
-function formatRootResultError(result: RootResultDto): string {
-  const details = result.errors
-    .map((error) => `${error.stage}: ${error.message}`)
-    .join("; ");
-  return details ? `${result.status}: ${details}` : result.status;
+/**
+ * Finished roots stay visible until the user clears them, but leave the saved
+ * target list as before (failed and not started targets stay in it).
+ */
+function leavesSavedList(file: ShredFile): boolean {
+  const result = file.root_result;
+  return (
+    result !== undefined &&
+    result.root_removed &&
+    (result.status === "overwritten" || result.status === "may_be_recoverable")
+  );
+}
+
+function fileStatusForResult(result: RootResultDto): ShredFile["status"] {
+  return result.status === "overwritten" ||
+    result.status === "may_be_recoverable"
+    ? "done"
+    : "error";
+}
+
+function hasVaultSaveError(file: ShredFile): boolean {
+  return isVaultSaveError(file.error);
 }
 
 function readQueuedSnapshot(ref: { current: VaultSnapshot | null }): VaultSnapshot | null {
@@ -117,6 +151,8 @@ export function ShredProvider({ children }: { children: ReactNode }) {
   const loadingRef = useRef(false);
   const revisionRef = useRef(0);
   const persistedRevisionRef = useRef(0);
+  // The user took something out of the saved list and it is not queued yet.
+  const removalRef = useRef(false);
   const pinEpochRef = useRef(0);
   const queuedSnapshotRef = useRef<VaultSnapshot | null>(null);
   const writerPromiseRef = useRef<Promise<void> | null>(null);
@@ -125,13 +161,12 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
   const addFiles = useCallback((newEntries: FileMetadata[]) => {
     setFiles((previous) => {
-      const existingPaths = new Set(previous.map((file) => file.path));
-      const additions: ShredFile[] = [];
+      const next = [...previous];
+      const indexByPath = new Map(
+        next.map((file, index) => [file.path, index])
+      );
       for (const entry of newEntries) {
-        if (existingPaths.has(entry.path)) continue;
-        existingPaths.add(entry.path);
-        targetKindsRef.current.set(entry.path, entry.kind);
-        additions.push({
+        const newFile: ShredFile = {
           id: crypto.randomUUID(),
           path: entry.path,
           name: entry.name,
@@ -140,15 +175,35 @@ export function ShredProvider({ children }: { children: ReactNode }) {
           kind: entry.kind,
           is_shortcut: entry.is_shortcut,
           shortcut_target: entry.shortcut_target,
-        });
+        };
+        const existingIndex = indexByPath.get(entry.path);
+        if (existingIndex !== undefined) {
+          // A finished row is replaced by the new entry (with a new id and
+          // kind); every other duplicate is still skipped.
+          if (next[existingIndex].root_result === undefined) continue;
+          next[existingIndex] = newFile;
+        } else {
+          indexByPath.set(entry.path, next.length);
+          next.push(newFile);
+        }
+        targetKindsRef.current.set(entry.path, entry.kind);
       }
-      const next = [...previous, ...additions];
       filesRef.current = next;
       return next;
     });
   }, []);
 
+  const noteRemoval = useCallback((removed: ShredFile[]) => {
+    if (
+      !writerLockedRef.current &&
+      removed.some((file) => !leavesSavedList(file))
+    ) {
+      removalRef.current = true;
+    }
+  }, []);
+
   const removeFile = useCallback((id: string) => {
+    noteRemoval(filesRef.current.filter((file) => file.id === id));
     setFiles((previous) => {
       const removed = previous.find((file) => file.id === id);
       if (removed) targetKindsRef.current.delete(removed.path);
@@ -156,22 +211,44 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       filesRef.current = next;
       return next;
     });
-  }, []);
+  }, [noteRemoval]);
 
   const clearFiles = useCallback(() => {
+    noteRemoval(filesRef.current);
     targetKindsRef.current.clear();
     filesRef.current = [];
     setFiles([]);
+  }, [noteRemoval]);
+
+  const addLogEntry = useCallback(
+    (level: LogEntry["level"], message: string, options?: { retain: boolean }) => {
+      setLogEntries((previous) => [
+        ...previous,
+        {
+          id: crypto.randomUUID(),
+          timestamp: new Date(),
+          level,
+          message,
+          retain: options?.retain,
+        },
+      ]);
+    },
+    []
+  );
+
+  const clearLog = useCallback((options?: { keepRetained: boolean }) => {
+    setLogEntries((previous) =>
+      options?.keepRetained ? previous.filter((entry) => entry.retain) : []
+    );
   }, []);
 
-  const addLogEntry = useCallback((level: LogEntry["level"], message: string) => {
-    setLogEntries((previous) => [
-      ...previous,
-      { id: crypto.randomUUID(), timestamp: new Date(), level, message },
-    ]);
-  }, []);
-
-  const clearLog = useCallback(() => setLogEntries([]), []);
+  const reportEraseWarning = useCallback(
+    (warning: EraseWarning | null | undefined) => {
+      if (!warning) return;
+      addLogEntry("warning", SAVED_LIST_ERASE_FAILED_COPY, { retain: true });
+    },
+    [addLogEntry]
+  );
 
   const updateFileStatus = useCallback(
     (id: string, status: ShredFile["status"], error?: string) => {
@@ -186,18 +263,69 @@ export function ShredProvider({ children }: { children: ReactNode }) {
     []
   );
 
+  const markFilesRunning = useCallback((ids: string[]) => {
+    const runningIds = new Set(ids);
+    const next = filesRef.current.map((file) =>
+      runningIds.has(file.id)
+        ? {
+            ...file,
+            status: "shredding" as const,
+            error: undefined,
+            root_result: undefined,
+          }
+        : file
+    );
+    filesRef.current = next;
+    setFiles(next);
+  }, []);
+
+  const resetRunningFiles = useCallback(() => {
+    if (!filesRef.current.some((file) => file.status === "shredding")) return;
+    const next = filesRef.current.map((file) =>
+      file.status === "shredding"
+        ? {
+            ...file,
+            status: "pending" as const,
+            error: undefined,
+            root_result: undefined,
+          }
+        : file
+    );
+    filesRef.current = next;
+    setFiles(next);
+  }, []);
+
   const createSnapshot = useCallback(
     (pin: string, pinEpoch: number, revision: number, source = filesRef.current) => {
       const targets = Object.freeze(
-        source.map((file) => ({
-          path: file.path,
-          kind: targetKindsRef.current.get(file.path) ?? file.kind,
-        }))
+        source
+          .filter((file) => !leavesSavedList(file))
+          .map((file) => ({
+            path: file.path,
+            kind: targetKindsRef.current.get(file.path) ?? file.kind,
+          }))
       );
       return Object.freeze({ revision, pinEpoch, pin, targets });
     },
     []
   );
+
+  const clearVaultSaveErrors = useCallback(() => {
+    if (!filesRef.current.some(hasVaultSaveError)) return;
+    const next = filesRef.current.map((file) =>
+      hasVaultSaveError(file)
+        ? {
+            ...file,
+            status: file.root_result
+              ? fileStatusForResult(file.root_result)
+              : file.status,
+            error: undefined,
+          }
+        : file
+    );
+    filesRef.current = next;
+    setFiles(next);
+  }, []);
 
   const runWriter = useCallback(async () => {
     while (queuedSnapshotRef.current) {
@@ -214,20 +342,28 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
       setVaultState("saving");
       try {
-        await invoke<void>("save_vault", {
-          targets: snapshot.targets.map(({ path, kind }) => ({ path, kind })),
-          pin: snapshot.pin,
-        });
+        reportEraseWarning(
+          await invoke<EraseWarning | null>("save_vault", {
+            targets: snapshot.targets.map(({ path, kind }) => ({ path, kind })),
+            pin: snapshot.pin,
+          })
+        );
       } catch (reason) {
         const error = toError(reason);
         if (snapshot.pinEpoch !== pinEpochRef.current) {
           continue;
         }
         const queued = readQueuedSnapshot(queuedSnapshotRef);
-        const queuedRevision = queued?.revision;
-        if (queuedRevision === undefined || queuedRevision < snapshot.revision) {
-          queuedSnapshotRef.current = snapshot;
+        // One report for the failed save, whichever snapshot held the
+        // removal; a later attempt at the same removal stays quiet.
+        if (snapshot.reportFailure || queued?.reportFailure) {
+          addLogEntry("warning", REMOVED_ITEMS_NOT_SAVED_COPY, {
+            retain: true,
+          });
         }
+        const kept =
+          queued && queued.revision >= snapshot.revision ? queued : snapshot;
+        queuedSnapshotRef.current = { ...kept, reportFailure: false };
         writerErrorRef.current = {
           revision: snapshot.revision,
           pinEpoch: snapshot.pinEpoch,
@@ -238,6 +374,9 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       }
 
       if (snapshot.pinEpoch !== pinEpochRef.current) continue;
+
+      removalRef.current = false;
+      clearVaultSaveErrors();
 
       persistedRevisionRef.current = Math.max(
         persistedRevisionRef.current,
@@ -257,7 +396,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         persistedRevisionRef.current >= revisionRef.current ? "clean" : "dirty"
       );
     }
-  }, []);
+  }, [addLogEntry, clearVaultSaveErrors, reportEraseWarning]);
 
   const startWriter = useCallback(
     (forceRetry = false): Promise<void> => {
@@ -303,7 +442,9 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         queued.pinEpoch !== snapshot.pinEpoch ||
         queued.revision <= snapshot.revision
       ) {
-        queuedSnapshotRef.current = snapshot;
+        queuedSnapshotRef.current = queued?.reportFailure
+          ? { ...snapshot, reportFailure: true }
+          : snapshot;
       }
 
       if (!writerPromiseRef.current) {
@@ -449,6 +590,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
             oldPin,
             newPin,
           });
+          reportEraseWarning(outcome.erase_warning);
           if (
             barrierEpoch !== pinEpochRef.current ||
             vaultPinRef.current !== oldPin
@@ -491,7 +633,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       pinChangePromiseRef.current = tracked;
       return tracked;
     },
-    [createSnapshot, flushRevision, queueSnapshot]
+    [createSnapshot, flushRevision, queueSnapshot, reportEraseWarning]
   );
 
   const replaceLoadedFiles = useCallback((metadata: TargetMetadataDto[]) => {
@@ -531,6 +673,9 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       setVaultState("loading");
 
       try {
+        reportEraseWarning(await invoke<EraseWarning | null>("recover_vault"));
+        if (pinEpoch !== pinEpochRef.current) return;
+
         const exists = await invoke<boolean>("vault_exists");
         if (pinEpoch !== pinEpochRef.current) return;
 
@@ -594,7 +739,14 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         throw error;
       }
     },
-    [addLogEntry, createSnapshot, flushRevision, queueSnapshot, replaceLoadedFiles]
+    [
+      addLogEntry,
+      createSnapshot,
+      flushRevision,
+      queueSnapshot,
+      replaceLoadedFiles,
+      reportEraseWarning,
+    ]
   );
 
   const flushVault = useCallback(
@@ -604,7 +756,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
   const buildExecuteRootsRequest = useCallback((): ExecuteRootsRequest => {
     const roots = filesRef.current
-      .filter((file) => file.status === "pending")
+      .filter(isNextRunTarget)
       .map((file) => ({
         target_id: file.id,
         path: file.path,
@@ -617,30 +769,25 @@ export function ShredProvider({ children }: { children: ReactNode }) {
     async (results: RootResultDto[]): Promise<void> => {
       const previous = filesRef.current;
       const removedIds = new Set<string>();
-      const next = previous
-        .map((file) => {
-          const result = results.find(
-            (candidate) => candidate.target_id === file.id
-          );
-          if (!result) return file;
-          if (result.status === "destroyed" && result.root_removed) {
-            removedIds.add(file.id);
-            return null;
-          }
-          return {
-            ...file,
-            status: "error" as const,
-            error: formatRootResultError(result),
-            root_status: result.status,
-            write_check: result.write_check,
-            child_errors: result.errors as ChildErrorDto[],
-          };
-        })
-        .filter((file): file is ShredFile => file !== null);
-      for (const id of removedIds) {
-        const removed = previous.find((file) => file.id === id);
-        if (removed) targetKindsRef.current.delete(removed.path);
-      }
+      const next = previous.map((file) => {
+        const result = results.find(
+          (candidate) => candidate.target_id === file.id
+        );
+        if (!result) return file;
+        if (
+          result.root_removed &&
+          (result.status === "overwritten" ||
+            result.status === "may_be_recoverable")
+        ) {
+          removedIds.add(file.id);
+        }
+        return {
+          ...file,
+          status: fileStatusForResult(result),
+          error: undefined,
+          root_result: result,
+        };
+      });
       filesRef.current = next;
       setFiles(next);
 
@@ -654,36 +801,21 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       try {
         await flushRevision(pinEpochRef.current, revision);
       } catch (reason) {
-        // The vault still lists the destroyed targets on disk. Restore them
-        // in memory so the UI never silently drops a destroyed target: it
-        // stays visible until a successful save (on reload it validates as
-        // missing/blocked — safe either way).
+        // The vault still lists the deleted targets on disk. The finished
+        // items stay visible; surface the failed save on them.
         const error = toError(reason);
-        const restored = previous
-          .filter((file) => removedIds.has(file.id))
-          .map((file) => {
-            const result = results.find(
-              (candidate) => candidate.target_id === file.id
-            );
-            return {
-              ...file,
-              status: "error" as const,
-              error: `Destroyed but vault save failed: ${error.message}`,
-              root_status: "destroyed" as const,
-              write_check: result?.write_check,
-              child_errors: [] as ChildErrorDto[],
-            };
-          });
-        // The destroyed roots' kind entries were dropped above; restore them
-        // so `targetKindsRef` and the visible model stay in agreement when
-        // the rollback triggers the next snapshot.
-        for (const file of restored) {
-          targetKindsRef.current.set(file.path, file.kind);
-        }
-        const rolledBack = [...next, ...restored];
-        filesRef.current = rolledBack;
-        setFiles(rolledBack);
-        throw error;
+        const withSaveError = next.map((file) =>
+          removedIds.has(file.id)
+            ? {
+                ...file,
+                status: "error" as const,
+                error: `${VAULT_SAVE_ERROR_PREFIX}${error.message}`,
+              }
+            : file
+        );
+        filesRef.current = withSaveError;
+        setFiles(withSaveError);
+        throw new SavedListSaveError(error.message);
       }
     },
     [createSnapshot, flushRevision, queueSnapshot]
@@ -706,10 +838,17 @@ export function ShredProvider({ children }: { children: ReactNode }) {
     }
 
     const revision = ++revisionRef.current;
+    const snapshot = createSnapshot(
+      vaultPinRef.current,
+      pinEpochRef.current,
+      revision,
+      files
+    );
     queueSnapshot(
-      createSnapshot(vaultPinRef.current, pinEpochRef.current, revision, files),
+      { ...snapshot, reportFailure: removalRef.current },
       false
     );
+    removalRef.current = false;
   }, [createSnapshot, files, isShredding, queueSnapshot]);
 
   useEffect(() => {
@@ -747,6 +886,8 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         flushVault,
         buildExecuteRootsRequest,
         applyRootResults,
+        markFilesRunning,
+        resetRunningFiles,
       }}
     >
       {children}

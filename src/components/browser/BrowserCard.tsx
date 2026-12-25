@@ -91,7 +91,7 @@ export function BrowserCard({ browser }: { browser: DetectedBrowser }) {
                 </TooltipTrigger>
                 <TooltipContent>
                   {browser.runningState === "running"
-                    ? `${browser.name} is currently running. Close it before deleting browser data.`
+                    ? `${browser.name} is running. Deleting browser data will close ${browser.name} and all its profiles.`
                     : `KnockKnock could not confirm that ${browser.name} is closed. Browser data deletion is unavailable.`}
                 </TooltipContent>
               </Tooltip>

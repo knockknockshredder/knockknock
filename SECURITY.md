@@ -66,6 +66,7 @@ Examples of security issues that are in scope include:
 
 * unintended privilege escalation;
 * elevated execution affecting targets beyond the user's selected scope;
+* elevated free-space cleanup affecting volumes outside the selected run;
 * unsafe handling of privileged filesystem operations.
 
 ### Information disclosure
@@ -78,7 +79,8 @@ Examples of security issues that are in scope include:
 
 * incorrect browser/profile detection causing the wrong profile to be targeted;
 * cleanup escaping the selected browser profile;
-* incorrect running-browser handling that causes unintended deletion outside the chosen scope.
+* cleanup proceeding while the selected browser is running or its state cannot be confirmed;
+* ending processes outside the selected browser and current user;
 
 ### Release and dependency security
 
@@ -92,8 +94,11 @@ The following are generally not security vulnerabilities by themselves when Knoc
 
 * SSD wear leveling and controller remapping;
 * inability to overwrite inaccessible physical flash cells;
-* filesystem journal or metadata retention;
-* snapshots created outside KnockKnock's control;
+* filesystem journal, metadata, or file-name retention;
+* snapshots, Windows Volume Shadow Copies, or previous versions created or kept outside KnockKnock's control;
+* extended attributes, resource forks, and similar metadata outside the main file content;
+* data inside a virtual disk, disk image, or layered storage system;
+* recently-used records kept by the operating system or desktop environment;
 * backups or synchronized copies outside the selected local target;
 * recovery from another device or cloud service;
 * ordinary social engineering;
@@ -107,11 +112,11 @@ If KnockKnock behaves differently from its documented limitations, however, plea
 
 ### Explicit target selection
 
-Destructive operations are limited to targets selected through KnockKnock's user-facing workflows.
+Destructive operations are limited to targets selected through KnockKnock's user-facing workflows. Only the targets and browser profiles shown when the confirmation opens are processed; items added later stay in the list.
 
 ### Review before execution
 
-Users are given the opportunity to review selected targets before destructive execution.
+Before destructive execution, a read-only review lists read-only files, protected and blocked items, browsers that will close, and available cleanup options. The backend repeats security-sensitive checks in the execution path rather than relying on the review alone.
 
 ### Fail closed
 
@@ -123,13 +128,17 @@ Destructive failures should be surfaced to the user. Errors must not be silently
 
 ### Path integrity
 
-KnockKnock uses validation and platform-specific filesystem handling intended to prevent links, path substitution, or traversal from redirecting destructive operations.
+KnockKnock uses validation and platform-specific filesystem handling intended to prevent links, path substitution, or traversal from redirecting destructive operations. Network locations and network filesystems are refused, and a volume mounted inside a selected folder is refused.
+
+### Protected locations
+
+The Protect system files setting is on by default. It covers the running system and other accounts on it, and not another operating system installed on another drive. KnockKnock's own program and data folder are always refused. The protected and deliberately unprotected places for each system are listed in [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files).
 
 ### Least privilege
 
 KnockKnock normally runs with the current user's privileges.
 
-Elevation is requested explicitly when an operation fails because of insufficient permissions. Elevated privileges do not guarantee access to files held open or protected by other operating-system mechanisms.
+Elevation is requested explicitly when an operation fails because of insufficient permissions. Optional free-space cleanup asks the operating system to run the platform's trim tool through its own elevation prompt, one volume at a time; it does not install a resident privileged helper and never changes a deletion result. Stop skips a requested cleanup. Elevated privileges do not guarantee access to files held open or protected by other operating-system mechanisms.
 
 ### Local destructive pipeline
 
@@ -143,7 +152,7 @@ KnockKnock is not designed to hide itself, its process, or its destructive activ
 
 ### Authenticated persisted target state
 
-Persisted target information is protected using authenticated encryption. Cryptographic integrity failures must be treated as errors.
+Persisted target information is protected using authenticated encryption. Cryptographic integrity failures must be treated as errors. When the list changes, KnockKnock overwrites the previous saved copy; earlier copies may remain (see [LIMITATIONS.md](LIMITATIONS.md#encrypted-target-list)). An empty list removes the saved-list file. Removing the saved list does not remove the PIN or settings. Failed and not-started targets stay in the saved list.
 
 ### Crash-aware cleanup
 

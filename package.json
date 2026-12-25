@@ -10,7 +10,7 @@
     "preview": "vite preview",
     "tauri": "tauri",
     "lint": "tsc --noEmit",
-    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml -- --test-threads=1",
+    "test:rust": "cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1",
     "test:front": "vitest run",
     "test": "pnpm test:rust && pnpm test:front"
   },

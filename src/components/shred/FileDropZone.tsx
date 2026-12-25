@@ -5,8 +5,9 @@ import { getCurrentWindow } from "@tauri-apps/api/window";
 import { invoke } from "@tauri-apps/api/core";
 import { open } from "@tauri-apps/plugin-dialog";
 import { useShred } from "@/contexts/ShredContext";
+import { FAILURE_REASON_COPY } from "@/lib/outcome-copy";
 import { cn, isWindows } from "@/lib/utils";
-import type { FileMetadata } from "@/types";
+import type { FileMetadata, RefusedPath } from "@/types";
 
 const FILE_ACTION_LABEL = "Add files — opens the file picker";
 const FOLDER_ACTION_LABEL = "Add folders — opens the folder picker";
@@ -22,7 +23,7 @@ export function FileDropZone({ compact = false }: FileDropZoneProps) {
   const validateAndAdd = useCallback(
     async (paths: string[]) => {
       try {
-        const [validFiles, validationErrors]: [FileMetadata[], string[]] = await invoke(
+        const [validFiles, refused]: [FileMetadata[], RefusedPath[]] = await invoke(
           "validate_paths",
           { paths }
         );
@@ -30,13 +31,10 @@ export function FileDropZone({ compact = false }: FileDropZoneProps) {
           addFiles(validFiles);
           addLogEntry("info", `Added ${validFiles.length} target(s)`);
         }
-        for (const err of validationErrors) {
-          addLogEntry("warning", err);
-        }
-        if (validFiles.length < paths.length) {
+        for (const item of refused) {
           addLogEntry(
             "warning",
-            `${paths.length - validFiles.length} target(s) rejected (protected path, network drive, or invalid path)`
+            `${item.path}: ${FAILURE_REASON_COPY[item.reason]}`
           );
         }
       } catch (err) {

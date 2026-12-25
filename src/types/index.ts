@@ -12,12 +12,8 @@ export interface ShredFile {
   kind: TargetKind;
   is_shortcut: boolean;
   shortcut_target: string | null;
-  /** Per-root status from the last typed execution result (retained targets only). */
-  root_status?: RootStatus;
-  /** Aggregate write-check outcome from the last typed execution result (retained targets only). */
-  write_check?: WriteCheckOutcome;
-  /** Structured child errors from the last typed execution result (retained targets only). */
-  child_errors?: ChildErrorDto[];
+  /** Per-root result from the last typed execution result. */
+  root_result?: RootResultDto;
 }
 
 /**
@@ -38,6 +34,36 @@ export interface FileMetadata {
   shortcut_target: string | null;
 }
 
+/** A selected path refused by `validate_paths`, with its stable reason code. */
+export interface RefusedPath {
+  path: string;
+  reason: FailureReason;
+}
+
+/**
+ * A deletion that recovery could not finish. `id` names the journal record for
+ * discarding; `path` is the leftover file, absent when the journal itself
+ * cannot be read.
+ */
+export interface UnfinishedRecordDto {
+  id: string;
+  path: string | null;
+  reason: UnfinishedReason;
+}
+
+export interface UnfinishedReportDto {
+  /** Files recovery removed since the last report; never "overwritten". */
+  removed: number;
+  records: UnfinishedRecordDto[];
+}
+
+export type UnfinishedReason =
+  | FailureReason
+  | "unavailable"
+  | "different_item"
+  | "old_record"
+  | "damaged_journal";
+
 export type LogLevel = "info" | "success" | "warning" | "error" | "command";
 
 export interface LogEntry {
@@ -45,7 +71,15 @@ export interface LogEntry {
   timestamp: Date;
   level: LogLevel;
   message: string;
+  /** Stays in the log when a finished run clears it automatically. */
+  retain?: boolean;
 }
+
+/**
+ * Stable code from the backend: the saved list was stored or removed, but its
+ * old content could not be erased.
+ */
+export type EraseWarning = "saved_list_erase_failed";
 
 /**
  * Deletion method (v2 policy). Mirrors backend `DeletionMethod` snake_case
@@ -63,12 +97,15 @@ export type WriteCheck = "off" | "spot" | "full";
  * Outcome of the final-state write check. Mirrors backend
  * `WriteCheckOutcome` snake_case serialization.
  */
-export type WriteCheckOutcome = "not_run" | "passed" | "failed";
+export type WriteCheckOutcome =
+  | "not_run"
+  | "passed"
+  | "passed_cached"
+  | "failed";
 
 /**
  * Per-file overwrite state. Mirrors backend `OverwriteState` snake_case
- * serialization (engine-internal; surfaced on the frontend only through
- * child error stages).
+ * serialization (engine-internal).
  */
 export type OverwriteStatus = "not_started" | "partial" | "completed";
 
@@ -162,17 +199,106 @@ export type TargetKind = "file" | "directory" | "link" | "unknown_legacy";
 
 export type TargetAvailability = "ready" | "missing" | "blocked";
 
-export type RootStatus = "destroyed" | "failed" | "cancelled" | "skipped";
+export type RootStatus =
+  | "overwritten"
+  | "may_be_recoverable"
+  | "failed"
+  | "not_started";
 
-export type ExecutionStage =
-  | "preflight"
-  | "overwrite"
-  | "verify"
-  | "rename"
-  | "delete"
-  | "directory_remove"
-  | "journal"
-  | "sync";
+export type RecoverableReason =
+  | "filesystem_not_in_place"
+  | "filesystem_unknown"
+  | "shared_extents"
+  | "compressed"
+  | "sparse"
+  | "data_journaling"
+  | "stored_in_metadata"
+  | "allocation_unknown"
+  | "overwrite_incomplete"
+  | "write_check_failed"
+  | "stream_overwrite_failed"
+  | "removal_not_confirmed"
+  | "encrypted"
+  | "download_note_in_metadata"
+  | "changed_after_overwrite";
+
+export type FailureReason =
+  | "not_found"
+  | "permission_denied"
+  | "in_use"
+  | "read_only_filesystem"
+  | "hard_link"
+  | "link"
+  | "network"
+  | "protected_system"
+  | "protected_mount_root"
+  | "protected_home"
+  | "app_folder"
+  | "other_mount"
+  | "special_file"
+  | "too_deep"
+  | "changed"
+  | "kind_mismatch"
+  | "duplicate_target"
+  | "invalid_path"
+  | "unsupported_method"
+  | "browser_not_closed"
+  | "folder_not_empty"
+  | "io";
+
+export interface ProtectedReviewItem {
+  path: string;
+  reason: FailureReason;
+}
+
+export interface BlockedReviewItem {
+  path: string;
+  reason: FailureReason;
+}
+
+export interface ReviewBrowserToClose {
+  browser_id: string;
+  name: string;
+}
+
+export interface CleanupOffer {
+  free_space: boolean;
+  restart_to_finish: boolean;
+}
+
+/** Expected before the run, not a result. */
+export interface ForecastItem {
+  path: string;
+  /** Judged by its drive only; the files inside were not looked at. */
+  folder: boolean;
+  /** `null` when overwriting in place is expected. */
+  reason: RecoverableReason | null;
+}
+
+export interface DeletionReview {
+  read_only: string[];
+  protected: ProtectedReviewItem[];
+  blocked: BlockedReviewItem[];
+  browsers_to_close: ReviewBrowserToClose[];
+  cleanup: CleanupOffer;
+  protect_system_files: boolean;
+  forecast: ForecastItem[];
+  shadow_copies_possible: boolean;
+}
+
+export type CleanupStatus =
+  | "done"
+  | "not_checked"
+  | "declined"
+  | "unsupported"
+  | "failed"
+  | "not_started";
+
+export interface CleanupStepDto {
+  volume: string;
+  status: CleanupStatus;
+  detail: string;
+}
 
 export type VaultSchemaSource = "v1" | "v2";
 
@@ -200,12 +326,17 @@ export interface ExecuteRootsRequest {
   roots: ExecuteRootRequest[];
 }
 
-export interface ChildErrorDto {
+export interface FileFailureDto {
   path: string;
-  stage: ExecutionStage;
-  error_type: string;
-  message: string;
-  actionable: string;
+  reason: FailureReason;
+  content_overwritten: boolean;
+  /** Technical diagnostic, not interface copy. */
+  detail: string;
+}
+
+export interface ReasonCountDto {
+  reason: RecoverableReason;
+  count: number;
 }
 
 export interface RootResultDto {
@@ -214,14 +345,22 @@ export interface RootResultDto {
   kind: TargetKind;
   status: RootStatus;
   root_removed: boolean;
-  files_destroyed: number;
+  files_overwritten: number;
+  files_may_be_recoverable: number;
+  files_failed: number;
+  files_not_started: number;
   directories_removed: number;
-  bytes_shredded: number;
+  links_removed: number;
+  bytes_overwritten: number;
   /** Aggregate final-state write check across the root's files. */
   write_check: WriteCheckOutcome;
-  errors: ChildErrorDto[];
+  /** Also counts folders and links. */
+  recoverable_reasons: ReasonCountDto[];
+  failures: FileFailureDto[];
+  on_ssd: boolean;
 }
 
 export interface BatchRootResult {
+  run_id: string;
   roots: RootResultDto[];
 }
