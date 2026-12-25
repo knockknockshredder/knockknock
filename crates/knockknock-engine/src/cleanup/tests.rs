@@ -1,5 +1,4 @@
 use super::*;
-use crate::shredder::cancel::{begin_global_operation, global_state_test_guard};
 use crate::shredder::root_execution::types::{
     BatchRootResult, RootResultDto, RootStatus, TargetKind,
 };
@@ -302,6 +301,7 @@ fn macos_offers_a_restart_and_no_trim() {
 #[cfg(any(target_os = "linux", windows))]
 mod prompts {
     use super::*;
+    use crate::shredder::cancel::{begin_global_operation, global_state_test_guard};
     use elevation::{Elevated, Runner};
     use std::cell::RefCell;
     use std::ffi::OsString;
