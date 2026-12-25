@@ -27,10 +27,6 @@ const SYSTEM_PATHS: &[&str] = &[
     "/System/Library",
     "/Applications",
     "/Library",
-    #[cfg(target_os = "macos")]
-    "/private/etc",
-    #[cfg(target_os = "macos")]
-    "/private/var",
     // Linux
     "/usr",
     "/etc",
@@ -63,6 +59,10 @@ const LINUX_SYSTEM_PATHS: &[&str] = &[
     "/swapfile",
     "/swap.img",
 ];
+
+/// The running macOS system: configuration, core dumps and mounted volumes.
+#[cfg(any(target_os = "macos", test))]
+const MACOS_SYSTEM_PATHS: &[&str] = &["/private/etc", "/private/var", "/cores", "/Volumes"];
 
 /// What must not be deleted on this computer.
 #[derive(Debug, Default)]
@@ -151,11 +151,13 @@ impl Place {
     }
 }
 
-/// Removable volumes are mounted below this folder; their content stays the
+/// Removable volumes are mounted below these folders; their content stays the
 /// user's and only the mount point itself is protected.
 fn is_media_mount(point: &Path) -> bool {
-    let folder = Path::new("/run/media");
-    within(point, folder, IGNORES_CASE) && key(point, IGNORES_CASE) != key(folder, IGNORES_CASE)
+    ["/run/media", "/Volumes"].iter().any(|folder| {
+        let folder = Path::new(folder);
+        within(point, folder, IGNORES_CASE) && key(point, IGNORES_CASE) != key(folder, IGNORES_CASE)
+    })
 }
 
 /// The rules that refuse a path, strongest first.
@@ -702,7 +704,7 @@ fn app_locations() -> io::Result<Vec<PathBuf>> {
         .collect())
 }
 
-#[cfg(all(unix, not(target_os = "linux")))]
+#[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
 fn system_paths(_home: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(SYSTEM_PATHS.iter().map(PathBuf::from).collect())
 }
@@ -711,6 +713,13 @@ fn system_paths(_home: &Path) -> io::Result<Vec<PathBuf>> {
 fn system_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
     paths.extend(linux_system_paths(account_database_homes()?, home));
+    Ok(paths)
+}
+
+#[cfg(target_os = "macos")]
+fn system_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
+    paths.extend(macos_system_paths(Path::new("/Users"), home)?);
     Ok(paths)
 }
 
@@ -778,6 +787,14 @@ fn account_database_homes() -> io::Result<Vec<PathBuf>> {
     // SAFETY: closes the stream opened by `setpwent`.
     unsafe { libc::endpwent() };
     result
+}
+
+/// The macOS system folders and the folders of the other accounts.
+#[cfg(any(target_os = "macos", test))]
+fn macos_system_paths(users: &Path, home: &Path) -> io::Result<Vec<PathBuf>> {
+    let mut paths: Vec<PathBuf> = MACOS_SYSTEM_PATHS.iter().map(PathBuf::from).collect();
+    paths.extend(account_folders(users, home, &users.join("Shared"))?);
+    Ok(paths)
 }
 
 /// Names of system folders and files at the root of a Windows local drive.
@@ -850,7 +867,7 @@ fn local_drive_roots() -> io::Result<Vec<PathBuf>> {
 /// Folders directly under `root` that belong to other accounts: this
 /// account's home, the shared folder and anything swallowing the home are
 /// left out.
-#[cfg(windows)]
+#[cfg(any(windows, target_os = "macos", test))]
 fn account_folders(root: &Path, home: &Path, excluded: &Path) -> io::Result<Vec<PathBuf>> {
     let excluded_key = key(excluded, IGNORES_CASE);
     let home_key = key(home, IGNORES_CASE);
@@ -1487,7 +1504,6 @@ mod tests {
         }
     }
 
-    #[cfg(windows)]
     #[test]
     fn account_folders_leave_out_the_own_home_the_shared_folder_and_those_swallowing_home() {
         let directory = tempfile::tempdir().expect("temporary directory");
@@ -2093,6 +2109,54 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn macos_detects_other_account_folders_cores_and_volumes() {
+        let at = ProtectedLocations::detect().expect("detect protected locations");
+        let home = account_home().expect("home");
+        for path in MACOS_SYSTEM_PATHS {
+            assert!(
+                matches!(classify(path, &at), TargetDecision::Protected(_)),
+                "{path}"
+            );
+            assert!(
+                at.check_requested(Path::new(path), true).is_err(),
+                "{path} with protection on"
+            );
+            assert_eq!(
+                at.check_requested(Path::new(path), false),
+                Ok(()),
+                "{path} with protection off"
+            );
+            let near = PathBuf::from(format!("{path}-notes"));
+            assert_eq!(
+                classify_target(&near, &at),
+                TargetDecision::Allowed,
+                "{}",
+                near.display()
+            );
+            assert_eq!(at.check_requested(&near, true), Ok(()));
+        }
+        let mine = home.join("my-file");
+        assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
+        assert_eq!(at.check_requested(&mine, true), Ok(()));
+        let shared = Path::new("/Users/Shared/shared-file");
+        assert_eq!(classify_target(shared, &at), TargetDecision::Allowed);
+        assert_eq!(at.check_requested(shared, true), Ok(()));
+        let others = account_folders(Path::new("/Users"), &home, Path::new("/Users/Shared"))
+            .expect("other account folders");
+        for other in others {
+            assert_eq!(classify_target(&other, &at), SYSTEM, "{}", other.display());
+            assert_eq!(
+                at.check_requested(&other, true),
+                Err(FailureReason::ProtectedSystem),
+                "{} with protection on",
+                other.display()
+            );
+            assert_eq!(at.check_requested(&other, false), Ok(()));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn reads_escaped_mount_points_and_refuses_a_broken_table() {
@@ -2110,6 +2174,61 @@ mod tests {
         assert_eq!(parse_mountinfo(b"36 35 98:0 / /mnt rw\n"), None);
     }
 
+    #[test]
+    fn macos_system_paths_keep_other_user_folders_cores_and_volumes_protected() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let users = directory.path();
+        let home = users.join("me");
+        let shared = users.join("Shared");
+        let other = users.join("other");
+        for path in [&home, &shared, &other] {
+            std::fs::create_dir_all(path).expect("create folder");
+        }
+        std::fs::write(shared.join("shared-file"), b"x").expect("write file");
+        let system = macos_system_paths(users, &home).expect("macOS system paths");
+        assert_eq!(
+            system,
+            [
+                PathBuf::from("/private/etc"),
+                PathBuf::from("/private/var"),
+                PathBuf::from("/cores"),
+                PathBuf::from("/Volumes"),
+                other.clone(),
+            ]
+        );
+        let at = ProtectedLocations::from_paths(system, Some(home.clone()), Vec::new(), Vec::new())
+            .expect("fake locations");
+
+        for path in ["/private/etc", "/private/var", "/cores", "/Volumes"] {
+            assert_eq!(classify(path, &at), SYSTEM, "{path}");
+            assert_eq!(
+                at.check_requested(Path::new(path), true),
+                Err(FailureReason::ProtectedSystem),
+                "{path} with protection on"
+            );
+            assert_eq!(
+                at.check_requested(Path::new(path), false),
+                Ok(()),
+                "{path} with protection off"
+            );
+            let near = format!("{path}-notes");
+            assert_eq!(classify(&near, &at), TargetDecision::Allowed, "{near}");
+            assert_eq!(at.check_requested(Path::new(&near), true), Ok(()));
+        }
+        let other_file = other.join("file");
+        assert_eq!(classify_target(&other_file, &at), SYSTEM);
+        assert_eq!(
+            at.check_requested(&other_file, true),
+            Err(FailureReason::ProtectedSystem)
+        );
+        assert_eq!(at.check_requested(&other_file, false), Ok(()));
+        // This account's home and the shared folder stay deletable.
+        for allowed in [home.join("file"), shared.join("shared-file")] {
+            assert_eq!(classify_target(&allowed, &at), TargetDecision::Allowed);
+            assert_eq!(at.check_requested(&allowed, true), Ok(()));
+        }
+    }
+
     #[cfg(unix)]
     #[test]
     fn a_volume_mounted_below_a_media_folder_keeps_its_content() {
@@ -2117,6 +2236,7 @@ mod tests {
             mount("8:1", "/", "/"),
             mount("0:45", "/", "/run"),
             mount("8:17", "/", "/run/media/u/usb"),
+            mount("8:18", "/", "/Volumes/USB"),
         ];
         let mount_roots: Vec<PathBuf> = mounts.iter().map(|mount| mount.point.clone()).collect();
         let files: &[(&str, u128)] = &[
@@ -2127,9 +2247,12 @@ mod tests {
             ("/run/media/u/usb", 5),
             ("/run/media/u/usb/movie", 6),
             ("/run/systemd", 7),
+            ("/Volumes", 8),
+            ("/Volumes/USB", 9),
+            ("/Volumes/USB/movie", 10),
         ];
         let at = ProtectedLocations {
-            system: paths(&["/run"]),
+            system: paths(&["/run", "/Volumes"]),
             mount_roots,
             home: vec![PathBuf::from("/home/u")],
             ..ProtectedLocations::default()
@@ -2138,23 +2261,25 @@ mod tests {
         .expect("record fake mounts");
 
         // The mount point of the disk stays protected; its content does not.
-        let path = "/run/media/u/usb";
-        assert_eq!(classify(path, &at), MOUNT_ROOT, "{path}");
-        assert_eq!(
-            at.check_requested(Path::new(path), true),
-            Err(FailureReason::ProtectedMountRoot),
-            "{path} with protection on"
-        );
-        assert_eq!(at.check_requested(Path::new(path), false), Ok(()));
-        let path = "/run/media/u/usb/movie";
-        assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
-        assert_eq!(
-            at.check_requested(Path::new(path), true),
-            Ok(()),
-            "{path} with protection on"
-        );
+        for path in ["/run/media/u/usb", "/Volumes/USB"] {
+            assert_eq!(classify(path, &at), MOUNT_ROOT, "{path}");
+            assert_eq!(
+                at.check_requested(Path::new(path), true),
+                Err(FailureReason::ProtectedMountRoot),
+                "{path} with protection on"
+            );
+            assert_eq!(at.check_requested(Path::new(path), false), Ok(()));
+        }
+        for path in ["/run/media/u/usb/movie", "/Volumes/USB/movie"] {
+            assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
+            assert_eq!(
+                at.check_requested(Path::new(path), true),
+                Ok(()),
+                "{path} with protection on"
+            );
+        }
         // The media folder itself and what is on its filesystem stay protected.
-        for path in ["/run/systemd", "/run/media", "/run/media/u"] {
+        for path in ["/run/systemd", "/run/media", "/run/media/u", "/Volumes"] {
             assert_eq!(classify(path, &at), SYSTEM, "{path}");
             assert_eq!(
                 at.check_requested(Path::new(path), true),
@@ -2167,9 +2292,10 @@ mod tests {
                 "{path} with protection off"
             );
         }
-        let near = "/run-notes";
-        assert_eq!(classify(near, &at), TargetDecision::Allowed, "{near}");
-        assert_eq!(at.check_requested(Path::new(near), true), Ok(()));
+        for near in ["/run-notes", "/Volumes-notes"] {
+            assert_eq!(classify(near, &at), TargetDecision::Allowed, "{near}");
+            assert_eq!(at.check_requested(Path::new(near), true), Ok(()));
+        }
 
         // Entering the disk leaves the system folder by identity too.
         let usb = at
@@ -2181,6 +2307,17 @@ mod tests {
                 usb,
                 (1, 6),
                 Path::new("/run/media/u/usb/movie"),
+                false,
+                true
+            )
+            .is_ok());
+        let volumes = at.enter(&[(1, 1), (1, 8), (1, 9)]).expect("enter the disk");
+        assert!(!volumes.in_system);
+        assert!(at
+            .check_item(
+                volumes,
+                (1, 10),
+                Path::new("/Volumes/USB/movie"),
                 false,
                 true
             )
