@@ -22,7 +22,8 @@ lvm() { sudo lvm "$@" --config "$lvm_config"; }
 if [ "${1:-}" = --teardown ]; then
   work=$(realpath "${2:?directory}")
   # Loop-on-XFS goes before the XFS mount that holds its image.
-  for name in on-xfs xfs xfs-rt ext4 deleted-image data-journal lv-linear \
+  for name in on-xfs xfs xfs-rt ext4 deleted-image data-journal \
+    data-journal-mount plus-j-image lv-linear \
     lv-cache lv-thin lv-origin lv-raid1 md-raid1 md-raid5 xfs-host; do
     if mountpoint -q "$work/mnt/$name"; then sudo umount "$work/mnt/$name"; fi
   done
@@ -104,6 +105,19 @@ image journal 64M
 mkfs.ext4 -q -F "$work/journal.img"
 tune2fs -o journal_data "$work/journal.img" >/dev/null
 mounted data-journal "$work/journal.img" loop
+
+image journal-mount 64M
+mkfs.ext4 -q -F "$work/journal-mount.img"
+mounted data-journal-mount "$work/journal-mount.img" loop,data=journal
+
+# The `+j` flag journals one file's data: on a target itself, and on the image
+# behind a volume.
+head -c 1048577 /dev/urandom > "$mnt/ext4/plus-j"
+sudo chattr +j "$mnt/ext4/plus-j"
+image plus-j 64M
+mkfs.ext4 -q -F "$work/plus-j.img"
+sudo chattr +j "$work/plus-j.img"
+mounted plus-j-image "$work/plus-j.img" loop
 
 image pv 2G
 image pv2 512M

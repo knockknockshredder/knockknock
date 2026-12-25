@@ -156,10 +156,11 @@ mod linux {
     /// Needs `scripts/storage-images.sh`, which sets `KNOCKKNOCK_IMAGES`.
     #[test]
     #[ignore = "needs scripts/storage-images.sh"]
-    fn an_xfs_reflink_copy_is_not_overwritten() {
+    fn an_xfs_reflink_copy_and_journaled_ext4_data_are_not_overwritten() {
         let images =
             std::env::var_os("KNOCKKNOCK_IMAGES").expect("run scripts/storage-images.sh first");
-        let dir = tempfile::tempdir_in(Path::new(&images).join("xfs")).unwrap();
+        let images = Path::new(&images);
+        let dir = tempfile::tempdir_in(images.join("xfs")).unwrap();
         let (original, clone) = (dir.path().join("original"), dir.path().join("clone"));
         fs::write(&original, vec![0x5A; LEN]).unwrap();
         let copy = std::process::Command::new("cp")
@@ -169,17 +170,49 @@ mod linux {
             .status()
             .unwrap();
         assert!(copy.success());
-        let result = delete(&original, During::default());
-        assert_recoverable(&result, RecoverableReason::SharedExtents);
+        let mounted = images.join("data-journal-mount").join("target");
+        let on_journaled_image = images.join("plus-j-image").join("target");
+        for path in [&mounted, &on_journaled_image] {
+            fs::write(path, vec![0x5A; LEN]).unwrap();
+        }
+
+        // All of them before any assertion, so that one failure shows the rest.
+        let found: Vec<_> = [
+            &original,
+            &mounted,
+            &images.join("ext4").join("plus-j"),
+            &on_journaled_image,
+        ]
+        .into_iter()
+        .map(|path| {
+            let result = delete(path, During::default());
+            let reasons: Vec<_> = result
+                .recoverable_reasons
+                .iter()
+                .map(|entry| entry.reason)
+                .collect();
+            (result.status, reasons)
+        })
+        .collect();
+        let expected = [
+            RecoverableReason::SharedExtents,
+            RecoverableReason::DataJournaling,
+            RecoverableReason::DataJournaling,
+            RecoverableReason::FilesystemUnknown,
+        ]
+        .map(|reason| (RootStatus::MayBeRecoverable, vec![reason]));
+        assert_eq!(found, expected);
     }
 }
 
 #[cfg(windows)]
 mod ntfs {
     use super::*;
+    use knockknock_engine::shredder::types::WriteCheckOutcome;
+    use std::os::windows::fs::OpenOptionsExt;
     use std::os::windows::io::AsRawHandle;
     use windows_sys::Win32::Foundation::HANDLE;
-    use windows_sys::Win32::Storage::FileSystem::LockFile;
+    use windows_sys::Win32::Storage::FileSystem::{LockFile, FILE_SHARE_DELETE, FILE_SHARE_READ};
     use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
     use windows_sys::Win32::System::IO::DeviceIoControl;
 
@@ -334,6 +367,73 @@ mod ntfs {
         let result = delete(&path, During::default());
         assert_eq!(result.status, RootStatus::Overwritten, "{result:?}");
         assert_eq!(result.bytes_overwritten, 2 * LEN as u64);
+    }
+
+    fn lock_range(file: &File, from: u32, len: u32) {
+        // SAFETY: the handle is open.
+        let locked = unsafe { LockFile(file.as_raw_handle() as HANDLE, from, 0, len, 0) };
+        assert_ne!(locked, 0, "{}", std::io::Error::last_os_error());
+    }
+
+    /// Holds a stream so that it cannot be opened for writing.
+    fn hold_stream(node: &Path, stream: &str) -> File {
+        File::options()
+            .read(true)
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_DELETE)
+            .open(format!("{}:{stream}", node.display()))
+            .unwrap()
+    }
+
+    #[test]
+    fn a_file_whose_stream_was_not_overwritten_may_be_recoverable() {
+        let (_dir, path) = target(LEN);
+        fs::write(format!("{}:held", path.display()), vec![0x5A; LEN]).unwrap();
+        let held = hold_stream(&path, "held");
+        // Released once the streams were tried, so that the file can go.
+        let during = During::default();
+        *during.at_progress.lock().unwrap() = Some(Box::new(move || drop(held)));
+        let result = delete(&path, during);
+        assert_recoverable(&result, RecoverableReason::StreamOverwriteFailed);
+    }
+
+    #[test]
+    fn a_folder_whose_stream_was_not_overwritten_may_be_recoverable() {
+        let (_dir, folder) = folder_with_stream("held", LEN);
+        let _held = hold_stream(&folder, "held");
+        let result = delete_root(&folder, TargetKind::Directory, During::default());
+        assert_recoverable(&result, RecoverableReason::StreamOverwriteFailed);
+    }
+
+    /// The content is not written at all and the stream only partly.
+    #[test]
+    fn a_partly_written_stream_is_counted_when_the_content_was_not_written() {
+        let (_dir, path) = target(4 * LEN);
+        let name = format!("{}:half", path.display());
+        fs::write(&name, vec![0x5A; 4 * LEN]).unwrap();
+        let content = File::open(&path).unwrap();
+        lock_range(&content, 0, 4 * LEN as u32);
+        let stream = File::open(&name).unwrap();
+        lock_range(&stream, 2 * LEN as u32, LEN as u32);
+        let result = delete(&path, During::default());
+        assert_eq!(result.status, RootStatus::Failed, "{result:?}");
+        assert!(
+            result.bytes_overwritten > 0 && result.bytes_overwritten < 4 * LEN as u64,
+            "{result:?}"
+        );
+        assert!(result.failures[0].content_overwritten, "{result:?}");
+    }
+
+    /// A stream in the MFT record can only be read back from the cache.
+    #[test]
+    fn a_cached_write_check_of_a_stream_is_the_files_answer() {
+        let (_dir, path) = target(LEN);
+        fs::write(format!("{}:small", path.display()), [0x5A; 100]).unwrap();
+        let result = delete(&path, During::default());
+        assert_eq!(
+            result.write_check,
+            WriteCheckOutcome::PassedCached,
+            "{result:?}"
+        );
     }
 
     #[test]
