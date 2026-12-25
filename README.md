@@ -265,7 +265,7 @@ Each item is processed on its own. One failure does not stop the remaining items
 
 Cancelling an active operation does **not** undo work that has already occurred.
 
-KnockKnock uses stop-after-current-file cancellation. The file currently being processed completes its overwrite passes, optional final check, journal, rename, and destructive cleanup before Stop takes effect. No further file or target is started. On large files, cancellation can take until the active file completes. Stop also skips optional free-space cleanup.
+KnockKnock uses stop-after-current-file cancellation. The file currently being processed completes its overwrite passes, optional final check, journal, rename, and destructive cleanup before Stop takes effect. No further file or target is started. A partly processed item with no failure is shown as Stopped, not Not started. On large files, cancellation can take until the active file completes. Stop also skips optional free-space cleanup.
 
 > Do not use cancellation as a recovery mechanism.
 

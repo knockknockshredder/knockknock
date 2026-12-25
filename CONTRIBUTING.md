@@ -146,10 +146,10 @@ Supported filesystems and requirements:
 * Windows (`ntfs`, `fat32`, `exfat`): an elevated PowerShell session; the test
   runs `scripts/raw-disk/windows.ps1`.
 
-The raw-disk test's engine deletion assertions are currently disabled
-(`RUN_ENGINE_ASSERTIONS` in `crates/knockknock-engine/tests/raw_disk.rs`);
-until they are enabled, the test runs only its image preparation, marker scan,
-and cleanup self-check.
+The test checks the engine's result for each case against the scanned markers:
+a case reported overwritten must leave no content markers, and btrfs and APFS
+cases must be reported as may be recoverable. It also checks that a case
+reported overwritten or may be recoverable no longer exists at its path.
 
 The engine's `on_prepared_images` tests write to mounted filesystems backed by
 loop devices, LVM, and other disposable storage. On Linux, prepare them in a

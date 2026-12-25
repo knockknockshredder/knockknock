@@ -203,6 +203,10 @@ Deleting one directory entry does not remove every other entry referring to the 
 
 A residual race remains: another process could create an additional hard link after the final check but before deletion. No user-space application can fully close that window without filesystem cooperation.
 
+## Read-Only Files
+
+KnockKnock clears the read-only mode or attribute of a file or folder where it can, then processes it. On Unix it changes only entries owned by the current user; on Windows, access rights decide, not ownership. A read-only file whose state cannot be cleared fails and stays in place. If a folder's read-only state cannot be cleared because of permissions, the folder is still processed and each item inside decides on its own. If an item stays, its read-only state is put back.
+
 ## Symlinks, Junctions, Reparse Points, and Shortcuts
 
 KnockKnock contains safeguards intended to stop filesystem links from redirecting destructive execution to an unintended target.
@@ -271,7 +275,7 @@ Checks the final overwrite at deterministic distributed locations; files up to 6
 
 Reads back the complete final logical file range.
 
-A successful write check means that KnockKnock could read back the expected data through the same logical storage interface after the overwrite. It checks the write result, not physical-media erasure.
+A successful write check means that KnockKnock could read back the expected data through the same logical storage interface after the overwrite. It checks the write result, not physical-media erasure. When the system cache cannot be bypassed, a passed check is reported as passed from the system cache, not as read from the drive.
 
 It does **not** prove that:
 
@@ -343,6 +347,8 @@ This protects target metadata managed by KnockKnock.
 It does **not** encrypt the target files themselves.
 
 The list is saved when it changes, and an empty list removes the saved-list file. Your PIN and settings stay when the saved list is removed. Failed and not-started targets stay in the saved list.
+
+If the app or computer stops during a PIN change, the saved list can become unreadable; only a reset helps, which erases the saved list and touches no selected files.
 
 When the list changes, KnockKnock tries to overwrite its previous saved copy. This is best effort:
 

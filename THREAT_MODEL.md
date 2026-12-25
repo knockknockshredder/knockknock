@@ -33,13 +33,9 @@ KnockKnock should operate only on targets explicitly selected by the user and ac
 
 ### Target identity
 
-A path that was reviewed by the user must not silently become a different destructive target because of:
+Link, junction, and mount redirection is refused: selected links and junctions are rejected, a volume mounted inside a selection is refused, and each item is held and checked by its identity while it is processed.
 
-* symlink replacement;
-* junction or reparse-point behavior;
-* path traversal;
-* directory-tree substitution;
-* race conditions between validation and execution.
+The review identifies an item by path and kind only, so if another program replaces a selected folder at the same path between the review and its turn, the new folder at that path is deleted.
 
 ### Persisted target metadata
 
