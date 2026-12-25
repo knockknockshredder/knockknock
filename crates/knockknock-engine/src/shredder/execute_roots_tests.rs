@@ -1122,3 +1122,53 @@ fn a_file_written_after_its_overwrite_is_not_reported_overwritten() {
         .find(|entry| entry.reason == RecoverableReason::ChangedAfterOverwrite);
     assert_eq!(changed.map(|entry| entry.count), Some(1));
 }
+
+/// The writing handle is closed while a file waits for the rest of its
+/// folder, so another program can then keep it from being removed.
+#[cfg(windows)]
+#[test]
+fn a_waiting_file_opened_without_sharing_delete_stays_and_is_reported() {
+    /// Holds the first file open once the second one is started.
+    struct HoldFirst(Mutex<(Option<PathBuf>, Option<std::fs::File>)>);
+    impl ProgressReporter for HoldFirst {
+        fn on_file_start(&self, path: &std::path::Path, _: u64) {
+            let mut state = self.0.lock().expect("state");
+            match &state.0 {
+                None => state.0 = Some(path.to_path_buf()),
+                Some(first) => state.1 = Some(hold_without_sharing_delete(first)),
+            }
+        }
+        fn on_pass_start(&self, _: u32, _: u32) {}
+        fn on_progress(&self, _: u64, _: u64) {}
+        fn on_pass_complete(&self, _: u32, _: u32) {}
+        fn on_file_complete(&self, _: &std::path::Path, _: &ShredResult, _: u32) {}
+        fn on_error(&self, _: &std::path::Path, _: &ShredError) {}
+        fn on_warning(&self, _: &std::path::Path, _: &str) {}
+    }
+
+    let home = temp_home();
+    let folder = home.inner().join("folder");
+    std::fs::create_dir(&folder).expect("folder");
+    let files = [folder.join("first.txt"), folder.join("second.txt")];
+    for file in &files {
+        std::fs::write(file, b"original data").expect("fixture");
+    }
+    let progress = Arc::new(HoldFirst(Mutex::new((None, None))));
+
+    let result = run_with_progress(
+        ExecuteRootsRequest {
+            roots: vec![root_request("folder", &folder, TargetKind::Directory)],
+        },
+        progress.clone(),
+    );
+
+    let held = progress.0.lock().expect("state").0.clone().expect("a file");
+    let root = &result.roots[0];
+    assert_eq!(root.status, RootStatus::Failed);
+    assert!(!root.root_removed);
+    assert_eq!(root.files_failed, 1);
+    assert_eq!(failure_of(root, &held), FailureReason::InUse);
+    for file in &files {
+        assert_eq!(file.exists(), *file == held, "{}", file.display());
+    }
+}
