@@ -743,7 +743,11 @@ fn system_paths(_home: &Path, _points: &[(PathBuf, bool)]) -> io::Result<Vec<Pat
 #[cfg(target_os = "linux")]
 fn system_paths(home: &Path, _points: &[(PathBuf, bool)]) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
-    paths.extend(linux_system_paths(account_database_homes()?, home));
+    paths.extend(linux_system_paths(
+        Path::new("/home"),
+        account_database_homes()?,
+        home,
+    )?);
     Ok(paths)
 }
 
@@ -754,12 +758,27 @@ fn system_paths(home: &Path, _points: &[(PathBuf, bool)]) -> io::Result<Vec<Path
     Ok(paths)
 }
 
-/// The Linux system folders and the homes of the other accounts.
+/// The Linux system folders and the homes of the other accounts: those the
+/// account database names, and every folder in `users`, since it does not
+/// list domain accounts by default.
 #[cfg(any(target_os = "linux", test))]
-fn linux_system_paths(accounts: Vec<PathBuf>, home: &Path) -> Vec<PathBuf> {
+fn linux_system_paths(
+    users: &Path,
+    accounts: Vec<PathBuf>,
+    home: &Path,
+) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = LINUX_SYSTEM_PATHS.iter().map(PathBuf::from).collect();
     paths.extend(other_homes(home, accounts));
-    paths
+    // Image-based systems link `/home` to `/var/home`: unless both sides are
+    // resolved, this account's own home is listed as another's.
+    let home = resolve(home)?;
+    // There is no shared folder to leave out.
+    match account_folders(&resolve(users)?, &home, &home) {
+        Ok(folders) => paths.extend(folders),
+        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
+        Err(error) => return Err(error),
+    }
+    Ok(paths)
 }
 
 /// The homes of the other accounts: relative paths, `/`, this account's own
@@ -898,7 +917,6 @@ fn local_drive_roots(points: &[(PathBuf, bool)]) -> Vec<PathBuf> {
 /// Folders directly under `root` that belong to other accounts: this
 /// account's home, the shared folder and anything swallowing the home are
 /// left out.
-#[cfg(any(windows, target_os = "macos", test))]
 fn account_folders(root: &Path, home: &Path, excluded: &Path) -> io::Result<Vec<PathBuf>> {
     let excluded_key = key(excluded, IGNORES_CASE);
     let home_key = key(home, IGNORES_CASE);
@@ -2114,9 +2132,11 @@ mod tests {
 
         let at = ProtectedLocations::from_paths(
             linux_system_paths(
+                Path::new("/no-such-users-folder"),
                 paths(&["/", "/home", "/home/u", "/home/other", "/root"]),
                 home,
-            ),
+            )
+            .expect("a missing users folder is fine"),
             Some(home.to_path_buf()),
             Vec::new(),
             Vec::new(),
@@ -2154,6 +2174,69 @@ mod tests {
         let mine = home.join("my-file");
         assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
         assert_eq!(at.check_requested(&mine, true), Ok(()));
+    }
+
+    /// What the users folder adds to the Linux system folders.
+    fn users_folders(users: &Path, home: &Path) -> Vec<PathBuf> {
+        let mut found = linux_system_paths(users, Vec::new(), home).expect("list the users");
+        found.drain(..LINUX_SYSTEM_PATHS.len());
+        found.sort();
+        found
+    }
+
+    #[test]
+    fn every_folder_in_the_users_folder_but_this_home_is_protected() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = resolve(directory.path()).expect("resolve");
+        let users = root.join("home");
+        let [me, other, domain] = ["me", "other", "example.com"].map(|name| users.join(name));
+        for path in [&me, &other, &domain.join("someone")] {
+            std::fs::create_dir_all(path).expect("create folder");
+        }
+        assert_eq!(users_folders(&users, &me), [domain.clone(), other.clone()]);
+        // Under sudo the home is root's, so the invoking user's folder is
+        // another account's.
+        assert_eq!(
+            users_folders(&users, &root.join("root")),
+            [domain.clone(), me.clone(), other.clone()]
+        );
+    }
+
+    /// Image-based systems link `/home` to `/var/home`; the account database
+    /// may name the home either way.
+    #[cfg(unix)]
+    #[test]
+    fn a_linked_users_folder_keeps_this_home_usable() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = resolve(directory.path()).expect("resolve");
+        let real = root.join("var-home");
+        for name in ["me", "other"] {
+            std::fs::create_dir_all(real.join(name)).expect("create folder");
+        }
+        let link = root.join("home");
+        std::os::unix::fs::symlink(&real, &link).expect("link the users folder");
+        for home in [link.join("me"), real.join("me")] {
+            assert_eq!(users_folders(&link, &home), [real.join("other")]);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unreadable_users_folder_fails_the_detection() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let users = directory.path().join("home");
+        std::fs::create_dir(&users).expect("create folder");
+        let mode = |mode| {
+            std::fs::set_permissions(&users, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions")
+        };
+        mode(0o000);
+        // Root reads it all the same.
+        let readable = std::fs::read_dir(&users).is_ok();
+        let found = linux_system_paths(&users, Vec::new(), Path::new("/no-such-home"));
+        mode(0o700);
+        assert_eq!(found.is_err(), !readable);
     }
 
     #[cfg(target_os = "linux")]
@@ -2198,6 +2281,16 @@ mod tests {
         assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
         assert_eq!(at.check_requested(&mine, true), Ok(()));
 
+        for entry in std::fs::read_dir("/home").expect("list /home") {
+            let other = entry.expect("entry of /home").path();
+            if other != home && other.is_dir() && !other.is_symlink() {
+                assert!(
+                    at.check_requested(&other, true).is_err(),
+                    "{}",
+                    other.display()
+                );
+            }
+        }
         let others = other_homes(&home, account_database_homes().expect("account database"));
         assert!(
             !others.is_empty(),
