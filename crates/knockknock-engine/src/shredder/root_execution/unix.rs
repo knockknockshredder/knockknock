@@ -13,21 +13,6 @@ use std::os::unix::ffi::{OsStrExt, OsStringExt};
 use std::path::{Component, Path, PathBuf};
 use std::sync::{Mutex, MutexGuard};
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) struct VolumeIdentity {
-    device: u64,
-}
-
-impl VolumeIdentity {
-    pub(crate) const fn new(device: u64) -> Self {
-        Self { device }
-    }
-}
-
-pub(crate) const fn same_volume(left: VolumeIdentity, right: VolumeIdentity) -> bool {
-    left.device == right.device
-}
-
 struct HandleEntry {
     /// `None` for entries macOS cannot open without following or blocking
     /// (links, FIFOs, sockets); they are queried by name in the parent.
@@ -39,6 +24,9 @@ struct HandleEntry {
     ancestors: Vec<NodeIdentity>,
     /// `fd` is open for reading and writing.
     writable: bool,
+    /// This entry is a selected root: opening its name may enter a mount
+    /// point from its containing directory.
+    cross_mount: bool,
 }
 
 #[derive(Default)]
@@ -99,8 +87,13 @@ impl HandleTable {
         let parent = entry.parent_id.ok_or_else(|| {
             ShredError::ValidationFailed("entry has no containing directory".to_string())
         })?;
-        let fd = open_at(self.directory(parent)?, &entry.name, flags)
-            .map_err(|error| io_error("open verified entry", error))?;
+        let fd = open_at(
+            self.directory(parent)?,
+            &entry.name,
+            flags,
+            entry.cross_mount,
+        )
+        .map_err(|error| io_error("open verified entry", error))?;
         let stat = rustix::fs::fstat(&fd).map_err(|error| io_error("inspect entry", error))?;
         verify_identity(&stat, entry.identity, "shred handle identity changed")?;
         if let Some(entry) = self.entries.get_mut(&id) {
@@ -178,6 +171,30 @@ impl UnixSecureTreeIo {
         table.entries.remove(&node.id());
         Ok(Removal::Confirmed)
     }
+
+    fn inspect_entry(
+        &self,
+        parent: &DirHandle,
+        name: &OsStr,
+        cross_mount: bool,
+    ) -> Result<NodeHandle, ShredError> {
+        validate_component(name)?;
+        let mut table = self.lock_table()?;
+        let (fd, stat) = inspect_at(table.directory(parent.id())?, name, cross_mount)?;
+        let id = Self::insert_entry(
+            &mut table,
+            HandleEntry {
+                fd,
+                identity: identity_from_stat(&stat),
+                name: name.to_os_string(),
+                parent_id: Some(parent.id()),
+                ancestors: Vec::new(),
+                writable: false,
+                cross_mount,
+            },
+        )?;
+        Ok(NodeHandle::new(id))
+    }
 }
 
 impl SecureTreeIo for UnixSecureTreeIo {
@@ -190,30 +207,26 @@ impl SecureTreeIo for UnixSecureTreeIo {
             .map_err(|error| io_error("inspect filesystem root", error))?;
         let mut ancestors = vec![identity_from_stat(&stat)];
         for component in normal_components(path) {
-            let fd = open_at(&current, &component, OFlags::RDONLY | OFlags::DIRECTORY).map_err(
-                |error| {
-                    let link = rustix::fs::statat(&current, &component, AtFlags::SYMLINK_NOFOLLOW)
-                        .is_ok_and(|stat| {
-                            FileType::from_raw_mode(stat.st_mode) == FileType::Symlink
-                        });
-                    if link {
-                        ShredError::refused(
-                            FailureReason::Link,
-                            "symlink root is not a safe execution target",
-                        )
-                    } else {
-                        io_error("open root component", error)
-                    }
-                },
-            )?;
+            let fd = open_at(
+                &current,
+                &component,
+                OFlags::RDONLY | OFlags::DIRECTORY,
+                true,
+            )
+            .map_err(|error| {
+                let link = rustix::fs::statat(&current, &component, AtFlags::SYMLINK_NOFOLLOW)
+                    .is_ok_and(|stat| FileType::from_raw_mode(stat.st_mode) == FileType::Symlink);
+                if link {
+                    ShredError::refused(
+                        FailureReason::Link,
+                        "symlink root is not a safe execution target",
+                    )
+                } else {
+                    io_error("open root component", error)
+                }
+            })?;
             let opened = rustix::fs::fstat(&fd)
                 .map_err(|error| io_error("inspect root component", error))?;
-            if !same_volume(volume_from_stat(&opened), volume_from_stat(&stat)) {
-                return Err(ShredError::refused(
-                    FailureReason::OtherMount,
-                    "mount crossing detected while opening root",
-                ));
-            }
             current = fd;
             stat = opened;
             ancestors.push(identity_from_stat(&stat));
@@ -229,6 +242,7 @@ impl SecureTreeIo for UnixSecureTreeIo {
                 parent_id: None,
                 ancestors,
                 writable: false,
+                cross_mount: false,
             },
         )?;
         Ok(DirHandle::new(id))
@@ -291,21 +305,11 @@ impl SecureTreeIo for UnixSecureTreeIo {
     }
 
     fn inspect(&self, parent: &DirHandle, name: &OsStr) -> Result<NodeHandle, ShredError> {
-        validate_component(name)?;
-        let mut table = self.lock_table()?;
-        let (fd, stat) = inspect_at(table.directory(parent.id())?, name)?;
-        let id = Self::insert_entry(
-            &mut table,
-            HandleEntry {
-                fd,
-                identity: identity_from_stat(&stat),
-                name: name.to_os_string(),
-                parent_id: Some(parent.id()),
-                ancestors: Vec::new(),
-                writable: false,
-            },
-        )?;
-        Ok(NodeHandle::new(id))
+        self.inspect_entry(parent, name, false)
+    }
+
+    fn inspect_root(&self, parent: &DirHandle, name: &OsStr) -> Result<NodeHandle, ShredError> {
+        self.inspect_entry(parent, name, true)
     }
 
     fn open_directory(&self, node: &NodeHandle) -> Result<DirHandle, ShredError> {
@@ -495,33 +499,47 @@ fn open_root_directory() -> Result<OwnedFd, ShredError> {
     .map_err(|error| io_error("open filesystem root", error))
 }
 
-/// Open one name in a verified directory without following links or crossing
-/// mounts.
-fn open_at<Fd: AsFd>(parent: Fd, name: &OsStr, flags: OFlags) -> Result<OwnedFd, Errno> {
+/// Open one name in a verified directory without following links. A mount
+/// point is entered only when `cross_mount` is true: the walk to a selected
+/// root crosses mounts, while an entry inside the selection never does.
+fn open_at<Fd: AsFd>(
+    parent: Fd,
+    name: &OsStr,
+    flags: OFlags,
+    cross_mount: bool,
+) -> Result<OwnedFd, Errno> {
     let flags = flags | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     #[cfg(target_os = "linux")]
     {
-        let resolve = rustix::fs::ResolveFlags::BENEATH
+        let mut resolve = rustix::fs::ResolveFlags::BENEATH
             | rustix::fs::ResolveFlags::NO_MAGICLINKS
-            | rustix::fs::ResolveFlags::NO_SYMLINKS
-            | rustix::fs::ResolveFlags::NO_XDEV;
+            | rustix::fs::ResolveFlags::NO_SYMLINKS;
+        if !cross_mount {
+            resolve |= rustix::fs::ResolveFlags::NO_XDEV;
+        }
         match rustix::fs::openat2(&parent, name, flags, Mode::empty(), resolve) {
             Err(Errno::NOSYS | Errno::INVAL) => {}
             result => return result,
         }
     }
-    // Without openat2 there is no kernel-side crossing check here. The walk's
-    // own device comparison still refuses another device, and a listed mount
-    // point is refused as a child whatever the setting; a same-device bind
-    // mount created after detection is not seen.
+    #[cfg(not(target_os = "linux"))]
+    let _ = cross_mount;
+    // Without openat2 there is no kernel-side crossing check here. The plan
+    // refuses a child whose volume differs from its directory's, and a listed
+    // mount point is refused as a child whatever the setting; a same-device
+    // bind mount created after detection is not seen.
     rustix::fs::openat(&parent, name, flags, Mode::empty())
 }
 
 /// A descriptor and metadata of one entry, without write access.
 #[cfg(target_os = "linux")]
-fn inspect_at(parent: &OwnedFd, name: &OsStr) -> Result<(Option<OwnedFd>, Stat), ShredError> {
+fn inspect_at(
+    parent: &OwnedFd,
+    name: &OsStr,
+    cross_mount: bool,
+) -> Result<(Option<OwnedFd>, Stat), ShredError> {
     // O_PATH opens links and FIFOs too, without following or blocking.
-    let fd = open_at(parent, name, OFlags::PATH)
+    let fd = open_at(parent, name, OFlags::PATH, cross_mount)
         .map_err(|error| io_error("open child component", error))?;
     let stat = rustix::fs::fstat(&fd).map_err(|error| io_error("inspect child", error))?;
     Ok((Some(fd), stat))
@@ -529,7 +547,11 @@ fn inspect_at(parent: &OwnedFd, name: &OsStr) -> Result<(Option<OwnedFd>, Stat),
 
 /// A descriptor and metadata of one entry, without write access.
 #[cfg(not(target_os = "linux"))]
-fn inspect_at(parent: &OwnedFd, name: &OsStr) -> Result<(Option<OwnedFd>, Stat), ShredError> {
+fn inspect_at(
+    parent: &OwnedFd,
+    name: &OsStr,
+    cross_mount: bool,
+) -> Result<(Option<OwnedFd>, Stat), ShredError> {
     let stat = rustix::fs::statat(parent, name, AtFlags::SYMLINK_NOFOLLOW)
         .map_err(|error| io_error("inspect child", error))?;
     let flags = match FileType::from_raw_mode(stat.st_mode) {
@@ -538,8 +560,8 @@ fn inspect_at(parent: &OwnedFd, name: &OsStr) -> Result<(Option<OwnedFd>, Stat),
         FileType::Directory => OFlags::RDONLY | OFlags::DIRECTORY,
         _ => return Ok((None, stat)),
     };
-    let fd =
-        open_at(parent, name, flags).map_err(|error| io_error("open child component", error))?;
+    let fd = open_at(parent, name, flags, cross_mount)
+        .map_err(|error| io_error("open child component", error))?;
     let opened = rustix::fs::fstat(&fd).map_err(|error| io_error("inspect child", error))?;
     verify_identity(
         &opened,
@@ -693,11 +715,6 @@ fn identity_from_stat(stat: &rustix::fs::Stat) -> NodeIdentity {
     NodeIdentity::new(stat.st_ino as u128, stat.st_dev as u64, kind)
 }
 
-#[cfg_attr(target_os = "linux", allow(clippy::unnecessary_cast))]
-fn volume_from_stat(stat: &rustix::fs::Stat) -> VolumeIdentity {
-    VolumeIdentity::new(stat.st_dev as u64)
-}
-
 fn ensure_local_volume(path: &Path) -> Result<(), ShredError> {
     #[cfg(target_os = "linux")]
     {
@@ -832,15 +849,6 @@ mod tests {
             io.identity(&child).expect("replacement identity").kind(),
             NodeKind::Link
         );
-    }
-
-    #[test]
-    fn detects_mount_crossing_through_the_volume_policy_seam() {
-        let same_volume = super::VolumeIdentity::new(7);
-        let different_volume = super::VolumeIdentity::new(8);
-
-        assert!(super::same_volume(same_volume, same_volume));
-        assert!(!super::same_volume(same_volume, different_volume));
     }
 
     #[cfg(feature = "disposable-tests")]
@@ -1115,11 +1123,91 @@ mod tests {
         let root = io.open_dir_nofollow(&root_path).expect("open root");
         let error = io
             .inspect(&root, OsStr::new("bound"))
-            .expect_err("a same-device bind mount must not be crossed");
+            .expect_err("a same-device bind mount must not be crossed as a child");
         assert_eq!(
             error.failure_reason(),
             crate::shredder::types::FailureReason::OtherMount
         );
+        let selected = io
+            .inspect_root(&root, OsStr::new("bound"))
+            .expect("a selected root may enter a bind mount");
+        io.open_directory(&selected)
+            .expect("a selected root reopens across a bind mount");
+    }
+
+    #[cfg(all(feature = "disposable-tests", target_os = "linux"))]
+    #[test]
+    fn a_root_may_cross_a_mount_while_a_child_never_does() {
+        use std::process::Command;
+
+        let fixture = fixture_dir();
+        let image = fixture.path().join("ext4.img");
+        std::fs::File::create(&image)
+            .and_then(|file| file.set_len(64 << 20))
+            .expect("create image");
+        let status = Command::new("mkfs.ext4")
+            .args(["-q", "-F"])
+            .arg(&image)
+            .status()
+            .expect("run mkfs.ext4");
+        assert!(status.success(), "mkfs.ext4 must create the fixture");
+
+        let mount_point = fixture.path().join("mounted");
+        fs::create_dir(&mount_point).expect("mount point");
+        sudo(&[
+            OsStr::new("mount"),
+            OsStr::new("-o"),
+            OsStr::new("loop"),
+            image.as_os_str(),
+            mount_point.as_os_str(),
+        ]);
+        struct Unmount(PathBuf);
+        impl Drop for Unmount {
+            fn drop(&mut self) {
+                let _ = Command::new("sudo")
+                    .args(["-n", "umount"])
+                    .arg(&self.0)
+                    .status();
+            }
+        }
+        let _unmount = Unmount(mount_point.clone());
+        let inner = mount_point.join("inner");
+        sudo(&[OsStr::new("mkdir"), inner.as_os_str()]);
+
+        let io = UnixSecureTreeIo::new();
+        // A child inside the selection may not enter the mount.
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open fixture");
+        let error = io
+            .inspect(&parent, OsStr::new("mounted"))
+            .expect_err("a mount point inside the selection is not crossed");
+        assert_eq!(
+            error.failure_reason(),
+            crate::shredder::types::FailureReason::OtherMount
+        );
+        // The way to a selected root may cross it.
+        let containing = io
+            .open_dir_nofollow(&inner)
+            .expect("the way to a root crosses the mount");
+        let ancestors = io.ancestors(&containing).expect("ancestors");
+        assert!(ancestors
+            .windows(2)
+            .any(|pair| pair[0].mount_id() != pair[1].mount_id()));
+        // The selected root itself may be the mount point.
+        let root = io
+            .inspect_root(&parent, OsStr::new("mounted"))
+            .expect("a selected root may be a mount root");
+        let identity = io.identity(&root).expect("root identity");
+        assert_eq!(
+            ancestors.last().expect("last ancestor").mount_id(),
+            identity.mount_id()
+        );
+        let opened = io
+            .open_directory(&root)
+            .expect("a selected root reopens across the mount");
+        let names = io.enumerate(&opened).expect("list the selected root");
+        assert!(names
+            .iter()
+            .any(|name| name.as_os_str() == OsStr::new("inner")));
     }
 
     #[cfg(target_os = "linux")]

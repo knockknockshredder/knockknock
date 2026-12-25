@@ -694,7 +694,7 @@ pub fn check_target(
         .map(|identity| (identity.mount_id(), identity.id()))
         .collect();
     let place = at.enter(&ancestors)?;
-    let node = io.inspect(&dir, name).map_err(reason)?;
+    let node = io.inspect_root(&dir, name).map_err(reason)?;
     let identity = io.identity(&node).map_err(reason)?;
     let parent_mount = ancestors.last().map(|&(mount_id, _)| mount_id);
     let mount_crossing = parent_mount != Some(identity.mount_id());

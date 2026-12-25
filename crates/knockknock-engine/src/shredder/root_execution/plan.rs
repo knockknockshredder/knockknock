@@ -674,7 +674,7 @@ impl Run<'_> {
             return RootOutcome::not_walked();
         }
 
-        let node = match self.io.inspect(&parent, name) {
+        let node = match self.io.inspect_root(&parent, name) {
             Ok(node) => node,
             Err(error) => {
                 self.fail_root(tally, request, &error);
@@ -1215,8 +1215,8 @@ fn validate_root_path(path: &Path, protection: &Protection) -> Result<(), ShredE
     if crate::shredder::validation::is_network_drive(path) {
         return Err(ShredError::NetworkDrive(path.to_path_buf()));
     }
-    // By name, before anything is opened: the walk refuses a mount crossing
-    // before it could say what lies behind it.
+    // By name, before anything is opened: the same rules also run on the
+    // opened handles in the execution path.
     protection
         .locations
         .check_requested(path, protection.protect_system_files)

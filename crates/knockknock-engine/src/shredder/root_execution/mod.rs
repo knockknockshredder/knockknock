@@ -51,6 +51,15 @@ pub(crate) trait SecureTreeIo: Send + Sync {
         parent: &DirHandle,
         name: &std::ffi::OsStr,
     ) -> Result<NodeHandle, crate::shredder::ShredError>;
+    /// Open a selected entry to identify it. Unlike a child met inside the
+    /// selection, it may enter a mount point from its containing directory.
+    fn inspect_root(
+        &self,
+        parent: &DirHandle,
+        name: &std::ffi::OsStr,
+    ) -> Result<NodeHandle, crate::shredder::ShredError> {
+        self.inspect(parent, name)
+    }
     /// Give an inspected directory the access that listing and removing it
     /// needs, on the same verified object.
     fn open_directory(&self, node: &NodeHandle) -> Result<DirHandle, crate::shredder::ShredError>;

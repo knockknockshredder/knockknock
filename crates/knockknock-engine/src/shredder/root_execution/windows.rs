@@ -213,12 +213,6 @@ impl WindowsSecureTreeIo {
                     "root path component is not a directory".to_string(),
                 ));
             }
-            if opened.identity.mount_id() != volume_identity.mount_id() {
-                return Err(ShredError::refused(
-                    FailureReason::OtherMount,
-                    "volume crossing detected while opening root",
-                ));
-            }
             current = opened.handle;
             identity = opened.identity;
             ancestors.push(identity);
