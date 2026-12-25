@@ -1271,23 +1271,45 @@ fn parse_mountinfo(table: &[u8]) -> Option<Vec<Mount>> {
         .collect()
 }
 
+/// Read a list whose length the system only counts in advance. A list that
+/// fills all its room may have been cut off, so the room holds one entry more
+/// than counted and a full list is read again.
+#[cfg(any(target_os = "macos", test))]
+fn whole_list<T>(
+    mut count: impl FnMut() -> io::Result<usize>,
+    mut read: impl FnMut(usize) -> io::Result<Vec<T>>,
+) -> io::Result<Vec<T>> {
+    loop {
+        let room = count()? + 1;
+        let list = read(room)?;
+        if list.len() < room {
+            return Ok(list);
+        }
+    }
+}
+
 #[cfg(target_os = "macos")]
 fn mount_points() -> io::Result<Vec<(PathBuf, bool)>> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
 
-    // SAFETY: a null buffer asks only for the number of filesystems.
-    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-    let count = usize::try_from(count).map_err(|_| io::Error::last_os_error())?;
-    let mut list = Vec::<libc::statfs>::with_capacity(count);
-    let size = libc::c_int::try_from(count * std::mem::size_of::<libc::statfs>())
-        .map_err(io::Error::other)?;
-    // SAFETY: `list` has room for `size` bytes.
-    let filled = unsafe { libc::getfsstat(list.as_mut_ptr(), size, libc::MNT_NOWAIT) };
-    let filled = usize::try_from(filled).map_err(|_| io::Error::last_os_error())?;
-    // SAFETY: the call initialized `filled` records, within the capacity.
-    unsafe { list.set_len(filled.min(count)) };
-    Ok(list
+    let count = || {
+        // SAFETY: a null buffer asks only for the number of filesystems.
+        let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
+        usize::try_from(count).map_err(|_| io::Error::last_os_error())
+    };
+    let read = |room: usize| {
+        let mut list = Vec::<libc::statfs>::with_capacity(room);
+        let size = libc::c_int::try_from(room * std::mem::size_of::<libc::statfs>())
+            .map_err(io::Error::other)?;
+        // SAFETY: `list` has room for `size` bytes.
+        let filled = unsafe { libc::getfsstat(list.as_mut_ptr(), size, libc::MNT_NOWAIT) };
+        let filled = usize::try_from(filled).map_err(|_| io::Error::last_os_error())?;
+        // SAFETY: the call initialized `filled` records, within the capacity.
+        unsafe { list.set_len(filled.min(room)) };
+        Ok(list)
+    };
+    Ok(whole_list(count, read)?
         .iter()
         .map(|entry| {
             // SAFETY: the system NUL-terminates `f_mntonname`.
@@ -2091,6 +2113,21 @@ mod tests {
         assert_eq!(classify_target(&closed.join("account"), &at), SYSTEM);
         // Any other failure still refuses.
         assert!(detect(root.join("file").join("account")).is_err());
+    }
+
+    #[test]
+    fn a_mount_added_between_the_two_calls_is_not_cut_off() {
+        let mounted = std::cell::Cell::new(2);
+        let list = whole_list(
+            || Ok(mounted.get()),
+            |room| {
+                // A third filesystem appears after the first count.
+                mounted.set(3);
+                Ok((0..3).take(room).collect())
+            },
+        )
+        .expect("read the list");
+        assert_eq!(list, [0, 1, 2]);
     }
 
     fn mount(device: &str, root: &str, point: &str) -> Mount {
