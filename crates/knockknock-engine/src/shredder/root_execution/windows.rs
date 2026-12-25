@@ -20,11 +20,12 @@ use windows_sys::Win32::Foundation::{
     DuplicateHandle, DUPLICATE_SAME_ACCESS, HANDLE, INVALID_HANDLE_VALUE,
 };
 use windows_sys::Win32::Storage::FileSystem::{
-    FileAttributeTagInfo, FileDispositionInfo, FileDispositionInfoEx, FlushFileBuffers,
-    GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
+    FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
+    FlushFileBuffers, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT,
-    FILE_ATTRIBUTE_TAG_INFO, FILE_DISPOSITION_INFO, FILE_INFO_BY_HANDLE_CLASS,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
+    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
+    FILE_INFO_BY_HANDLE_CLASS,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -87,6 +88,9 @@ struct HandleEntry {
     /// For a directory opened by path, every directory passed on the way.
     ancestors: Vec<NodeIdentity>,
     level: HandleLevel,
+    /// The read-only attribute was cleared and must be put back if the entry
+    /// stays.
+    read_only_cleared: bool,
 }
 
 #[derive(Default)]
@@ -229,6 +233,7 @@ impl WindowsSecureTreeIo {
                 parent_id: None,
                 ancestors,
                 level: HandleLevel::List,
+                read_only_cleared: false,
             },
         )?;
         Ok(DirHandle::new(id))
@@ -294,6 +299,8 @@ struct OpenedComponent {
 enum OpenRole {
     /// Identity and attribute queries only.
     Inspect,
+    /// Read and change file attributes only, without write data or DELETE.
+    Attributes,
     /// Intermediate path component: traversal/read only, never DELETE.
     Traverse,
     /// Directory that hosts the no-replace rename of a root (its containing
@@ -317,7 +324,9 @@ enum OpenRole {
 fn access_without_delete_child(role: OpenRole) -> Option<u32> {
     match role {
         OpenRole::RenameParent | OpenRole::List => Some(access(role) & !FILE_DELETE_CHILD),
-        OpenRole::Inspect | OpenRole::Traverse | OpenRole::Destructive => None,
+        OpenRole::Inspect | OpenRole::Traverse | OpenRole::Attributes | OpenRole::Destructive => {
+            None
+        }
     }
 }
 
@@ -328,6 +337,7 @@ fn access(role: OpenRole) -> u32 {
         OpenRole::Inspect => FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         OpenRole::Traverse => FILE_READ_DATA | FILE_READ_ATTRIBUTES | SYNCHRONIZE,
         OpenRole::RenameParent | OpenRole::List => list_and_rename,
+        OpenRole::Attributes => FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES | SYNCHRONIZE,
         OpenRole::Destructive => {
             FILE_READ_DATA
                 | FILE_READ_ATTRIBUTES
@@ -383,6 +393,7 @@ impl SecureTreeIo for WindowsSecureTreeIo {
                 parent_id: Some(parent.id()),
                 ancestors: Vec::new(),
                 level: HandleLevel::Inspect,
+                read_only_cleared: false,
             },
         )?;
         Ok(NodeHandle::new(id))
@@ -407,6 +418,64 @@ impl SecureTreeIo for WindowsSecureTreeIo {
     /// Delete and write access are requested by `open_regular_for_shred`, so a
     /// file that cannot be removed fails there, before anything is written.
     fn check_removable(&self, _parent: &DirHandle, _node: &NodeHandle) -> Result<(), ShredError> {
+        Ok(())
+    }
+
+    fn clear_read_only(&self, node: &NodeHandle) -> Result<bool, ShredError> {
+        let mut table = self.lock_table()?;
+        let entry = table.verified(node.id())?;
+        let attributes = query_attributes(entry.handle.as_raw_handle())?;
+        if attributes & FILE_ATTRIBUTE_READONLY == 0 {
+            return Ok(false);
+        }
+        let parent_id = entry.parent_id.ok_or_else(|| {
+            ShredError::ValidationFailed("secure Windows handle has no parent".to_string())
+        })?;
+        let opened = open_relative(
+            table.directory(parent_id)?.handle.as_raw_handle(),
+            &entry.name,
+            OpenRole::Attributes,
+        )?;
+        if opened.identity != entry.identity {
+            return Err(ShredError::refused(
+                FailureReason::Changed,
+                "object changed before its read-only attribute was cleared",
+            ));
+        }
+        set_read_only(opened.handle.as_raw_handle(), attributes, false)?;
+        drop(opened);
+        if let Some(entry) = table.entries.get_mut(&node.id()) {
+            entry.read_only_cleared = true;
+        }
+        Ok(true)
+    }
+
+    fn restore_read_only(&self, node: &NodeHandle) -> Result<(), ShredError> {
+        let mut table = self.lock_table()?;
+        if !table.entry(node.id())?.read_only_cleared {
+            return Ok(());
+        }
+        let entry = table.verified(node.id())?;
+        let parent_id = entry.parent_id.ok_or_else(|| {
+            ShredError::ValidationFailed("secure Windows handle has no parent".to_string())
+        })?;
+        let opened = open_relative(
+            table.directory(parent_id)?.handle.as_raw_handle(),
+            &entry.name,
+            OpenRole::Attributes,
+        )?;
+        if opened.identity != entry.identity {
+            return Err(ShredError::refused(
+                FailureReason::Changed,
+                "object changed before its read-only attribute was restored",
+            ));
+        }
+        let attributes = query_attributes(opened.handle.as_raw_handle())?;
+        set_read_only(opened.handle.as_raw_handle(), attributes, true)?;
+        drop(opened);
+        if let Some(entry) = table.entries.get_mut(&node.id()) {
+            entry.read_only_cleared = false;
+        }
         Ok(())
     }
 
@@ -926,6 +995,63 @@ fn set_delete_disposition(handle: &OwnedHandle) -> Result<bool, ShredError> {
         ));
     }
     Ok(false)
+}
+
+/// File attributes of an open handle, including the read-only attribute.
+fn query_attributes(handle: RawHandle) -> Result<u32, ShredError> {
+    let mut info = MaybeUninit::<FILE_BASIC_INFO>::zeroed();
+    // SAFETY: `info` is writable for its size and `handle` is open for
+    // attribute queries.
+    if unsafe {
+        GetFileInformationByHandleEx(
+            handle as HANDLE,
+            FileBasicInfo,
+            info.as_mut_ptr().cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io_error(
+            "query file attributes",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    // SAFETY: the call succeeded and initialized the structure.
+    Ok(unsafe { info.assume_init() }.FileAttributes)
+}
+
+/// Set or clear FILE_ATTRIBUTE_READONLY on a handle opened for writing
+/// attributes. Zero times leave the recorded times unchanged.
+fn set_read_only(handle: RawHandle, attributes: u32, read_only: bool) -> Result<(), ShredError> {
+    let file_attributes = if read_only {
+        attributes | FILE_ATTRIBUTE_READONLY
+    } else {
+        attributes & !FILE_ATTRIBUTE_READONLY
+    };
+    let info = FILE_BASIC_INFO {
+        CreationTime: 0,
+        LastAccessTime: 0,
+        LastWriteTime: 0,
+        ChangeTime: 0,
+        FileAttributes: file_attributes,
+    };
+    // SAFETY: `info` is valid for the call and the handle has
+    // FILE_WRITE_ATTRIBUTES.
+    if unsafe {
+        SetFileInformationByHandle(
+            handle as HANDLE,
+            FileBasicInfo,
+            (&info as *const FILE_BASIC_INFO).cast(),
+            size_of::<FILE_BASIC_INFO>() as u32,
+        )
+    } == 0
+    {
+        return Err(io_error(
+            "change read-only attribute",
+            std::io::Error::last_os_error(),
+        ));
+    }
+    Ok(())
 }
 
 fn filesystem_name(handle: RawHandle) -> Result<String, ShredError> {
@@ -1450,9 +1576,18 @@ mod tests {
             assert_eq!(retry, access(role) & !FILE_DELETE_CHILD);
             assert_ne!(retry & FILE_ADD_FILE, 0);
         }
-        for role in [OpenRole::Inspect, OpenRole::Traverse, OpenRole::Destructive] {
+        for role in [
+            OpenRole::Inspect,
+            OpenRole::Attributes,
+            OpenRole::Traverse,
+            OpenRole::Destructive,
+        ] {
             assert!(access_without_delete_child(role).is_none());
         }
+        let attributes = access(OpenRole::Attributes);
+        assert_ne!(attributes & FILE_READ_ATTRIBUTES, 0);
+        assert_ne!(attributes & FILE_WRITE_ATTRIBUTES, 0);
+        assert_eq!(attributes & (FILE_WRITE_DATA | DELETE), 0);
         assert_ne!(access(OpenRole::Destructive) & DELETE, 0);
     }
 
@@ -1566,6 +1701,38 @@ mod tests {
         assert_eq!(content, b"overwritten-data");
         assert!(!folder.join("renamed.txt").exists());
         assert!(file_path.exists(), "the target keeps its name");
+    }
+
+    /// A read-only file whose write-attributes access is denied is refused
+    /// and stays unchanged.
+    #[test]
+    #[allow(clippy::permissions_set_readonly_false)]
+    fn denied_write_attributes_refuses_read_only_clearing_untouched() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let path = directory.path().join("locked.txt");
+        std::fs::write(&path, b"keep").expect("target file");
+        let mut permissions = std::fs::metadata(&path).expect("metadata").permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&path, permissions.clone()).expect("set read-only");
+        let denied = DeniedAcl::deny(&path, "(WA)");
+        let folder_path = canonical_folder(directory.path());
+        let io = WindowsSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(&folder_path).expect("open parent");
+        let node = io
+            .inspect(&parent, std::ffi::OsStr::new("locked.txt"))
+            .expect("inspect target");
+        let error = io
+            .clear_read_only(&node)
+            .expect_err("denied write attributes must refuse");
+        let kept = std::fs::metadata(&path).expect("metadata");
+        let content = std::fs::read(&path).expect("content");
+        drop(denied);
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&path, permissions).expect("restore fixture");
+
+        assert_eq!(error.failure_reason(), FailureReason::PermissionDenied);
+        assert!(kept.permissions().readonly(), "read-only attribute stays");
+        assert_eq!(content, b"keep");
     }
 
     /// Holds `path` open like the shell does: a share mode that excludes

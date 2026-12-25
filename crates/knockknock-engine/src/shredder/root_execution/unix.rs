@@ -27,6 +27,9 @@ struct HandleEntry {
     /// This entry is a selected root: opening its name may enter a mount
     /// point from its containing directory.
     cross_mount: bool,
+    /// The mode before a read-only entry owned by this user was made
+    /// writable, put back if the entry stays.
+    read_only_restore: Option<Mode>,
 }
 
 #[derive(Default)]
@@ -197,6 +200,7 @@ impl UnixSecureTreeIo {
                 ancestors: Vec::new(),
                 writable: false,
                 cross_mount,
+                read_only_restore: None,
             },
         )?;
         Ok(NodeHandle::new(id))
@@ -251,6 +255,7 @@ impl SecureTreeIo for UnixSecureTreeIo {
                 ancestors,
                 writable: false,
                 cross_mount: false,
+                read_only_restore: None,
             },
         )?;
         Ok(DirHandle::new(id))
@@ -377,6 +382,51 @@ impl SecureTreeIo for UnixSecureTreeIo {
                 FailureReason::PermissionDenied,
                 "the file or its directory is immutable or append-only",
             ));
+        }
+        Ok(())
+    }
+
+    fn clear_read_only(&self, node: &NodeHandle) -> Result<bool, ShredError> {
+        let mut table = self.lock_table()?;
+        let stat = table.stat(node.id())?;
+        let mode = Mode::from_raw_mode(stat.st_mode);
+        if mode.contains(Mode::WUSR) {
+            return Ok(false);
+        }
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        let user = unsafe { libc::geteuid() };
+        if stat.st_uid != user {
+            return Err(ShredError::refused(
+                FailureReason::PermissionDenied,
+                "the read-only entry is owned by another user",
+            ));
+        }
+        let flags = match table.entry(node.id())?.identity.kind() {
+            NodeKind::RegularFile => OFlags::RDONLY | OFlags::NONBLOCK,
+            NodeKind::Directory => OFlags::RDONLY | OFlags::DIRECTORY,
+            _ => return Ok(false),
+        };
+        // An O_PATH descriptor cannot change permissions; reopen the same
+        // verified object for reading and make it writable there.
+        table.reopen(node.id(), flags)?;
+        let fd = table.fd(node.id())?;
+        rustix::fs::fchmod(fd, mode | Mode::WUSR)
+            .map_err(|error| io_error("make read-only entry writable", error))?;
+        if let Some(entry) = table.entries.get_mut(&node.id()) {
+            entry.read_only_restore = Some(mode);
+        }
+        Ok(true)
+    }
+
+    fn restore_read_only(&self, node: &NodeHandle) -> Result<(), ShredError> {
+        let mut table = self.lock_table()?;
+        let Some(mode) = table.entry(node.id())?.read_only_restore else {
+            return Ok(());
+        };
+        let fd = table.fd(node.id())?;
+        rustix::fs::fchmod(fd, mode).map_err(|error| io_error("restore read-only entry", error))?;
+        if let Some(entry) = table.entries.get_mut(&node.id()) {
+            entry.read_only_restore = None;
         }
         Ok(())
     }
@@ -1095,6 +1145,139 @@ mod tests {
             crate::shredder::types::FailureReason::PermissionDenied
         );
         assert_eq!(fs::read(&file).expect("file remains"), b"keep");
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn clear_read_only_round_trips_an_owned_file_and_folder() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = fixture_dir();
+        let file = fixture.path().join("locked.txt");
+        fs::write(&file, b"content").expect("write file");
+        fs::set_permissions(&file, fs::Permissions::from_mode(0o444)).expect("file mode");
+        let dir = fixture.path().join("locked-dir");
+        fs::create_dir(&dir).expect("directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("dir mode");
+
+        let io = UnixSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open fixture");
+        for (name, original) in [("locked.txt", 0o444), ("locked-dir", 0o555)] {
+            let path = fixture.path().join(name);
+            let node = io.inspect(&parent, OsStr::new(name)).expect("inspect");
+            assert!(io.clear_read_only(&node).expect("clear read-only"));
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, original | 0o200, "{name} gained owner write");
+            assert!(
+                !io.clear_read_only(&node).expect("already writable"),
+                "{name} is not cleared twice"
+            );
+            io.restore_read_only(&node).expect("restore read-only");
+            let mode = fs::metadata(&path).expect("metadata").permissions().mode() & 0o777;
+            assert_eq!(mode, original, "{name} restored");
+        }
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn a_read_only_file_owned_by_another_user_is_refused_untouched() {
+        use std::os::unix::fs::{MetadataExt, PermissionsExt};
+
+        // SAFETY: geteuid takes no arguments and cannot fail.
+        if unsafe { libc::geteuid() } == 0 {
+            return;
+        }
+        let fixture = fixture_dir();
+        let path = fixture.path().join("root-owned");
+        fs::write(&path, b"keep").expect("write file");
+        sudo(&[OsStr::new("chown"), OsStr::new("root"), path.as_os_str()]);
+        sudo(&[OsStr::new("chmod"), OsStr::new("0444"), path.as_os_str()]);
+
+        let io = UnixSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open fixture");
+        let node = io
+            .inspect(&parent, OsStr::new("root-owned"))
+            .expect("inspect");
+        let error = io
+            .clear_read_only(&node)
+            .expect_err("a foreign-owned file must be refused");
+        assert_eq!(
+            error.failure_reason(),
+            crate::shredder::types::FailureReason::PermissionDenied
+        );
+        assert!(
+            error.to_string().contains("another user"),
+            "the refusal names the foreign owner: {error}"
+        );
+        let metadata = fs::metadata(&path).expect("metadata");
+        assert_eq!(metadata.uid(), 0);
+        assert_eq!(
+            metadata.permissions().mode() & 0o777,
+            0o444,
+            "mode must be unchanged"
+        );
+        assert_eq!(fs::read(&path).expect("content stays"), b"keep");
+    }
+
+    #[cfg(feature = "disposable-tests")]
+    #[test]
+    fn an_immutable_read_only_folder_is_refused_untouched() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = fixture_dir();
+        let dir = fixture.path().join("immutable-dir");
+        fs::create_dir(&dir).expect("immutable directory");
+        fs::set_permissions(&dir, fs::Permissions::from_mode(0o555)).expect("read-only dir");
+        #[cfg(target_os = "linux")]
+        sudo(&[OsStr::new("chattr"), OsStr::new("+i"), dir.as_os_str()]);
+        #[cfg(target_os = "macos")]
+        {
+            let status = std::process::Command::new("chflags")
+                .arg("uchg")
+                .arg(&dir)
+                .status()
+                .expect("run chflags");
+            assert!(status.success(), "chflags uchg");
+        }
+        struct Cleanup(PathBuf);
+        impl Drop for Cleanup {
+            fn drop(&mut self) {
+                #[cfg(target_os = "linux")]
+                {
+                    let _ = std::process::Command::new("sudo")
+                        .args(["-n", "chattr", "-i"])
+                        .arg(&self.0)
+                        .status();
+                }
+                #[cfg(target_os = "macos")]
+                {
+                    let _ = std::process::Command::new("chflags")
+                        .arg("nouchg")
+                        .arg(&self.0)
+                        .status();
+                }
+                let _ = fs::set_permissions(&self.0, fs::Permissions::from_mode(0o700));
+            }
+        }
+        let _cleanup = Cleanup(dir.clone());
+
+        let io = UnixSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open fixture");
+        let node = io
+            .inspect(&parent, OsStr::new("immutable-dir"))
+            .expect("inspect");
+        let error = io
+            .clear_read_only(&node)
+            .expect_err("an immutable folder must be refused");
+        assert_eq!(
+            error.failure_reason(),
+            crate::shredder::types::FailureReason::PermissionDenied
+        );
+        assert_eq!(
+            fs::metadata(&dir).expect("metadata").permissions().mode() & 0o777,
+            0o555,
+            "mode must be unchanged"
+        );
     }
 
     #[cfg(all(feature = "disposable-tests", target_os = "linux"))]

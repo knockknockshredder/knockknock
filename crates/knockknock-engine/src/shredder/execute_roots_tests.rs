@@ -200,12 +200,12 @@ fn a_mixed_batch_deletes_everything_deletable_and_lists_the_rest() {
     std::fs::write(&outside, b"keep outside").expect("outside");
     std::fs::hard_link(&outside, root.join("hard-linked")).expect("hard link");
     let read_only = root.join("read-only");
-    std::fs::write(&read_only, b"keep read only").expect("read only");
+    std::fs::write(&read_only, b"delete read only").expect("read only");
     let mut permissions = std::fs::metadata(&read_only)
         .expect("metadata")
         .permissions();
     permissions.set_readonly(true);
-    std::fs::set_permissions(&read_only, permissions.clone()).expect("set read only");
+    std::fs::set_permissions(&read_only, permissions).expect("set read only");
     let blocked = block_removal(&root);
     let other = inner.join("other.txt");
     std::fs::write(&other, b"other root").expect("other root");
@@ -221,92 +221,110 @@ fn a_mixed_batch_deletes_everything_deletable_and_lists_the_rest() {
     let directory = &result.roots[0];
     assert_eq!(directory.status, RootStatus::Failed);
     assert!(!directory.root_removed);
-    assert_eq!(directory.failures.len(), 3, "{:?}", directory.failures);
+    assert_eq!(directory.failures.len(), 2, "{:?}", directory.failures);
     assert_eq!(
         failure_of(directory, &root.join("hard-linked")),
         FailureReason::HardLink
-    );
-    assert_eq!(
-        failure_of(directory, &read_only),
-        FailureReason::PermissionDenied
     );
     assert_eq!(failure_of(directory, &blocked.path), blocked.reason);
     assert_eq!(result.roots[1].failures[0].reason, FailureReason::NotFound);
     assert_deleted(&result.roots[2], 1);
     assert!(!root.join("normal").exists());
-    assert_eq!(
-        std::fs::read(&read_only).expect("read only"),
-        b"keep read only"
+    assert!(
+        !read_only.exists(),
+        "a read-only file owned by the user is cleared and deleted"
     );
     assert_eq!(std::fs::read(&outside).expect("outside"), b"keep outside");
 
     drop(blocked);
-    // Clearing the attribute lets the fixture be removed on Windows.
-    #[allow(clippy::permissions_set_readonly_false)]
-    permissions.set_readonly(false);
-    std::fs::set_permissions(&read_only, permissions).expect("restore permissions");
 }
 
 /// One entry that cannot be removed, kept that way until dropped.
 struct Blocked {
     path: PathBuf,
     reason: FailureReason,
-    #[cfg(unix)]
-    directory: PathBuf,
     #[cfg(windows)]
     _handle: std::fs::File,
 }
 
-/// A directory without write permission: the check before the overwrite must
-/// leave the file's content alone.
+/// A file protected by its immutable flag: the check before the overwrite
+/// must leave the file's content alone.
 #[cfg(unix)]
 fn block_removal(root: &std::path::Path) -> Blocked {
-    use std::os::unix::fs::PermissionsExt;
-
-    let directory = root.join("locked");
-    std::fs::create_dir(&directory).expect("locked directory");
-    let path = directory.join("blocked");
+    let path = root.join("blocked");
     std::fs::write(&path, b"keep blocked").expect("blocked");
-    std::fs::set_permissions(&directory, std::fs::Permissions::from_mode(0o500))
-        .expect("lock directory");
+    #[cfg(target_os = "linux")]
+    {
+        let status = std::process::Command::new("sudo")
+            .args(["-n", "chattr", "+i"])
+            .arg(&path)
+            .status()
+            .expect("run sudo chattr");
+        assert!(status.success(), "chattr +i must protect the fixture");
+    }
+    #[cfg(target_os = "macos")]
+    {
+        let status = std::process::Command::new("chflags")
+            .arg("uchg")
+            .arg(&path)
+            .status()
+            .expect("run chflags");
+        assert!(status.success(), "chflags uchg must protect the fixture");
+    }
     Blocked {
         path,
         reason: FailureReason::PermissionDenied,
-        directory,
     }
 }
 
 #[cfg(unix)]
 impl Drop for Blocked {
     fn drop(&mut self) {
-        use std::os::unix::fs::PermissionsExt;
-
         assert_eq!(
             std::fs::read(&self.path).expect("blocked file stays"),
             b"keep blocked"
         );
-        let _ = std::fs::set_permissions(&self.directory, std::fs::Permissions::from_mode(0o700));
+        #[cfg(target_os = "linux")]
+        {
+            let _ = std::process::Command::new("sudo")
+                .args(["-n", "chattr", "-i"])
+                .arg(&self.path)
+                .status();
+        }
+        #[cfg(target_os = "macos")]
+        {
+            let _ = std::process::Command::new("chflags")
+                .arg("nouchg")
+                .arg(&self.path)
+                .status();
+        }
     }
 }
 
 /// A file another handle holds without sharing delete access.
 #[cfg(windows)]
 fn block_removal(root: &std::path::Path) -> Blocked {
-    use std::os::windows::fs::OpenOptionsExt;
-
     let path = root.join("blocked");
     std::fs::write(&path, b"keep blocked").expect("blocked");
-    let handle = std::fs::OpenOptions::new()
-        .read(true)
-        // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
-        .share_mode(0x1 | 0x2)
-        .open(&path)
-        .expect("hold the file open");
+    let handle = hold_without_sharing_delete(&path);
     Blocked {
         path,
         reason: FailureReason::InUse,
         _handle: handle,
     }
+}
+
+/// Hold a file open without sharing delete access.
+#[cfg(windows)]
+fn hold_without_sharing_delete(path: &std::path::Path) -> std::fs::File {
+    use std::os::windows::fs::OpenOptionsExt;
+
+    std::fs::OpenOptions::new()
+        .read(true)
+        // FILE_SHARE_READ | FILE_SHARE_WRITE, without FILE_SHARE_DELETE.
+        .share_mode(0x1 | 0x2)
+        .open(path)
+        .expect("hold the file open")
 }
 
 /// Links are removed as links and a FIFO cannot hang the run.
@@ -482,5 +500,174 @@ fn the_handle_count_does_not_grow_with_the_file_count() {
     assert!(
         highest < first + 100,
         "handle count grew from {first} to {highest}"
+    );
+}
+
+/// Set or clear the read-only mode or attribute of a fixture entry.
+#[allow(clippy::permissions_set_readonly_false)]
+fn set_read_only(path: &std::path::Path, read_only: bool) {
+    let mut permissions = std::fs::metadata(path).expect("metadata").permissions();
+    permissions.set_readonly(read_only);
+    std::fs::set_permissions(path, permissions).expect("set read-only");
+}
+
+/// Read-only files and folders owned by the user are cleared on their verified
+/// handle and deleted.
+#[test]
+fn read_only_files_and_folders_are_deleted() {
+    let home = temp_home();
+    let inner = home.inner();
+
+    let file_root = inner.join("locked-root.txt");
+    std::fs::write(&file_root, b"locked root data").expect("file root");
+    set_read_only(&file_root, true);
+
+    let dir_root = inner.join("dir-root");
+    let locked_dir = dir_root.join("locked-dir");
+    let locked_file = locked_dir.join("locked-child.txt");
+    std::fs::create_dir_all(&locked_dir).expect("nested dir");
+    std::fs::write(&locked_file, b"locked child data").expect("nested file");
+    set_read_only(&locked_file, true);
+    set_read_only(&locked_dir, true);
+
+    let result = run(ExecuteRootsRequest {
+        roots: vec![
+            root_request("file", &file_root, TargetKind::File),
+            root_request("dir", &dir_root, TargetKind::Directory),
+        ],
+    });
+
+    assert_deleted(&result.roots[0], 1);
+    assert!(!file_root.exists(), "read-only file root must be deleted");
+    assert_deleted(&result.roots[1], 1);
+    assert_eq!(result.roots[1].directories_removed, 2);
+    assert!(
+        !locked_file.exists(),
+        "child of a read-only folder must be deleted"
+    );
+    assert!(!locked_dir.exists(), "read-only folder must be deleted");
+    assert!(!dir_root.exists());
+}
+
+/// A read-only folder that keeps a leftover child puts its mode back.
+#[test]
+fn a_read_only_folder_that_stays_keeps_its_read_only_state() {
+    let home = temp_home();
+    let inner = home.inner();
+    let outside = inner.join("outside.txt");
+    std::fs::write(&outside, b"keep outside").expect("outside");
+    let root = inner.join("root");
+    let locked_dir = root.join("locked-dir");
+    std::fs::create_dir_all(&locked_dir).expect("nested dir");
+    let linked = locked_dir.join("linked");
+    std::fs::hard_link(&outside, &linked).expect("hard link");
+    set_read_only(&locked_dir, true);
+
+    let result = run(ExecuteRootsRequest {
+        roots: vec![root_request("dir", &root, TargetKind::Directory)],
+    });
+
+    assert_eq!(result.roots[0].status, RootStatus::Failed);
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(
+        failure_of(&result.roots[0], &linked),
+        FailureReason::HardLink
+    );
+    assert!(linked.exists());
+    assert!(
+        std::fs::metadata(&locked_dir)
+            .expect("metadata")
+            .permissions()
+            .readonly(),
+        "the kept read-only folder keeps its mode"
+    );
+
+    set_read_only(&locked_dir, false);
+}
+
+/// A read-only file that cannot be removed keeps its read-only attribute.
+#[cfg(windows)]
+#[test]
+fn a_read_only_file_that_cannot_be_removed_keeps_its_read_only_state() {
+    let home = temp_home();
+    let file = home.inner().join("locked.txt");
+    std::fs::write(&file, b"keep locked").expect("locked file");
+    set_read_only(&file, true);
+    let _held = hold_without_sharing_delete(&file);
+
+    let result = run(ExecuteRootsRequest {
+        roots: vec![root_request("file", &file, TargetKind::File)],
+    });
+
+    let root = &result.roots[0];
+    assert_eq!(root.status, RootStatus::Failed);
+    assert!(!root.root_removed);
+    assert_eq!(failure_of(root, &file), FailureReason::InUse);
+    assert_eq!(std::fs::read(&file).expect("file stays"), b"keep locked");
+    assert!(
+        std::fs::metadata(&file)
+            .expect("metadata")
+            .permissions()
+            .readonly(),
+        "the kept read-only file keeps its attribute"
+    );
+    drop(_held);
+    set_read_only(&file, false);
+}
+
+/// A read-only file whose removal fails after the overwrite keeps its mode.
+#[cfg(unix)]
+#[test]
+fn a_read_only_file_whose_removal_fails_keeps_its_mode() {
+    use std::os::unix::fs::PermissionsExt;
+
+    let home = temp_home();
+    let inner = home.inner();
+    let file = inner.join("locked.txt");
+    std::fs::write(&file, b"locked file data").expect("locked file");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).expect("read-only");
+
+    let journal_dir = inner.join("journal-dir");
+    std::fs::create_dir(&journal_dir).expect("journal directory");
+    std::fs::set_permissions(&journal_dir, std::fs::Permissions::from_mode(0o500))
+        .expect("lock journal directory");
+    struct Unlock(PathBuf);
+    impl Drop for Unlock {
+        fn drop(&mut self) {
+            let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
+        }
+    }
+    let _unlock = Unlock(journal_dir.clone());
+    let journal = JournalStore::at(journal_dir.join("journal.json"));
+
+    let result = execute_roots_core(
+        ExecuteRootsRequest {
+            roots: vec![root_request("file", &file, TargetKind::File)],
+        },
+        DeletionPolicy {
+            method: DeletionMethod::Automatic,
+            write_check: WriteCheck::Off,
+        },
+        &Protection {
+            locations: ProtectedLocations::detect().expect("protected locations"),
+            protect_system_files: true,
+        },
+        Arc::new(NoopProgressReporter),
+        &CancellationToken::new(),
+        &journal,
+    );
+
+    assert_eq!(result.roots[0].status, RootStatus::Failed);
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(failure_of(&result.roots[0], &file), FailureReason::Io);
+    assert!(file.exists(), "the file whose removal failed stays");
+    assert_eq!(
+        std::fs::metadata(&file)
+            .expect("metadata")
+            .permissions()
+            .mode()
+            & 0o777,
+        0o444,
+        "the original read-only mode must be restored"
     );
 }

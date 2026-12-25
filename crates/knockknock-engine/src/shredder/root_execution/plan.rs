@@ -837,6 +837,23 @@ impl Run<'_> {
             );
             return Presence::Left;
         }
+        let read_only = match self.io.clear_read_only(&item.node) {
+            Ok(cleared) => cleared,
+            Err(error) => {
+                tally.fail(item.path, &error, false);
+                return Presence::Left;
+            }
+        };
+        let presence = self.directory_contents(item, tally);
+        if presence == Presence::Left && read_only {
+            if let Err(error) = self.io.restore_read_only(&item.node) {
+                tally.fail(item.path, &error, false);
+            }
+        }
+        presence
+    }
+
+    fn directory_contents(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
         let (dir, names) = match self.list(&item.node) {
             Ok(listed) => listed,
             Err(error) => {
@@ -1003,11 +1020,38 @@ impl Run<'_> {
 
     /// Overwrite and remove one file. Every way out reports its outcome.
     fn file(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
-        let result = match self.overwrite(item) {
-            Ok(result) => result,
+        // Shredding one name of a hard-linked file would leave the data
+        // reachable through the others. A failed query fails closed.
+        let count = match self.io.link_count(&item.node) {
+            Ok(count) => count,
             Err(error) => {
                 self.fail_file(tally, item.path, &error, false);
                 return Presence::Left;
+            }
+        };
+        if count > 1 {
+            let error = ShredError::HardLinkBlocked {
+                path: item.path.to_path_buf(),
+                count,
+            };
+            self.fail_file(tally, item.path, &error, false);
+            return Presence::Left;
+        }
+        if let Err(error) = self.io.check_removable(&item.parent, &item.node) {
+            self.fail_file(tally, item.path, &error, false);
+            return Presence::Left;
+        }
+        let read_only = match self.io.clear_read_only(&item.node) {
+            Ok(cleared) => cleared,
+            Err(error) => {
+                self.fail_file(tally, item.path, &error, false);
+                return Presence::Left;
+            }
+        };
+        let result = match self.shred_file(item) {
+            Ok(result) => result,
+            Err(error) => {
+                return self.fail_restored(tally, item, read_only, item.path, error, false);
             }
         };
         tally.bytes_overwritten += result.bytes_shredded;
@@ -1015,8 +1059,7 @@ impl Run<'_> {
             let error = result.issues.into_iter().next().unwrap_or_else(|| {
                 ShredError::refused(FailureReason::Io, "the overwrite did not start")
             });
-            self.fail_file(tally, item.path, &error, false);
-            return Presence::Left;
+            return self.fail_restored(tally, item, read_only, item.path, error, false);
         }
         tally.write_check = tally.write_check.max(Some(result.write_check_status));
 
@@ -1028,14 +1071,19 @@ impl Run<'_> {
                 FailureReason::ProtectedMountRoot,
                 "the selected mount root stays in place",
             );
-            self.fail_file(tally, item.path, &error, overwritten);
-            return Presence::Left;
+            return self.fail_restored(tally, item, read_only, item.path, error, overwritten);
         }
         let removed = match self.remove_file(item) {
             Ok(removed) => removed,
             Err(failure) => {
-                self.fail_file(tally, &failure.path, &failure.error, overwritten);
-                return Presence::Left;
+                return self.fail_restored(
+                    tally,
+                    item,
+                    read_only,
+                    &failure.path,
+                    failure.error,
+                    overwritten,
+                );
             }
         };
         let reason = if !removed.confirmed {
@@ -1063,19 +1111,38 @@ impl Run<'_> {
         removed.presence()
     }
 
-    /// Everything up to and including the overwrite. An error here leaves the
-    /// content untouched.
-    fn overwrite(&self, item: &Item<'_>) -> Result<FileShredResult, ShredError> {
-        // Shredding one name of a hard-linked file would leave the data
-        // reachable through the others. A failed query fails closed.
-        let count = self.io.link_count(&item.node)?;
-        if count > 1 {
-            return Err(ShredError::HardLinkBlocked {
-                path: item.path.to_path_buf(),
-                count,
-            });
+    /// Put a cleared read-only state back when the item stays, then report
+    /// the failure; a restore failure is part of the reported error.
+    fn fail_restored(
+        &self,
+        tally: &mut Tally,
+        item: &Item<'_>,
+        cleared: bool,
+        path: &Path,
+        error: ShredError,
+        overwritten: bool,
+    ) -> Presence {
+        let error = self.restored_error(item, cleared, error);
+        self.fail_file(tally, path, &error, overwritten);
+        Presence::Left
+    }
+
+    fn restored_error(&self, item: &Item<'_>, cleared: bool, error: ShredError) -> ShredError {
+        if !cleared {
+            return error;
         }
-        self.io.check_removable(&item.parent, &item.node)?;
+        match self.io.restore_read_only(&item.node) {
+            Ok(()) => error,
+            Err(restore) => ShredError::refused(
+                error.failure_reason(),
+                format!("{error}; the original read-only state could not be restored: {restore}"),
+            ),
+        }
+    }
+
+    /// Open the verified object for writing and shred its content. An error
+    /// here leaves the content untouched.
+    fn shred_file(&self, item: &Item<'_>) -> Result<FileShredResult, ShredError> {
         let file = self.io.open_regular_for_shred(&item.node)?;
         self.file_shredder.shred_open_file(
             file,

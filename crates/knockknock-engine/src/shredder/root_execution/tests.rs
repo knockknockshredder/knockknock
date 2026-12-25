@@ -55,6 +55,9 @@ struct FakeIo {
     fail_enumerate: HashSet<u64>,
     fail_open: HashSet<u64>,
     blocked_removal: HashSet<u64>,
+    read_only: HashSet<u64>,
+    refuse_read_only: HashSet<u64>,
+    cleared_read_only: Mutex<HashSet<u64>>,
     vanished: HashSet<u64>,
     fail_rename: bool,
     fail_rollback: bool,
@@ -94,6 +97,9 @@ impl FakeIo {
             fail_enumerate: HashSet::new(),
             fail_open: HashSet::new(),
             blocked_removal: HashSet::new(),
+            read_only: HashSet::new(),
+            refuse_read_only: HashSet::new(),
+            cleared_read_only: Mutex::new(HashSet::new()),
             vanished: HashSet::new(),
             fail_rename: false,
             fail_rollback: false,
@@ -203,6 +209,19 @@ impl FakeIo {
         self
     }
 
+    /// An entry that starts read-only for its owner.
+    fn read_only(mut self, handle: u64) -> Self {
+        self.read_only.insert(handle);
+        self
+    }
+
+    /// An entry whose read-only state cannot be changed (foreign owner,
+    /// immutable flag or denied access).
+    fn refuse_read_only(mut self, handle: u64) -> Self {
+        self.refuse_read_only.insert(handle);
+        self
+    }
+
     /// The entry is listed but gone when it is inspected.
     fn vanish(mut self, handle: u64) -> Self {
         self.vanished.insert(handle);
@@ -281,6 +300,12 @@ impl FakeIo {
     fn count(&self, event: &str) -> usize {
         let events = self.events.lock().unwrap();
         events.calls.iter().filter(|call| *call == event).count()
+    }
+
+    /// Whether the entry started read-only and has not been made writable.
+    fn still_read_only(&self, handle: u64) -> bool {
+        self.read_only.contains(&handle)
+            && !self.cleared_read_only.lock().unwrap().contains(&handle)
     }
 
     fn parent_path(&self, handle: u64) -> Option<PathBuf> {
@@ -405,6 +430,26 @@ impl SecureTreeIo for FakeIo {
         Ok(())
     }
 
+    fn clear_read_only(&self, node: &NodeHandle) -> Result<bool, ShredError> {
+        self.record("clear_read_only");
+        if self.refuse_read_only.contains(&node.id()) {
+            return Err(ShredError::refused(
+                FailureReason::PermissionDenied,
+                "injected read-only refusal",
+            ));
+        }
+        if !self.read_only.contains(&node.id()) {
+            return Ok(false);
+        }
+        Ok(self.cleared_read_only.lock().unwrap().insert(node.id()))
+    }
+
+    fn restore_read_only(&self, node: &NodeHandle) -> Result<(), ShredError> {
+        self.record("restore_read_only");
+        self.cleared_read_only.lock().unwrap().remove(&node.id());
+        Ok(())
+    }
+
     fn has_stable_ids(&self, _dir: &DirHandle) -> Result<bool, ShredError> {
         Ok(!self.unstable_ids)
     }
@@ -419,6 +464,12 @@ impl SecureTreeIo for FakeIo {
             return Err(ShredError::refused(
                 FailureReason::PermissionDenied,
                 "injected open failure",
+            ));
+        }
+        if self.still_read_only(node.id()) {
+            return Err(ShredError::refused(
+                FailureReason::PermissionDenied,
+                "the read-only file cannot be opened for writing",
             ));
         }
         if self.get_node(node)?.kind != NodeKind::RegularFile {
@@ -475,6 +526,12 @@ impl SecureTreeIo for FakeIo {
         node: &NodeHandle,
     ) -> Result<Removal, ShredError> {
         self.record("remove_dir");
+        if self.still_read_only(node.id()) {
+            return Err(ShredError::refused(
+                FailureReason::PermissionDenied,
+                "the read-only folder cannot be removed",
+            ));
+        }
         let children = self.get_node(node)?.children.clone();
         let leftovers = children.iter().any(|(_, handle)| {
             !self.vanished.contains(handle) && !self.removed.lock().unwrap().contains(handle)
@@ -3135,4 +3192,189 @@ fn a_kept_file_mount_root_is_never_renamed_or_removed() {
     );
     assert!(!result.roots[0].root_removed);
     assert_eq!(result.roots[0].status, RootStatus::Failed);
+}
+
+#[test]
+fn a_read_only_file_is_cleared_for_the_overwrite_and_removed() {
+    let root = home_child("read-only-file");
+    let io = FakeIo::new().root(root.clone(), 1, regular(1)).read_only(1);
+    let shredder = FakeShredder::new();
+
+    let result = run(request(&[(&root, TargetKind::File)]), &io, &shredder);
+
+    assert_eq!(refusals(&result), []);
+    assert!(result.roots[0].root_removed);
+    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
+    assert_eq!(io.count("clear_read_only"), 1);
+    assert_eq!(io.count("open_regular"), 1);
+    assert_eq!(
+        io.count("restore_read_only"),
+        0,
+        "a removed file needs no restore"
+    );
+    assert!(!io.still_read_only(1));
+}
+
+#[test]
+fn read_only_folders_are_cleared_for_their_contents_and_removed() {
+    let root = home_child("read-only-folder");
+    let io = FakeIo::new()
+        .root(
+            root.clone(),
+            1,
+            directory(1, vec![(2, "locked"), (3, "file")]),
+        )
+        .read_only(1)
+        .add_node(2, directory(2, vec![(4, "inside")]))
+        .read_only(2)
+        .add_node(3, regular(3))
+        .add_node(4, regular(4))
+        .read_only(4);
+    let shredder = FakeShredder::new();
+
+    let result = run(request(&[(&root, TargetKind::Directory)]), &io, &shredder);
+
+    assert_eq!(refusals(&result), []);
+    assert!(result.roots[0].root_removed);
+    assert_eq!(result.roots[0].directories_removed, 2);
+    assert_eq!(result.roots[0].files_overwritten, 2);
+    assert_eq!(io.count("restore_read_only"), 0);
+    assert_eq!(io.count("remove_dir"), 2);
+    assert!(!io.still_read_only(2));
+    assert!(!io.still_read_only(4));
+}
+
+#[test]
+fn a_read_only_file_that_stays_gets_its_read_only_state_back() {
+    let root = home_child("read-only-kept-file");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, regular(1))
+        .read_only(1)
+        .fail_unlink();
+
+    let result = run(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(root.clone(), FailureReason::Io, true)]
+    );
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(io.count("clear_read_only"), 1);
+    assert_eq!(io.count("restore_read_only"), 1);
+    assert!(io.still_read_only(1), "the original mode must be back");
+}
+
+#[test]
+fn a_read_only_folder_that_stays_gets_its_read_only_state_back() {
+    let root = home_child("read-only-kept-folder");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "locked")]))
+        .read_only(2)
+        .add_node(2, directory(2, vec![(4, "blocked")]))
+        .add_node(4, regular(4))
+        .block_removal(4);
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(
+            root.join("locked").join("blocked"),
+            FailureReason::PermissionDenied,
+            false
+        )]
+    );
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(io.count("clear_read_only"), 2);
+    assert_eq!(io.count("restore_read_only"), 1);
+    assert!(
+        io.still_read_only(2),
+        "the locked folder must be read-only again"
+    );
+    assert_eq!(io.count("remove_dir"), 0);
+}
+
+#[test]
+fn a_file_whose_read_only_state_cannot_be_cleared_is_not_opened() {
+    let root = home_child("immutable-file");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, regular(1))
+        .refuse_read_only(1);
+
+    let result = run(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(root.clone(), FailureReason::PermissionDenied, false)]
+    );
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(io.count("clear_read_only"), 1);
+    assert_eq!(io.count("open_regular"), 0);
+    assert_eq!(io.count("rename"), 0);
+    assert_eq!(io.count("unlink"), 0);
+    assert_eq!(io.count("restore_read_only"), 0);
+}
+
+#[test]
+fn a_folder_whose_read_only_state_cannot_be_cleared_is_not_entered() {
+    let root = home_child("immutable-folder");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "inside")]))
+        .add_node(2, regular(2))
+        .refuse_read_only(1);
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(root.clone(), FailureReason::PermissionDenied, false)]
+    );
+    assert_eq!(io.count("clear_read_only"), 1);
+    assert_eq!(io.count("enumerate"), 0);
+    assert_eq!(io.count("unlink"), 0);
+    assert_eq!(io.count("remove_dir"), 0);
+    assert_eq!(io.count("restore_read_only"), 0);
+}
+
+#[test]
+fn a_read_only_file_mount_root_that_is_kept_gets_its_read_only_state_back() {
+    let root = home_child("volume-read-only-file-root");
+    let parent = root.parent().expect("parent").to_path_buf();
+    let io = FakeIo::new()
+        .root(root.clone(), 1, regular_on(1, 2))
+        .read_only(1)
+        .parent_mount(parent, 1);
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::File)]),
+        ProtectedLocations::default(),
+        false,
+    );
+
+    assert_eq!(
+        failed(&result.roots[0]),
+        vec![(root.clone(), FailureReason::ProtectedMountRoot, true)]
+    );
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(io.count("restore_read_only"), 1);
+    assert!(io.still_read_only(1), "the kept mount root keeps its mode");
+    assert_eq!(io.count("rename"), 0);
+    assert_eq!(io.count("unlink"), 0);
 }
