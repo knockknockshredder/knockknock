@@ -3,11 +3,13 @@
 
 use super::unix::{self, is_directory, list_entries, open_dir_at};
 use super::{Listing, TrashBin, TrashReason};
+#[cfg(target_os = "linux")]
+use crate::shredder::policy::mount_table;
+use crate::shredder::policy::{is_network_filesystem, Mount};
 use rustix::fd::OwnedFd;
-use rustix::fs::{statat, AtFlags, CWD};
+use rustix::fs::{accessat, statat, Access, AtFlags, CWD};
 use rustix::io::Errno;
-use std::ffi::OsString;
-use std::os::unix::ffi::OsStringExt;
+use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
@@ -20,19 +22,29 @@ pub(super) fn scan_local_trash() -> Result<Vec<TrashBin>, TrashReason> {
     ))];
 
     let uid = unix::current_uid();
-    let mut points: Vec<PathBuf> = mount_table()?
-        .into_iter()
-        .filter(|mount| !is_network_filesystem(&mount.filesystem))
-        .map(|mount| mount.point)
-        .collect();
-    points.sort();
-    points.dedup();
     bins.extend(
-        points
+        local_points(mount_table().map_err(|_| TrashReason::Io)?)
             .iter()
             .filter_map(|point| scan_mount_trash(point, uid)),
     );
     Ok(bins)
+}
+
+/// Mount points to look for a bin on. An `autofs` entry is not one, since
+/// looking there can mount a share, and a point with a network filesystem
+/// mounted on it is left out whatever else is mounted there.
+fn local_points(mounts: Vec<Mount>) -> Vec<PathBuf> {
+    let mut points: BTreeSet<&Path> = mounts
+        .iter()
+        .filter(|mount| mount.filesystem != "autofs")
+        .map(|mount| mount.point.as_path())
+        .collect();
+    for mount in &mounts {
+        if is_network_filesystem(&mount.filesystem) {
+            points.remove(mount.point.as_path());
+        }
+    }
+    points.into_iter().map(Path::to_path_buf).collect()
 }
 
 pub(super) fn home_trash_dir(xdg_data_home: Option<&Path>, home: &Path) -> PathBuf {
@@ -48,6 +60,11 @@ pub(super) fn scan_home_trash(trash_dir: &Path) -> TrashBin {
 }
 
 pub(super) fn scan_mount_trash(topdir: &Path, uid: u32) -> Option<TrashBin> {
+    // A mount point the user cannot enter, as most kernel and system mounts,
+    // cannot hold a bin of theirs.
+    if accessat(CWD, topdir, Access::EXEC_OK, AtFlags::empty()) == Err(Errno::ACCESS) {
+        return None;
+    }
     let shared = open_shared_trash(topdir, uid);
     let private = open_dir_at(CWD, topdir.join(format!(".Trash-{uid}")));
     if matches!((&shared, &private), (Ok(None), Ok(None))) {
@@ -89,61 +106,10 @@ fn list_trash(trash_dir: Result<Option<OwnedFd>, TrashReason>, id_prefix: &str) 
     }
 }
 
-struct Mount {
-    point: PathBuf,
-    filesystem: String,
-}
-
-#[cfg(target_os = "linux")]
-fn mount_table() -> Result<Vec<Mount>, TrashReason> {
-    let table = std::fs::read("/proc/self/mountinfo").map_err(|_| TrashReason::Io)?;
-    parse_mountinfo(&table).ok_or(TrashReason::Io)
-}
-
-/// `proc_pid_mountinfo(5)`: the mount point is field 5 and the filesystem
-/// follows the `-` separator. Paths are escaped as `\ooo`.
-fn parse_mountinfo(table: &[u8]) -> Option<Vec<Mount>> {
-    let text = |field: &[u8]| String::from_utf8(field.to_vec()).ok();
-    let path = |field: &[u8]| {
-        let mut bytes = Vec::with_capacity(field.len());
-        let mut rest = field;
-        while let Some((&byte, after)) = rest.split_first() {
-            if byte == b'\\' {
-                let code = std::str::from_utf8(after.get(..3)?).ok()?;
-                bytes.push(u8::from_str_radix(code, 8).ok()?);
-                rest = &after[3..];
-            } else {
-                bytes.push(byte);
-                rest = after;
-            }
-        }
-        Some(PathBuf::from(OsString::from_vec(bytes)))
-    };
-
-    table
-        .split(|&byte| byte == b'\n')
-        .filter(|line| !line.is_empty())
-        .map(|line| {
-            let fields: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
-            let separator = fields.iter().position(|&field| field == b"-")?;
-            Some(Mount {
-                point: path(fields.get(4)?)?,
-                filesystem: text(fields.get(separator + 1)?)?,
-            })
-        })
-        .collect()
-}
-
-fn is_network_filesystem(kind: &str) -> bool {
-    matches!(
-        kind,
-        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "9p" | "afs" | "ncpfs"
-    ) || kind.starts_with("fuse")
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::shredder::policy::parse_mountinfo;
     use crate::trash::item_id;
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
@@ -376,25 +342,56 @@ mod tests {
     }
 
     #[test]
+    fn only_a_mount_point_the_user_cannot_enter_is_left_out() {
+        let temp = tempdir();
+        let mount = temp.path().join("mount");
+        let bin = mount.join(".Trash-1000");
+        fs::create_dir_all(bin.join("files")).unwrap();
+
+        set_mode(&bin, 0o000);
+        let _restore_bin = RestoreMode {
+            path: bin,
+            mode: 0o755,
+        };
+        let listed = scan_mount_trash(&mount, 1000).unwrap();
+        assert_eq!(listed.error, Some(TrashReason::PermissionDenied));
+
+        set_mode(&mount, 0o600);
+        let _restore_mount = RestoreMode {
+            path: mount.clone(),
+            mode: 0o755,
+        };
+        assert_eq!(scan_mount_trash(&mount, 1000), None);
+    }
+
+    #[test]
+    fn autofs_and_points_with_a_network_mount_are_left_out() {
+        let table: String = [
+            ("/", "ext4"),
+            ("/auto", "autofs"),
+            ("/net", "nfs4"),
+            ("/shadowed", "ext4"),
+            ("/shadowed", "cifs"),
+            ("/below", "fuse.sshfs"),
+            ("/below", "ext4"),
+            ("/on-demand", "autofs"),
+            ("/on-demand", "ext4"),
+        ]
+        .iter()
+        .map(|(point, kind)| format!("1 1 8:1 / {point} rw - {kind} source rw\n"))
+        .collect();
+        let mounts = parse_mountinfo(table.as_bytes()).unwrap();
+        assert_eq!(
+            local_points(mounts),
+            [PathBuf::from("/"), PathBuf::from("/on-demand")]
+        );
+    }
+
+    #[test]
     fn mount_without_trash_directories_is_skipped() {
         let temp = tempdir();
         let mount = temp.path().join("mount");
         fs::create_dir(&mount).unwrap();
         assert!(scan_mount_trash(&mount, 1000).is_none());
-    }
-
-    #[test]
-    fn mountinfo_parses_escaped_paths_and_network_filesystems() {
-        let table =
-            b"36 35 98:0 / /mnt/a\\040b rw,noatime master:1 - ext4 /dev/root rw\n24 35 0:50 / /mnt/net rw - nfs4 server:/x rw\n";
-        let mounts = parse_mountinfo(table).unwrap();
-        assert_eq!(mounts.len(), 2);
-        assert_eq!(mounts[0].point, PathBuf::from("/mnt/a b"));
-        assert_eq!(mounts[0].filesystem, "ext4");
-        assert!(!is_network_filesystem(&mounts[0].filesystem));
-        assert_eq!(mounts[1].filesystem, "nfs4");
-        assert!(is_network_filesystem(&mounts[1].filesystem));
-        assert!(is_network_filesystem("fuse.sshfs"));
-        assert!(parse_mountinfo(b"36 35 98:0 / /mnt rw\n").is_none());
     }
 }
