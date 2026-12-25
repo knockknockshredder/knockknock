@@ -98,6 +98,21 @@ function selectedBrowserProfiles(browsers: DetectedBrowser[]) {
   );
 }
 
+type RootClass =
+  | "failed"
+  | "stoppedPartway"
+  | "notStarted"
+  | "removed"
+  | "unconfirmed";
+
+/** What a result counts as, for files and bin items alike. */
+function classifyRoot(root: RootResultDto): RootClass {
+  if (root.status === "failed") return "failed";
+  if (isStoppedPartway(root)) return "stoppedPartway";
+  if (root.status === "not_started") return "notStarted";
+  return root.root_removed ? "removed" : "unconfirmed";
+}
+
 /** What one confirmation shows and deletes; nothing added later joins it. */
 interface ReviewSnapshot {
   roots: ExecuteRootRequest[];
@@ -167,8 +182,6 @@ export function ShredSection() {
     includeBin,
     setIncludeBin,
   } = useShred();
-  const includeBinRef = useRef(includeBin);
-  includeBinRef.current = includeBin;
 
   const { getSelectedCount, browsers } = useBrowser();
   const { logObfuscation, autoClearLog, flushSettings } = useSettings();
@@ -327,7 +340,7 @@ export function ShredSection() {
       if (
         pendingFiles.length === 0 &&
         selectedProfileCount === 0 &&
-        !includeBinRef.current
+        !includeBin
       ) {
         invoke("send_notification", {
           title: "KnockKnock",
@@ -345,7 +358,7 @@ export function ShredSection() {
     return () => {
       unlistenPromise.then((fn) => fn());
     };
-  }, [pinNeeded, pendingFiles.length, selectedProfileCount]);
+  }, [pinNeeded, pendingFiles.length, selectedProfileCount, includeBin]);
 
   // Cleanup progress listener on unmount
   useEffect(() => {
@@ -506,13 +519,7 @@ export function ShredSection() {
     };
 
     const recordRootOutcome = (report: BatchRootResult) => {
-      for (const root of report.roots) {
-        if (root.status === "failed") outcome.failed += 1;
-        else if (isStoppedPartway(root)) outcome.stoppedPartway += 1;
-        else if (root.status === "not_started") outcome.notStarted += 1;
-        else if (root.root_removed) outcome.removed += 1;
-        else outcome.unconfirmed += 1;
-      }
+      for (const root of report.roots) outcome[classifyRoot(root)] += 1;
       outcome.hasWriteCheckFailure ||= report.roots.some(isWriteCheckFailure);
     };
 
@@ -533,11 +540,23 @@ export function ShredSection() {
 
     // Bin items have no rows of their own, so the log names every failure.
     const recordBinOutcome = (report: BatchRootResult) => {
-      const count = { overwritten: 0, recoverable: 0, failed: 0, notStarted: 0 };
+      const count = {
+        overwritten: 0,
+        recoverable: 0,
+        failed: 0,
+        notStarted: 0,
+        stopped: 0,
+        links: 0,
+      };
       const reasons = new Map<RecoverableReason, number>();
       for (const root of report.roots) {
-        if (root.status === "failed") count.failed += 1;
-        else if (root.status === "not_started") count.notStarted += 1;
+        const outcomeClass = classifyRoot(root);
+        if (outcomeClass === "stoppedPartway") count.stopped += 1;
+        else if (outcomeClass === "notStarted") count.notStarted += 1;
+        // An item still in the bin is a failure, whatever its status says.
+        else if (outcomeClass !== "removed") count.failed += 1;
+        // A link holds no data, so none of it was overwritten.
+        else if (root.kind === "bin_link") count.links += 1;
         else if (root.status === "may_be_recoverable") count.recoverable += 1;
         else count.overwritten += 1;
         for (const failure of root.failures) {
@@ -559,8 +578,13 @@ export function ShredSection() {
       }
       outcome.failed += count.failed;
       outcome.notStarted += count.notStarted;
+      outcome.stoppedPartway += count.stopped;
       outcome.hasWriteCheckFailure ||= report.roots.some(isWriteCheckFailure);
       binSummary = `${binName()}: ${count.overwritten} overwritten, ${count.recoverable} deleted but may be recoverable, ${count.failed} failed, ${count.notStarted} not started`;
+      if (count.stopped > 0) binSummary += `, ${count.stopped} stopped`;
+      if (count.links > 0) {
+        binSummary += `, ${count.links} link${count.links === 1 ? "" : "s"} removed`;
+      }
     };
 
     try {
@@ -644,8 +668,8 @@ export function ShredSection() {
         `Processing ${request.roots.length - folders} file(s), ${folders} folder(s), and ${selectedProfiles.length} browser profile(s)...`
       );
       let canStartNextPhase = !stopRequestedRef.current;
-      // Unticked since the review: the bin is left alone.
-      const bin = includeBinRef.current ? reviewed.bin : undefined;
+      // What was confirmed: the box can untick itself while the dialog is open.
+      const bin = reviewed.bin;
 
       if (request.roots.length > 0 && canStartNextPhase) {
         markFilesRunning(request.roots.map((root) => root.target_id));
@@ -685,10 +709,14 @@ export function ShredSection() {
         }
       }
 
-      if (bin && bin.selection.length > 0 && canStartNextPhase) {
+      const binItems = binItemCount(bin?.selection ?? []);
+      if (bin && binItems > 0 && !canStartNextPhase) {
+        outcome.notStarted += binItems;
+        binSummary = `${binName()}: ${binItems} not started`;
+      } else if (bin && binItems > 0) {
         addLogEntry(
           "command",
-          `Processing ${binItemCount(bin.selection)} item(s) in the ${binName()}...`
+          `Processing ${binItems} item(s) in the ${binName()}...`
         );
         try {
           const report = await invoke<BatchRootResult>("shred_trash", {
@@ -701,7 +729,9 @@ export function ShredSection() {
           if (report.run_id) runIds.push(report.run_id);
           recordBinOutcome(report);
         } catch (err) {
-          outcome.failed += 1;
+          // How far it got is unknown, so none counts as untouched.
+          outcome.failed += binItems;
+          binSummary = `${binName()}: ${binItems} failed`;
           addLogEntry("error", `Failed to delete the ${binName()}: ${String(err)}`);
         }
         canStartNextPhase = await shouldStartNextPhase();

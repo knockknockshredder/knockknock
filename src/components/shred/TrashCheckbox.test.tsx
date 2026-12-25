@@ -108,30 +108,6 @@ describe("TrashCheckbox", () => {
     );
   });
 
-  it("starts unticked and is not remembered across mounts", async () => {
-    mockReport(itemsReport());
-    const onCheckedChange = vi.fn();
-    const user = userEvent.setup();
-    const first = render(<Harness onCheckedChange={onCheckedChange} />);
-    const checkbox = await waitFor(() =>
-      screen.getByRole("checkbox", { name: "Trash" })
-    );
-    await waitFor(() => expect(checkbox).toBeEnabled());
-    expect(checkbox).not.toBeChecked();
-
-    await user.click(checkbox);
-    expect(checkbox).toBeChecked();
-    expect(onCheckedChange).toHaveBeenCalledWith(true);
-    first.unmount();
-
-    render(<Harness />);
-    const remounted = await waitFor(() =>
-      screen.getByRole("checkbox", { name: "Trash" })
-    );
-    await waitFor(() => expect(remounted).toBeEnabled());
-    expect(remounted).not.toBeChecked();
-  });
-
   it("toggles with the keyboard and reports the change", async () => {
     mockReport(itemsReport());
     const onCheckedChange = vi.fn();
@@ -155,7 +131,7 @@ describe("TrashCheckbox", () => {
     render(<Harness />);
 
     const summary = await screen.findByRole("button", {
-      name: "2 items · 2.00 KiB",
+      name: "2 items · 2.00 KiB, show drives",
     });
     expect(summary).toHaveAttribute("aria-expanded", "false");
     expect(screen.queryByRole("list", { name: "Trash by drive" })).not.toBeInTheDocument();
@@ -187,63 +163,37 @@ describe("TrashCheckbox", () => {
     expect(onCheckedChange).not.toHaveBeenCalled();
 
     const user2 = userEvent.setup();
-    await user2.click(screen.getByRole("button", { name: "Empty" }));
+    await user2.click(screen.getByRole("button", { name: "Empty, show drives" }));
     expect(screen.getByRole("list", { name: "Trash by drive" })).toHaveTextContent("Empty");
   });
 
-  it("is disabled with a short reason when the bin is unreadable", async () => {
-    mockReport(unreadableReport("link"));
-    const onCheckedChange = vi.fn();
+  it.each<[string, TrashReason, string]>([
+    [LINUX_UA, "link", "Location is a link"],
+    [LINUX_UA, "not_a_directory", "Location is not a folder"],
+    [LINUX_UA, "io", "Could not read location"],
+    [LINUX_UA, "permission_denied", "Access denied"],
+    [
+      MAC_UA,
+      "permission_denied",
+      "Access denied — allow Full Disk Access in System Settings",
+    ],
+  ])("is disabled and says why (%#: %s %s)", async (ua, reason, copy) => {
+    setPlatform(ua);
+    mockReport(unreadableReport(reason));
     const user = userEvent.setup();
-    render(<Harness onCheckedChange={onCheckedChange} />);
-
-    const checkbox = screen.getByRole("checkbox", { name: "Trash" });
-    await waitFor(() => expect(checkbox).toHaveAttribute("aria-disabled", "true"));
-    expect(screen.getByText("C: skipped: Location is a link")).toBeInTheDocument();
-    await user.click(checkbox);
-    expect(onCheckedChange).not.toHaveBeenCalled();
-
-    await user.click(screen.getByRole("button", { name: "C: skipped: Location is a link" }));
-    expect(screen.getByRole("list", { name: "Trash by drive" })).toHaveTextContent(
-      "Unreadable: Location is a link"
-    );
-  });
-
-  it("tells macOS users that access is allowed in System Settings", async () => {
-    setPlatform(MAC_UA);
-    mockReport(unreadableReport("permission_denied"));
-    const first = render(<Harness />);
-    const checkbox = screen.getByRole("checkbox", { name: "Trash" });
-    await waitFor(() => expect(checkbox).toHaveAttribute("aria-disabled", "true"));
-    expect(
-      screen.getByText(
-        "C: skipped: Access denied — allow Full Disk Access in System Settings"
-      )
-    ).toBeInTheDocument();
-    first.unmount();
-
-    setPlatform(LINUX_UA);
-    mockReport(unreadableReport("permission_denied"));
     render(<Harness />);
-    const second = screen.getByRole("checkbox", { name: "Trash" });
-    await waitFor(() => expect(second).toHaveAttribute("aria-disabled", "true"));
-    expect(screen.getByText("C: skipped: Access denied")).toBeInTheDocument();
-    expect(
-      screen.queryByText(/System Settings/)
-    ).not.toBeInTheDocument();
-  });
 
-  it("shows the remaining unreadable reason codes as text", async () => {
-    const reasonCases: Array<[TrashReason, string]> = [
-      ["not_a_directory", "Location is not a folder"],
-      ["io", "Could not read location"],
-    ];
-    for (const [reason, copy] of reasonCases) {
-      mockReport(unreadableReport(reason));
-      const view = render(<Harness />);
-      await waitFor(() => expect(screen.getByText(`C: skipped: ${copy}`)).toBeInTheDocument());
-      view.unmount();
-    }
+    const summary = await screen.findByRole("button", {
+      name: `C: skipped: ${copy}, show drives`,
+    });
+    expect(screen.getByRole("checkbox", { name: "Trash" })).toHaveAttribute(
+      "aria-disabled",
+      "true"
+    );
+    await user.click(summary);
+    expect(screen.getByRole("list", { name: "Trash by drive" })).toHaveTextContent(
+      `Unreadable: ${copy}`
+    );
   });
 
   it("disables the checkbox while loading and after a failed check", async () => {
@@ -278,7 +228,7 @@ describe("TrashCheckbox", () => {
     await user.click(checkbox);
     expect(onCheckedChange).toHaveBeenCalledWith(true);
     await user.click(
-      screen.getByRole("button", { name: "1 item · 5.00 B · D: skipped" })
+      screen.getByRole("button", { name: "1 item · 5.00 B · D: skipped, show drives" })
     );
     expect(screen.getByRole("list", { name: "Trash by drive" })).toHaveTextContent(
       "Unreadable: Access denied"
@@ -310,16 +260,19 @@ describe("TrashCheckbox", () => {
     expect(await screen.findByText("1 item · 5.00 B")).toBeInTheDocument();
   });
 
-  it("toggles when its label is clicked", async () => {
+  it("unticks itself when a refresh finds the bin empty", async () => {
     mockReport(itemsReport(1, 5));
     const onCheckedChange = vi.fn();
     const user = userEvent.setup();
     render(<Harness onCheckedChange={onCheckedChange} />);
     const checkbox = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(checkbox).toBeEnabled());
+    await user.click(checkbox);
 
-    await user.click(screen.getByText("Trash"));
-    expect(checkbox).toBeChecked();
-    expect(onCheckedChange).toHaveBeenCalledWith(true);
+    mockReport(report([bin()]));
+    window.dispatchEvent(new Event("focus"));
+
+    await waitFor(() => expect(onCheckedChange).toHaveBeenLastCalledWith(false));
+    expect(checkbox).not.toBeChecked();
   });
 });

@@ -4,13 +4,17 @@ import userEvent from "@testing-library/user-event";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { ShredProvider, useShred } from "@/contexts/ShredContext";
 import { ShredSection } from "./ShredSection";
+import { TrashCheckbox } from "@/components/shred/TrashCheckbox";
 import type { RootResultDto, TrashReport } from "@/types";
 
-const { invokeMock } = vi.hoisted(() => ({ invokeMock: vi.fn() }));
+const { invokeMock, listenGate } = vi.hoisted(() => ({
+  invokeMock: vi.fn(),
+  listenGate: { wait: Promise.resolve() },
+}));
 
 vi.mock("@tauri-apps/api/core", () => ({ invoke: invokeMock }));
 vi.mock("@tauri-apps/api/event", () => ({
-  listen: () => Promise.resolve(() => {}),
+  listen: () => listenGate.wait.then(() => () => {}),
 }));
 vi.mock("@/contexts/BrowserContext", () => ({
   useBrowser: () => ({ getSelectedCount: () => 0, browsers: [] }),
@@ -27,7 +31,13 @@ let latest: ReturnType<typeof useShred>;
 
 function Probe() {
   latest = useShred();
-  return null;
+  return (
+    <TrashCheckbox
+      checked={latest.includeBin}
+      onCheckedChange={latest.setIncludeBin}
+      busy={latest.isShredding}
+    />
+  );
 }
 
 function result(overrides: Partial<RootResultDto>): RootResultDto {
@@ -70,7 +80,7 @@ function log() {
   return latest.logEntries.map((entry) => entry.message);
 }
 
-async function openDialog() {
+async function openDialog(beforeReview?: () => void) {
   const user = userEvent.setup();
   render(
     <ShredProvider>
@@ -78,7 +88,11 @@ async function openDialog() {
       <ShredSection />
     </ShredProvider>
   );
+  await waitFor(() =>
+    expect(screen.getByRole("checkbox", { name: "Trash" })).toBeEnabled()
+  );
   act(() => latest.setIncludeBin(true));
+  beforeReview?.();
   await user.click(screen.getByRole("button", { name: /Delete Selected \(Trash\)/ }));
   await screen.findByRole("button", { name: "DELETE" });
   return user;
@@ -91,6 +105,7 @@ describe("ShredSection bin deletion", () => {
       configurable: true,
     });
     report = () => Promise.resolve(LISTED);
+    listenGate.wait = Promise.resolve();
     roots = [result({})];
     invokeMock.mockReset();
     invokeMock.mockImplementation((command: string) => {
@@ -126,7 +141,7 @@ describe("ShredSection bin deletion", () => {
 
   it("names the bin and its count, and deletes only what was listed then", async () => {
     const user = await openDialog();
-    expect(document.body).toHaveTextContent("Trash (2 items)");
+    expect(document.body).toHaveTextContent("the 2 items in the Trash");
     expect(document.body).toHaveTextContent(
       "/mnt/x skipped: Access denied"
     );
@@ -178,7 +193,14 @@ describe("ShredSection bin deletion", () => {
           },
         ],
       }),
-      result({ target_id: "Home|d", status: "not_started", root_removed: false }),
+      // Nothing of it was touched; with work done it would count as stopped.
+      result({
+        target_id: "Home|d",
+        status: "not_started",
+        root_removed: false,
+        files_overwritten: 0,
+        bytes_overwritten: 0,
+      }),
     ];
     const user = await openDialog();
     await user.click(screen.getByRole("button", { name: "DELETE" }));
@@ -193,18 +215,75 @@ describe("ShredSection bin deletion", () => {
     expect(lines).not.toContain("Complete:");
   });
 
-  it("leaves the bin alone when it was unticked after the review", async () => {
+  it.each([
+    ["fails", () => Promise.reject(new Error("io"))],
+    ["finds nothing", () => Promise.resolve({ bins: [] })],
+  ])("deletes what was confirmed when a refresh %s", async (_, refresh) => {
     const user = await openDialog();
-    act(() => latest.setIncludeBin(false));
+    report = refresh;
+    act(() => void window.dispatchEvent(new Event("focus")));
+    await waitFor(() => expect(latest.includeBin).toBe(false));
     await user.click(screen.getByRole("button", { name: "DELETE" }));
 
-    await waitFor(() => expect(log().join("\n")).toContain("Complete"));
+    await waitFor(() => expect(calls("shred_trash")).toHaveLength(1));
+    expect(calls("shred_trash")[0][1]).toMatchObject({
+      bins: [{ drive: "Home", items: ["a", "b"] }],
+    });
+  });
+
+  it("counts a stopped, an unremoved and a link item for what they are", async () => {
+    roots = [
+      result({ target_id: "Home|a", status: "not_started", root_removed: false }),
+      result({ target_id: "Home|b", root_removed: false }),
+      result({
+        target_id: "Home|c",
+        kind: "bin_link",
+        files_overwritten: 0,
+        links_removed: 1,
+      }),
+    ];
+    const user = await openDialog();
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    expect(log().join("\n")).toContain(
+      "Trash: 0 overwritten, 0 deleted but may be recoverable, 1 failed, 0 not started, 1 stopped, 1 link removed"
+    );
+  });
+
+  it("says the bin items were not started after Stop", async () => {
+    let open!: () => void;
+    listenGate.wait = new Promise<void>((resolve) => {
+      open = resolve;
+    });
+    const user = await openDialog();
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+    await user.click(await screen.findByRole("button", { name: /Stop|Cancel/ }));
+    open();
+
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    expect(log().join("\n")).toContain("Stopped: Trash: 2 not started");
     expect(calls("shred_trash")).toHaveLength(0);
   });
 
+  it("counts every selected item as failed when the bin run is refused", async () => {
+    const base = invokeMock.getMockImplementation()!;
+    invokeMock.mockImplementation((command: string, args: unknown) =>
+      command === "shred_trash"
+        ? Promise.reject("no")
+        : base(command, args)
+    );
+    const user = await openDialog();
+    await user.click(screen.getByRole("button", { name: "DELETE" }));
+
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+    expect(log().join("\n")).toContain("Completed with issues: Trash: 2 failed");
+  });
+
   it("blocks the confirmation when the bin cannot be listed", async () => {
-    report = () => Promise.reject(new Error("io"));
-    await openDialog();
+    await openDialog(() => {
+      report = () => Promise.reject(new Error("io"));
+    });
 
     expect(screen.getByRole("button", { name: "DELETE" })).toBeDisabled();
     expect(calls("shred_trash")).toHaveLength(0);

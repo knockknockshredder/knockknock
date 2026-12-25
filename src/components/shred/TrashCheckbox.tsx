@@ -107,7 +107,6 @@ export function TrashCheckbox({
       <div className="flex items-center gap-2">
         <Checkbox
           id={checkboxId}
-          aria-label={label}
           aria-describedby={summaryId}
           checked={selectable && checked}
           disabled={!selectable || busy}
@@ -126,13 +125,13 @@ export function TrashCheckbox({
       {showDetails ? (
         <button
           type="button"
-          id={summaryId}
           aria-expanded={expanded}
           aria-controls={detailsId}
           onClick={() => setExpanded((previous) => !previous)}
           className="flex items-center gap-1 self-start text-left font-mono text-xs text-muted-foreground hover:text-foreground focus-visible:outline-none focus-visible:ring-1 focus-visible:ring-ring"
         >
-          <span>{summary}</span>
+          <span id={summaryId}>{summary}</span>
+          <span className="sr-only">, show drives</span>
           {expanded ? (
             <CaretUp size={10} aria-hidden="true" />
           ) : (

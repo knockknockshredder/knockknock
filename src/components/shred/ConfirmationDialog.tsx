@@ -119,8 +119,9 @@ export function ConfirmationDialog({
       <>
         the{" "}
         <strong>
-          {bin.name} ({bin.count} item{bin.count !== 1 ? "s" : ""})
-        </strong>
+          {bin.count} item{bin.count !== 1 ? "s" : ""}
+        </strong>{" "}
+        in the <strong>{bin.name}</strong>
       </>
     ) : null;
 
@@ -160,7 +161,10 @@ export function ConfirmationDialog({
 
   const reviewFailed = reviewState.status === "failed";
   const review = reviewState.status === "ready" ? reviewState.review : null;
-  const confirmDisabled = reviewFailed || unknownSelectedBrowsers.length > 0;
+  const confirmDisabled =
+    reviewFailed ||
+    unknownSelectedBrowsers.length > 0 ||
+    (!hasShredTargets && !hasProfiles);
   const runningNow = review?.browsers_to_close ?? [];
   const forecast = review?.forecast ?? [];
   const atRisk = forecast.filter((item) => item.reason !== null).length;
