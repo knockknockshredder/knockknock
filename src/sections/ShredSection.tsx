@@ -39,7 +39,8 @@ import type {
 } from "@/types";
 
 function statusToString(status: ShredStatus): string {
-  return status.type;
+  // Sent before the file is removed, and the removal can still fail.
+  return status.type === "Complete" ? "Contents processed" : status.type;
 }
 
 function hasOverwritePass(currentPass: number, totalPasses: number): boolean {

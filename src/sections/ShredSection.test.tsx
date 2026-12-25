@@ -1722,14 +1722,14 @@ describe("ShredSection policy wiring", () => {
     expect(messages).toContain("[C:\\a.txt] Shredding");
     expect(messages).toContain("[C:\\a.txt] Shredding (pass 1/1)");
     expect(messages).toContain("[C:\\a.txt] Shredding (pass 2/3)");
-    expect(messages).toContain("[C:\\a.txt] Complete");
+    expect(messages).toContain("[C:\\a.txt] Contents processed");
     expect(messages).toContain("[C:\\a.txt] warning: w1");
     expect(messages).toContain("[C:\\a.txt] error: e1");
     expect(messages).not.toContain(expect.stringContaining("pass 0/0"));
     // Realistic backend completion events (Automatic 1/1, Legacy 3/3) must
     // not render a pass suffix.
-    expect(messages).not.toContain("[C:\\a.txt] Complete (pass 1/1)");
-    expect(messages).not.toContain("[C:\\a.txt] Complete (pass 3/3)");
+    expect(messages).not.toContain("[C:\\a.txt] Contents processed (pass 1/1)");
+    expect(messages).not.toContain("[C:\\a.txt] Contents processed (pass 3/3)");
     // Error/Warning entries never receive synthetic pass suffixes.
     expect(messages).not.toContain(expect.stringContaining("warning: w1 (pass"));
     expect(messages).not.toContain(expect.stringContaining("error: e1 (pass"));
