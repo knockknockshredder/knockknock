@@ -159,12 +159,14 @@ impl OpenedForWrite {
 /// handle that can write yields [`RecoverableReason::AllocationUnknown`].
 ///
 /// An error means that `open` failed or that the opened file's length could
-/// not be read; nothing was written either way.
+/// not be read, which `io_error` turns into the caller's error; nothing was
+/// written either way.
 ///
 /// The caller must refuse network targets first.
-pub fn open_for_overwrite<E: From<std::io::Error>>(
+pub fn open_for_overwrite<E>(
     read_only: &File,
     open: impl FnOnce() -> Result<File, E>,
+    io_error: impl FnOnce(std::io::Error) -> E,
 ) -> Result<OpenedForWrite, E> {
     let inspected = platform::external_backing(read_only);
     let file = open()?;
@@ -172,7 +174,7 @@ pub fn open_for_overwrite<E: From<std::io::Error>>(
         .zip(identity(&file))
         .map(|(inspected, opened)| inspected == opened);
     let backing = backing_if_same(inspected, same);
-    let before = record_before_write(&file, backing)?;
+    let before = record_before_write(&file, backing).map_err(io_error)?;
     Ok(OpenedForWrite { file, before })
 }
 
@@ -2114,7 +2116,12 @@ mod real_disk_tests {
 
     fn open_with_check(path: &Path) -> OpenedForWrite {
         let read_only = File::open(path).unwrap();
-        open_for_overwrite(&read_only, || Ok::<_, std::io::Error>(open_rw(path))).unwrap()
+        open_for_overwrite(
+            &read_only,
+            || Ok::<_, std::io::Error>(open_rw(path)),
+            std::convert::identity,
+        )
+        .unwrap()
     }
 
     /// The whole call order: inspect without write access, open for writing,
@@ -2160,8 +2167,12 @@ mod real_disk_tests {
         create(&first, 1024 * 1024);
         create(&second, 1024 * 1024);
         let read_only = File::open(&first).unwrap();
-        let opened =
-            open_for_overwrite(&read_only, || Ok::<_, std::io::Error>(open_rw(&second))).unwrap();
+        let opened = open_for_overwrite(
+            &read_only,
+            || Ok::<_, std::io::Error>(open_rw(&second)),
+            std::convert::identity,
+        )
+        .unwrap();
         assert_eq!(
             opened.before.ranges,
             Err(RecoverableReason::AllocationUnknown)
@@ -2339,9 +2350,12 @@ mod real_disk_tests {
             let (_dir, path) = plain(1024 * 1024);
             assert!(before_of(&path).ranges.is_ok());
             let write_handle = open_rw(&path);
-            let opened =
-                open_for_overwrite(&write_handle, || Ok::<_, std::io::Error>(open_rw(&path)))
-                    .unwrap();
+            let opened = open_for_overwrite(
+                &write_handle,
+                || Ok::<_, std::io::Error>(open_rw(&path)),
+                std::convert::identity,
+            )
+            .unwrap();
             assert_eq!(
                 opened.before.ranges,
                 Err(RecoverableReason::AllocationUnknown)
@@ -2405,9 +2419,12 @@ mod real_disk_tests {
             let mut attempts = 0;
             let opened = loop {
                 let read_only = File::open(&original).unwrap();
-                let opened =
-                    open_for_overwrite(&read_only, || Ok::<_, std::io::Error>(open_rw(&original)))
-                        .unwrap();
+                let opened = open_for_overwrite(
+                    &read_only,
+                    || Ok::<_, std::io::Error>(open_rw(&original)),
+                    std::convert::identity,
+                )
+                .unwrap();
                 drop(read_only);
                 if opened.before.ranges.is_ok() || attempts == 300 {
                     break opened;
