@@ -120,7 +120,7 @@ describe("outcome copy", () => {
       removal_not_confirmed: "Removal could not be confirmed",
       encrypted: "File is encrypted",
       download_note_in_metadata:
-        "Only the small \"downloaded from\" note may remain",
+        "The small \"downloaded from\" note may remain",
     });
   });
 
