@@ -435,7 +435,7 @@ Platform-specific filesystem adapters provide the native operations required to 
 
 The frontend sends only drive and item ids. `shred_trash` lists the bins again and deletes an id only if it still names an item directly inside the user's own bin. On Linux and macOS an id includes the file's inode and change time, so a new item under an old name does not match.
 
-Each item runs through the same root execution as a selected file. A link that is itself a bin item is removed, never followed; this target kind cannot be sent over IPC. An item's record (`$I…`, `info/*.trashinfo`) is deleted in a second run only after its content is gone, so a failed or stopped item keeps its record. Stop does not apply to that second run. On Windows the original path in a `$I` record only rewords the result, after free-space cleanup has taken the real paths; result paths follow the log masking setting. The bin folders and `desktop.ini` stay. `directorysizes` on Linux is deleted when anything was; `.DS_Store` on macOS only once nothing else is left in that folder.
+Each item runs through the same root execution as a selected file. A link that is itself a bin item is removed, never followed; this target kind cannot be sent over IPC. An item's record (`$I…`, `info/*.trashinfo`) is deleted in a second run only after its content is gone, so a failed or stopped item keeps its record. Stop does not apply to that second run. Result paths follow the log masking setting; free-space cleanup takes the real paths first. The bin folders and `desktop.ini` stay. `directorysizes` on Linux is deleted when anything was; `.DS_Store` on macOS only once nothing else is left in that folder.
 
 ## Single-File Deletion Pipeline
 

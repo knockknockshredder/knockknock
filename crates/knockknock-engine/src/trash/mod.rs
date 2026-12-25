@@ -24,7 +24,6 @@ use crate::shredder::root_execution::types::{BatchRootResult, ExecuteRootsReques
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::DeletionPolicy;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::Metadata;
 use std::io;
@@ -281,77 +280,6 @@ pub fn scan() -> Result<TrashReport, TrashReason> {
     })
 }
 
-/// Original paths by where the items are stored now: read before a deletion
-/// removes the records, and only ever used to word its result.
-#[derive(Debug, Default)]
-pub struct OriginalNames(HashMap<PathBuf, String>);
-
-impl OriginalNames {
-    fn read(bins: &[Bin]) -> Self {
-        let entries = bins.iter().flat_map(|bin| bin.listing.iter().flatten());
-        Self(
-            entries
-                .filter_map(|entry| match &entry.record {
-                    Some((record, TargetKind::File)) => {
-                        Some((entry.path.clone(), original_path(record)?))
-                    }
-                    _ => None,
-                })
-                .collect(),
-        )
-    }
-
-    /// Rewords the paths of a finished run. Call it after everything that acts
-    /// on those paths: a record can name any place.
-    pub fn apply(&self, result: &mut BatchRootResult) {
-        let reword = |text: &mut String| {
-            let path = Path::new(text.as_str());
-            let found = path
-                .ancestors()
-                .find_map(|stored| Some((self.0.get(stored)?, path.strip_prefix(stored).ok()?)));
-            if let Some((original, rest)) = found {
-                // Joining nothing would add a separator.
-                *text = if rest.as_os_str().is_empty() {
-                    original.clone()
-                } else {
-                    Path::new(original)
-                        .join(rest)
-                        .to_string_lossy()
-                        .into_owned()
-                };
-            }
-        };
-        for root in &mut result.roots {
-            reword(&mut root.requested_path);
-            root.failures
-                .iter_mut()
-                .for_each(|failure| reword(&mut failure.path));
-        }
-    }
-}
-
-/// The original path in a Windows `$I` record. Version 1 is 544 bytes with 260
-/// UTF-16 units; version 2 counts its units first. Format as in `windows.rs`.
-fn original_path(record: &Path) -> Option<String> {
-    let bytes = std::fs::read(record).ok()?;
-    let name = match u64::from_le_bytes(bytes.get(..8)?.try_into().ok()?) {
-        1 if bytes.len() == 544 => &bytes[24..],
-        2 => {
-            let units = u32::from_le_bytes(bytes.get(24..28)?.try_into().ok()?);
-            Some(&bytes[28..]).filter(|name| name.len() as u64 == u64::from(units) * 2)?
-        }
-        _ => return None,
-    };
-    let units: Vec<u16> = name
-        .chunks_exact(2)
-        .map(|pair| u16::from_le_bytes([pair[0], pair[1]]))
-        .collect();
-    let end = units.iter().position(|&unit| unit == 0)?;
-    String::from_utf16(&units[..end])
-        .ok()
-        .filter(|path| !path.is_empty())
-}
-
 /// Where the selected items are now, links left out: they hold no data of
 /// their own. For the review before a deletion.
 pub(crate) fn selected_paths(selection: &[BinSelection]) -> Vec<PathBuf> {
@@ -374,8 +302,7 @@ pub(crate) fn selected_paths(selection: &[BinSelection]) -> Vec<PathBuf> {
 }
 
 /// Deletes the selected items. Everything is looked up again first, so only an
-/// item still directly inside the user's own bin is deleted. The names are for
-/// wording the result.
+/// item still directly inside the user's own bin is deleted.
 pub fn delete(
     selection: &[BinSelection],
     policy: DeletionPolicy,
@@ -383,13 +310,16 @@ pub fn delete(
     progress: Arc<dyn ProgressReporter>,
     cancel: &CancellationToken,
     journal: &JournalStore,
-) -> Result<(BatchRootResult, OriginalNames), TrashReason> {
-    let bins = bins()?;
-    let names = OriginalNames::read(&bins);
-    let result = delete_from(
-        &bins, selection, policy, protection, progress, cancel, journal,
-    );
-    Ok((result, names))
+) -> Result<BatchRootResult, TrashReason> {
+    Ok(delete_from(
+        &bins()?,
+        selection,
+        policy,
+        protection,
+        progress,
+        cancel,
+        journal,
+    ))
 }
 
 /// `delete` with the bins chosen by the caller.
@@ -427,8 +357,6 @@ mod delete_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::shredder::root_execution::types::{FileFailureDto, RootResultDto};
-    use crate::shredder::types::FailureReason;
 
     fn entry(id: &str, size: u64) -> Entry {
         Entry {
@@ -453,72 +381,6 @@ mod tests {
         let bin = Bin::new("B".to_string(), Err(TrashReason::PermissionDenied)).report();
         assert_eq!(bin.error, Some(TrashReason::PermissionDenied));
         assert!(bin.items.is_empty());
-    }
-
-    /// A `$I` record: version, size and time, then what the version holds.
-    fn record(version: u64, path: &str) -> Vec<u8> {
-        let mut units: Vec<u16> = path.encode_utf16().chain([0]).collect();
-        let mut bytes = version.to_le_bytes().to_vec();
-        bytes.extend([0; 16]);
-        if version == 2 {
-            bytes.extend((units.len() as u32).to_le_bytes());
-        } else {
-            units.resize(260, 0);
-        }
-        bytes.extend(units.iter().flat_map(|unit| unit.to_le_bytes()));
-        bytes
-    }
-
-    #[test]
-    fn an_original_path_is_read_only_from_a_whole_record() {
-        let temp = crate::test_support::tempdir();
-        let file = temp.path().join("$Ix");
-        let read = |bytes: &[u8]| {
-            std::fs::write(&file, bytes).unwrap();
-            original_path(&file)
-        };
-        let path = "C:\\Users\\u\\caf\u{e9}.txt";
-        for version in [1, 2] {
-            let bytes = record(version, path);
-            assert_eq!(read(&bytes).as_deref(), Some(path), "version {version}");
-            assert_eq!(read(&bytes[..bytes.len() - 2]), None);
-            assert_eq!(read(&[bytes.as_slice(), &[0, 0]].concat()), None);
-        }
-        assert_eq!(read(&record(3, path)), None);
-        assert_eq!(read(&record(2, "")), None);
-        assert_eq!(read(b"[Trash Info]\nPath=/a\n"), None);
-        assert_eq!(read(b""), None);
-    }
-
-    #[test]
-    fn original_names_reword_an_item_and_what_is_inside_it() {
-        let stored = Path::new("bin").join("$Rfolder");
-        let inside = stored.join("inside").to_string_lossy().into_owned();
-        let names = OriginalNames(HashMap::from([(stored.clone(), "docs".to_string())]));
-        let failure = |path: &str| FileFailureDto {
-            path: path.to_string(),
-            reason: FailureReason::InUse,
-            content_overwritten: false,
-            detail: String::new(),
-        };
-        let mut result = BatchRootResult {
-            run_id: "r".to_string(),
-            roots: vec![RootResultDto {
-                requested_path: stored.to_string_lossy().into_owned(),
-                failures: vec![failure(&inside), failure("bin/$Ifolder")],
-                ..delete::refused("C:|a", "", FailureReason::InUse, "")
-            }],
-        };
-
-        names.apply(&mut result);
-
-        let root = &result.roots[0];
-        assert_eq!(root.requested_path, "docs");
-        assert_eq!(
-            root.failures[0].path,
-            Path::new("docs").join("inside").to_string_lossy()
-        );
-        assert_eq!(root.failures[1].path, "bin/$Ifolder");
     }
 
     #[test]

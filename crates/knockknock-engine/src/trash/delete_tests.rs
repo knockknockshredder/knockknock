@@ -233,8 +233,7 @@ fn the_real_bin_loses_only_the_item_the_test_put_there() {
         &CancellationToken::new(),
         &JournalStore::at(journal.path().join("journal.json")),
     )
-    .unwrap()
-    .0;
+    .unwrap();
 
     assert_ne!(result.roots[0].status, RootStatus::Failed, "{result:?}");
     assert!(!content.exists());

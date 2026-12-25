@@ -20,7 +20,7 @@ pub(super) enum Stage {
     Records,
 }
 
-pub(super) fn refused(id: &str, path: &str, reason: FailureReason, detail: &str) -> RootResultDto {
+fn refused(id: &str, path: &str, reason: FailureReason, detail: &str) -> RootResultDto {
     RootResultDto {
         target_id: id.to_string(),
         requested_path: path.to_string(),

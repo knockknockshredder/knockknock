@@ -6,7 +6,6 @@ use knockknock_engine::shredder::root_execution::types::BatchRootResult;
 use knockknock_engine::shredder::types::{DeletionMethod, DeletionPolicy, WriteCheck};
 use knockknock_engine::trash::{delete, scan, BinSelection, TrashReason, TrashReport};
 use std::path::Path;
-use std::sync::{Arc, OnceLock};
 use tauri::AppHandle;
 
 /// Read-only listing of the current user's Recycle Bin / Trash.
@@ -33,24 +32,17 @@ pub async fn shred_trash(
         write_check,
     };
     let obfuscation = obfuscation_mode(&log_obfuscation);
-    let names = Arc::new(OnceLock::new());
-    let found = Arc::clone(&names);
     let mut result = run_confirmed(
         app,
         log_obfuscation,
         protect_system_files,
         move |protection, progress, cancel, journal| {
-            let (result, originals) = delete(&bins, policy, protection, progress, cancel, journal)
-                .map_err(|reason| format!("The bins could not be listed: {reason:?}"))?;
-            let _ = found.set(originals);
-            Ok(result)
+            delete(&bins, policy, protection, progress, cancel, journal)
+                .map_err(|reason| format!("The bins could not be listed: {reason:?}"))
         },
     )
     .await?;
     // Only now: free-space cleanup has taken the real paths.
-    if let Some(names) = names.get() {
-        names.apply(&mut result);
-    }
     mask_paths(&mut result, obfuscation);
     Ok(result)
 }
