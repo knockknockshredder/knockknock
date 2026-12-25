@@ -285,28 +285,77 @@ mod tests {
         assert_snake_case_round_trip(WriteCheckOutcome::Failed, "failed");
     }
 
+    /// Checks every code the interface knows. A variant missing from the list
+    /// does not compile.
+    macro_rules! assert_codes {
+        ($type:ident { $($variant:ident => $code:literal),+ $(,)? }) => {{
+            let _every_variant_is_listed = |value: $type| match value {
+                $($type::$variant => ()),+
+            };
+            $(assert_snake_case_round_trip($type::$variant, $code);)+
+        }};
+    }
+
     #[test]
     fn recoverable_reason_serializes_snake_case_and_round_trips() {
-        use super::RecoverableReason::*;
-        for (reason, expected) in [
-            (FilesystemNotInPlace, "filesystem_not_in_place"),
-            (FilesystemUnknown, "filesystem_unknown"),
-            (SharedExtents, "shared_extents"),
-            (Compressed, "compressed"),
-            (Sparse, "sparse"),
-            (DataJournaling, "data_journaling"),
-            (StoredInMetadata, "stored_in_metadata"),
-            (AllocationUnknown, "allocation_unknown"),
-            (OverwriteIncomplete, "overwrite_incomplete"),
-            (WriteCheckFailed, "write_check_failed"),
-            (StreamOverwriteFailed, "stream_overwrite_failed"),
-            (RemovalNotConfirmed, "removal_not_confirmed"),
-            (Encrypted, "encrypted"),
-            (DownloadNoteInMetadata, "download_note_in_metadata"),
-            (ChangedAfterOverwrite, "changed_after_overwrite"),
-        ] {
-            assert_snake_case_round_trip(reason, expected);
-        }
+        use super::RecoverableReason;
+        assert_codes!(RecoverableReason {
+            FilesystemNotInPlace => "filesystem_not_in_place",
+            FilesystemUnknown => "filesystem_unknown",
+            SharedExtents => "shared_extents",
+            Compressed => "compressed",
+            Sparse => "sparse",
+            DataJournaling => "data_journaling",
+            StoredInMetadata => "stored_in_metadata",
+            AllocationUnknown => "allocation_unknown",
+            OverwriteIncomplete => "overwrite_incomplete",
+            WriteCheckFailed => "write_check_failed",
+            StreamOverwriteFailed => "stream_overwrite_failed",
+            RemovalNotConfirmed => "removal_not_confirmed",
+            Encrypted => "encrypted",
+            DownloadNoteInMetadata => "download_note_in_metadata",
+            ChangedAfterOverwrite => "changed_after_overwrite",
+        });
+    }
+
+    #[test]
+    fn failure_reason_serializes_snake_case_and_round_trips() {
+        use super::FailureReason;
+        assert_codes!(FailureReason {
+            NotFound => "not_found",
+            PermissionDenied => "permission_denied",
+            InUse => "in_use",
+            ReadOnlyFilesystem => "read_only_filesystem",
+            HardLink => "hard_link",
+            Link => "link",
+            Network => "network",
+            ProtectedSystem => "protected_system",
+            ProtectedMountRoot => "protected_mount_root",
+            ProtectedHome => "protected_home",
+            AppFolder => "app_folder",
+            OtherMount => "other_mount",
+            SpecialFile => "special_file",
+            TooDeep => "too_deep",
+            Changed => "changed",
+            KindMismatch => "kind_mismatch",
+            DuplicateTarget => "duplicate_target",
+            InvalidPath => "invalid_path",
+            UnsupportedMethod => "unsupported_method",
+            BrowserNotClosed => "browser_not_closed",
+            FolderNotEmpty => "folder_not_empty",
+            Io => "io",
+        });
+    }
+
+    #[test]
+    fn root_status_serializes_snake_case_and_round_trips() {
+        use super::RootStatus;
+        assert_codes!(RootStatus {
+            Overwritten => "overwritten",
+            MayBeRecoverable => "may_be_recoverable",
+            NotStarted => "not_started",
+            Failed => "failed",
+        });
     }
 
     #[test]

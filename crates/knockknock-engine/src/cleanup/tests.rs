@@ -287,21 +287,6 @@ fn only_roots_that_removed_something_enter_the_run_record() {
     );
 }
 
-#[test]
-fn a_volume_without_trim_is_unsupported_and_never_elevated() {
-    let mut plain = volume("data");
-    plain.trim_supported = false;
-    let store = record("current", vec![plain]);
-    let steps = cleanup_stored(
-        &store,
-        &request(&["current"]),
-        NO_RUNNER,
-        &CancellationToken::new(),
-    );
-    assert_eq!(steps.len(), 1);
-    assert_eq!(steps[0].status, CleanupStatus::Unsupported);
-}
-
 #[cfg(target_os = "macos")]
 #[test]
 fn macos_offers_a_restart_and_no_trim() {

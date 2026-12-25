@@ -394,6 +394,11 @@ fn installed_browsers_are_closed() {
                 Some((program, base))
             });
         let Some((program, base)) = installed else {
+            // Every CI runner has all three, so there the test must close them.
+            assert!(
+                std::env::var_os("CI").is_none(),
+                "browser close: {id} is not installed on this runner"
+            );
             // Written past the capture so a run shows what it did not check.
             writeln!(
                 std::io::stderr(),
@@ -480,31 +485,4 @@ fn close_launched(id: &str, program: &Path, base: &Path, run: usize) {
         BrowserRunningStatus::Closed
     );
     assert_eq!(system.scan(), Some(Vec::new()), "{id} must be gone");
-}
-
-/// Prints what the check before every file costs on this system.
-#[test]
-fn the_check_before_each_file_is_timed() {
-    require_disposable();
-    let profiles = [std::env::temp_dir()];
-    let chrome = browser_by_id("chrome").expect("Chrome configuration");
-    // A directory that exists, so the processes are really listed.
-    let directory = tempfile::tempdir().expect("temporary directory");
-    std::fs::write(directory.path().join("chrome.exe"), b"").expect("write program name");
-    let installation = [directory.path().to_path_buf()];
-    let filter = os::Filter::of(&installation);
-    for (kind, filter) in [("every process", None), ("by name", Some(&filter))] {
-        let started = Instant::now();
-        for _ in 0..100 {
-            let mut system = Installed::new(&installation, chrome, &profiles);
-            system.filter = filter;
-            is_closed(&mut system);
-        }
-        writeln!(
-            std::io::stderr(),
-            "closed check, {kind}: {:?} per file",
-            started.elapsed() / 100
-        )
-        .expect("write timing");
-    }
 }

@@ -708,11 +708,13 @@ fn assert_engine_results(fs_name: &str, cases: &[RawCase], runs: &[CaseRun], aft
     for run in runs {
         let case = &cases[run.case_index];
         let content_after = case_content_total(case, after);
-        if run.status.outcome == Outcome::Overwritten {
+        // FAT32 and exFAT results never claim an overwrite, but it was measured
+        // to reach every content byte there (CI run 51762144012).
+        if run.status.outcome == Outcome::Overwritten || matches!(fs_name, "fat32" | "exfat") {
             assert_eq!(
                 content_after, 0,
-                "case {} on {fs_name} reported Overwritten with {content_after} content markers left",
-                case.name
+                "case {} on {fs_name} reported {} with {content_after} content markers left",
+                case.name, run.status.label
             );
         }
         if fs_name == "btrfs" || fs_name == "apfs" {
