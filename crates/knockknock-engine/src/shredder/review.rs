@@ -356,6 +356,8 @@ mod tests {
     }
 
     /// An item that cannot be looked at is never forecast as overwritten.
+    /// macOS blocks such a file before the forecast, so it has none there.
+    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn an_item_that_cannot_be_opened_is_forecast_as_unknown() {
         let temp = tempfile::tempdir().expect("temporary directory");
@@ -370,7 +372,7 @@ mod tests {
                 .open(&file)
                 .expect("hold the file")
         };
-        #[cfg(unix)]
+        #[cfg(target_os = "linux")]
         {
             use std::os::unix::fs::PermissionsExt;
             std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
