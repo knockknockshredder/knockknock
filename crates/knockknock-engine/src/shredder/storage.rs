@@ -78,6 +78,27 @@ pub fn volume_expectation(file_or_dir: &File) -> OverwriteExpectation {
     decide_volume(platform::volume_facts(file_or_dir))
 }
 
+/// The review's forecast for one selected item, from read-only queries: why its
+/// data may stay recoverable, and whether it is on NTFS. A folder is judged by
+/// its volume only.
+///
+/// The caller must refuse network targets first.
+pub(crate) fn forecast(node: &File, folder: bool) -> (Option<RecoverableReason>, bool) {
+    let facts = platform::volume_facts(node);
+    let ntfs = facts.is_some_and(|facts| facts.filesystem == Filesystem::Ntfs);
+    let volume = decide_volume(facts);
+    let reason = if folder {
+        match volume {
+            OverwriteExpectation::InPlace => None,
+            OverwriteExpectation::NotInPlace(reason) => Some(reason),
+        }
+    } else {
+        let backing = Backing(platform::external_backing(node));
+        record(volume, backing, || platform::file_facts(node)).err()
+    };
+    (reason, ntfs)
+}
+
 /// What a read-only handle showed about the file's content being kept outside
 /// the file, as with Windows `compact /exe`.
 ///

@@ -6,10 +6,12 @@ use crate::shredder::errors::ShredError;
 use crate::shredder::policy::{
     check_target, classify_target, ProtectedKind, Protection, TargetDecision,
 };
-use crate::shredder::types::FailureReason;
+use crate::shredder::storage;
+use crate::shredder::types::{FailureReason, RecoverableReason};
 use crate::shredder::validation::{classify_path, is_network_drive, PathClassification};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::fs::File;
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -45,6 +47,18 @@ pub struct BrowserToClose {
     pub name: String,
 }
 
+/// What is expected for one item that will be deleted. A forecast from before
+/// anything is opened for writing, not a result.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct ForecastItem {
+    pub path: String,
+    /// Judged by its volume only; the files inside were not looked at.
+    pub folder: bool,
+    /// Why the data may stay recoverable; `None` when overwriting in place is
+    /// expected.
+    pub reason: Option<RecoverableReason>,
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct DeletionReview {
     pub read_only: Vec<String>,
@@ -54,6 +68,9 @@ pub struct DeletionReview {
     pub cleanup: CleanupOffer,
     /// The stored protection value this review actually used.
     pub protect_system_files: bool,
+    pub forecast: Vec<ForecastItem>,
+    /// A selected item is on NTFS, where shadow copies may keep older versions.
+    pub shadow_copies_possible: bool,
 }
 
 pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> DeletionReview {
@@ -67,6 +84,8 @@ pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> Dele
             restart_to_finish: false,
         },
         protect_system_files: protection.protect_system_files,
+        forecast: Vec::new(),
+        shadow_copies_possible: false,
     };
     let mut record = RunRecord::new(RunId(String::new()));
     for path in &request.targets {
@@ -193,6 +212,17 @@ fn review_target(
     }
 
     record.add_removed(path, true, false);
+    let folder = metadata.is_dir();
+    let (reason, ntfs) = match open_to_inspect(path) {
+        Ok(node) => storage::forecast(&node, folder),
+        Err(_) => (Some(RecoverableReason::AllocationUnknown), false),
+    };
+    review.shadow_copies_possible |= ntfs;
+    review.forecast.push(ForecastItem {
+        path: path_str.to_string(),
+        folder,
+        reason,
+    });
     if metadata.is_file() {
         if is_read_only(&metadata) {
             review.read_only.push(path_str.to_string());
@@ -200,6 +230,27 @@ fn review_target(
     } else {
         collect_read_only(path, &mut review.read_only);
     }
+}
+
+/// A read-only handle on the item itself, never on the target of a link.
+fn open_to_inspect(path: &Path) -> std::io::Result<File> {
+    let mut options = File::options();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::{
+            FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
+        };
+        // Backup semantics is what lets a folder be opened.
+        options.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT | FILE_FLAG_BACKUP_SEMANTICS);
+    }
+    options.open(path)
 }
 
 fn is_read_only(metadata: &std::fs::Metadata) -> bool {
@@ -272,6 +323,119 @@ mod tests {
 
     fn path_string(path: &Path) -> String {
         path.to_string_lossy().into_owned()
+    }
+
+    #[test]
+    fn every_item_to_be_deleted_is_forecast() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let file = temp.path().join("file.txt");
+        std::fs::write(&file, b"data").expect("write file");
+        let folder = temp.path().join("folder");
+        std::fs::create_dir(&folder).expect("create folder");
+        std::fs::write(folder.join("inside.txt"), b"data").expect("write inside");
+        let missing = temp.path().join("missing");
+
+        let review = review_deletion(
+            &request(vec![
+                path_string(&file),
+                path_string(&folder),
+                path_string(&missing),
+            ]),
+            &protection(Vec::new(), true),
+        );
+
+        let listed: Vec<_> = review
+            .forecast
+            .iter()
+            .map(|item| (item.path.clone(), item.folder))
+            .collect();
+        assert_eq!(
+            listed,
+            [(path_string(&file), false), (path_string(&folder), true)]
+        );
+    }
+
+    /// An item that cannot be looked at is never forecast as overwritten.
+    #[test]
+    fn an_item_that_cannot_be_opened_is_forecast_as_unknown() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let file = temp.path().join("locked.txt");
+        std::fs::write(&file, b"data").expect("write file");
+        #[cfg(windows)]
+        let _held = {
+            use std::os::windows::fs::OpenOptionsExt;
+            File::options()
+                .read(true)
+                .share_mode(0)
+                .open(&file)
+                .expect("hold the file")
+        };
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
+                .expect("remove permissions");
+            if File::open(&file).is_ok() {
+                return; // root reads it anyway
+            }
+        }
+
+        let review = review_deletion(
+            &request(vec![path_string(&file)]),
+            &protection(Vec::new(), true),
+        );
+
+        assert_eq!(
+            review.forecast[0].reason,
+            Some(RecoverableReason::AllocationUnknown),
+            "{review:?}"
+        );
+    }
+
+    /// Small NTFS files live in the file record; whatever else the volume says,
+    /// such a file is not forecast as overwritten.
+    #[cfg(windows)]
+    #[test]
+    fn a_tiny_file_is_not_forecast_as_overwritten() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let file = temp.path().join("tiny.txt");
+        std::fs::write(&file, b"data").expect("write file");
+
+        let review = review_deletion(
+            &request(vec![path_string(&file)]),
+            &protection(Vec::new(), true),
+        );
+
+        assert!(review.forecast[0].reason.is_some(), "{review:?}");
+    }
+
+    /// Not a check of behaviour: prints what the forecast costs.
+    #[test]
+    #[ignore = "measurement"]
+    fn forecast_cost() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let targets: Vec<String> = (0..500)
+            .map(|index| {
+                let file = temp.path().join(format!("{index}.bin"));
+                std::fs::write(&file, vec![1u8; 8192]).expect("write file");
+                path_string(&file)
+            })
+            .collect();
+        let protection = protection(Vec::new(), true);
+        let start = std::time::Instant::now();
+        let review = review_deletion(&request(targets.clone()), &protection);
+        let all = start.elapsed();
+        let start = std::time::Instant::now();
+        for target in &targets {
+            let node = open_to_inspect(Path::new(target)).expect("open");
+            std::hint::black_box(storage::forecast(&node, false));
+        }
+        println!(
+            "review {all:?}, of which forecast {:?}, for {} files; first reason {:?}",
+            start.elapsed(),
+            targets.len(),
+            review.forecast[0].reason
+        );
     }
 
     #[test]
