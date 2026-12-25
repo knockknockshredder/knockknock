@@ -388,6 +388,8 @@ The PIN design includes:
 * use of the PIN in persisted-target encryption/key-derivation workflows;
 * explicit rekey behavior when the PIN changes.
 
+A PIN change spans two files, so it has a recorded middle state. The new hash is written first; while a saved list exists, `pin.json` keeps the previous hash and the salt of the list beside it until the re-encrypted list is durably in place. If the change is interrupted, the next PIN check or list save settles it from the disk alone: a list with the recorded salt is still under the previous PIN, so the previous hash is restored; otherwise the new hash stays. Only one PIN is accepted at any time. A list that cannot be read leaves the change unsettled and no PIN is accepted.
+
 Frontend PIN dialogs are user-interface gates.
 
 The Rust backend remains responsible for actual PIN validation.
