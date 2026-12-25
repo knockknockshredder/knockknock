@@ -457,7 +457,7 @@ close destructive write handle
    ↓
 note the file's size and write time
    ↓
-journal the pending names (one write for a folder's files)
+journal the pending names (one write for a run of a folder's files)
    ↓
 randomized rename
    ↓
@@ -602,7 +602,7 @@ The design intentionally does not present cancellation as data restoration.
 
 The journal tracks destructive operations that have been renamed but not fully cleaned up.
 
-The files of one folder are first overwritten one by one, then removed together:
+The files of one folder are first overwritten one by one, then removed together. A subfolder ends such a run: the files before it are removed before it is entered:
 
 ```text
 persist one entry per file, in one write

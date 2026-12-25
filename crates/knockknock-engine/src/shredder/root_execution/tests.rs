@@ -110,6 +110,10 @@ struct FakeIo {
     written_while_waiting: HashSet<u64>,
     /// The state of these files cannot be read once they wait for removal.
     unreadable_while_waiting: HashSet<u64>,
+    fail_rename_of: HashSet<u64>,
+    fail_unlink_of: HashSet<u64>,
+    /// The sync that fails, counted from 1.
+    fail_sync_at: Option<usize>,
 }
 
 impl FakeIo {
@@ -159,6 +163,9 @@ impl FakeIo {
             content: Mutex::new(HashMap::new()),
             written_while_waiting: HashSet::new(),
             unreadable_while_waiting: HashSet::new(),
+            fail_rename_of: HashSet::new(),
+            fail_unlink_of: HashSet::new(),
+            fail_sync_at: None,
         }
     }
 
@@ -195,6 +202,21 @@ impl FakeIo {
 
     fn unreadable_while_waiting(mut self, handle: u64) -> Self {
         self.unreadable_while_waiting.insert(handle);
+        self
+    }
+
+    fn fail_rename_of(mut self, handle: u64) -> Self {
+        self.fail_rename_of.insert(handle);
+        self
+    }
+
+    fn fail_unlink_of(mut self, handle: u64) -> Self {
+        self.fail_unlink_of.insert(handle);
+        self
+    }
+
+    fn fail_sync_at(mut self, nth: usize) -> Self {
+        self.fail_sync_at = Some(nth);
         self
     }
 
@@ -646,7 +668,10 @@ impl SecureTreeIo for FakeIo {
         self.record("rename");
         let mut events = self.events.lock().unwrap();
         events.rename_calls += 1;
-        if self.fail_rename || (self.fail_rollback && events.rename_calls > 1) {
+        if self.fail_rename
+            || self.fail_rename_of.contains(&node.id())
+            || (self.fail_rollback && events.rename_calls > 1)
+        {
             return Err(ShredError::ValidationFailed(
                 "injected rename failure".to_string(),
             ));
@@ -667,7 +692,7 @@ impl SecureTreeIo for FakeIo {
 
     fn unlink_leaf(&self, _parent: &DirHandle, node: &NodeHandle) -> Result<Removal, ShredError> {
         self.record("unlink");
-        if self.fail_unlink {
+        if self.fail_unlink || self.fail_unlink_of.contains(&node.id()) {
             return Err(ShredError::ValidationFailed(
                 "injected deletion failure".to_string(),
             ));
@@ -710,7 +735,7 @@ impl SecureTreeIo for FakeIo {
 
     fn sync_parent(&self, _parent: &DirHandle) -> Result<(), ShredError> {
         self.record("sync");
-        if self.fail_sync {
+        if self.fail_sync || self.fail_sync_at == Some(self.count("sync")) {
             return Err(ShredError::ValidationFailed(
                 "injected parent sync failure".to_string(),
             ));
@@ -3843,4 +3868,124 @@ fn content_written_into_a_selected_file_before_its_removal_is_not_reported_overw
     assert!(result.roots[0].root_removed);
     assert_eq!(result.roots[0].files_overwritten, 0);
     assert_eq!(result.roots[0].files_may_be_recoverable, 1);
+}
+
+/// A folder with `count` files, at handles 2 and up.
+fn folder_of(root: &Path, count: u64) -> FakeIo {
+    let names: Vec<String> = (2..count + 2)
+        .map(|handle| format!("file-{handle}"))
+        .collect();
+    let children = (2..count + 2)
+        .zip(&names)
+        .map(|(handle, name)| (handle, name.as_str()))
+        .collect();
+    (2..count + 2).fold(
+        FakeIo::new().root(root.to_path_buf(), 1, directory(1, children)),
+        |io, handle| io.add_node(handle, regular(u128::from(handle))),
+    )
+}
+
+#[test]
+fn the_files_before_a_subfolder_are_removed_before_it_is_entered() {
+    let root = home_child("flush-before-subfolder");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "file"), (3, "sub")]))
+        .add_node(2, regular(2))
+        .add_node(3, directory(3, vec![(4, "inner")]))
+        .add_node(4, regular(4));
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert!(result.roots[0].root_removed);
+    let calls = io.events.lock().unwrap().calls.clone();
+    let inner_opened = calls
+        .iter()
+        .enumerate()
+        .filter(|(_, call)| *call == "open_regular")
+        .nth(1)
+        .expect("the inner file is opened")
+        .0;
+    let first_unlink = calls.iter().position(|call| call == "unlink").unwrap();
+    assert!(first_unlink < inner_opened, "{calls:?}");
+}
+
+#[test]
+fn a_stop_removes_the_files_already_overwritten_and_starts_no_other() {
+    let root = home_child("stop-with-queued-files");
+    let token = CancellationToken::new();
+    let io = folder_of(&root, 4).cancel_on_nth("open_regular", 3, token.clone());
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let journal = JournalStore::at(directory.path().join("journal.json"));
+
+    let result = run_full(
+        request(&[(&root, TargetKind::Directory)]),
+        DeletionPolicy::default(),
+        &io,
+        &FakeShredder::new(),
+        &journal,
+        &NoopProgressReporter,
+        &token,
+        &automatic_classifier(),
+    );
+
+    let outcome = &result.roots[0];
+    assert_eq!(outcome.files_overwritten, 3);
+    assert_eq!(outcome.files_not_started, 1);
+    assert!(!outcome.root_removed);
+    assert_eq!(io.count("unlink"), 3);
+    assert!(journal.read().expect("journal").is_empty());
+}
+
+#[test]
+fn one_file_that_cannot_be_renamed_or_removed_does_not_stop_its_batch() {
+    let root = home_child("partial-batch");
+    let io = folder_of(&root, 3).fail_rename_of(2).fail_unlink_of(3);
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let journal = JournalStore::at(directory.path().join("journal.json"));
+
+    let result = run_with_journal(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+        &journal,
+    );
+
+    let outcome = &result.roots[0];
+    assert_eq!(outcome.files_overwritten, 1);
+    assert_eq!(outcome.files_failed, 2);
+    assert!(!outcome.root_removed);
+    // Both are back under their own names, so neither needs a record.
+    assert!(journal.read().expect("journal").is_empty());
+}
+
+#[test]
+fn an_unsynced_batch_removal_keeps_the_records_and_claims_nothing() {
+    let root = home_child("batch-sync-failure");
+    // The first sync follows the renames, the second the removals.
+    let io = folder_of(&root, 3).fail_sync_at(2);
+    let directory = tempfile::tempdir().expect("temporary directory");
+    let journal = JournalStore::at(directory.path().join("journal.json"));
+
+    let result = run_with_journal(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+        &journal,
+    );
+
+    let outcome = &result.roots[0];
+    assert_eq!(outcome.files_overwritten, 0);
+    assert_eq!(outcome.files_may_be_recoverable, 3);
+    assert_eq!(
+        outcome.recoverable_reasons,
+        [ReasonCountDto {
+            reason: RecoverableReason::RemovalNotConfirmed,
+            count: 3
+        }]
+    );
+    assert_eq!(journal.read().expect("journal").len(), 3);
 }

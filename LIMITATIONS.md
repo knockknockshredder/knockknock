@@ -302,7 +302,7 @@ KnockKnock uses journal-based tracking for interrupted cleanup operations.
 
 This is intended to make unresolved operations visible and recoverable at the **workflow** level.
 
-* The files of a folder are overwritten before any of them is renamed. After an interruption, overwritten files can remain under their original names, without a record; delete them again.
+* The files of a folder, up to its next subfolder, are overwritten before any of them is renamed. After an interruption, overwritten files can remain under their original names, without a record; delete them again.
 * Recovery removes only the renamed files that the journal records. It cannot tell whether their content was overwritten, so it never reports them as overwritten.
 * On Linux and macOS a different drive can reuse the device number and folder identifier of an unplugged one, such as at a drive root. The record is then dropped as already done, and the renamed file stays on the unplugged drive.
 * Two running copies of the app are not coordinated: one can recover a file the other is deleting.

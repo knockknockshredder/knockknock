@@ -1006,22 +1006,38 @@ impl Run<'_> {
             Ok(identity) if identity.mount_id() == directory.identity.mount_id() => {
                 match self.check_protection(&node, identity, directory.place, directory.stable_ids)
                 {
-                    Ok(place) => self.item(
-                        &Item {
-                            parent: dir,
-                            node,
-                            identity,
-                            path,
-                            depth: directory.depth + 1,
-                            stable_ids: directory.stable_ids,
-                            volume: directory.volume,
-                            place,
-                            within: directory.place,
-                            mount_root: false,
-                        },
-                        Some(queue),
-                        tally,
-                    ),
+                    Ok(place) => {
+                        // A crash or Stop inside a subfolder must not leave
+                        // the files before it overwritten and still named.
+                        let mut flushed = Presence::Gone;
+                        if identity.kind() == NodeKind::Directory {
+                            flushed = self.remove_queued(dir, queue, tally);
+                            queue.clear();
+                        }
+                        let presence = self.item(
+                            &Item {
+                                parent: dir,
+                                node,
+                                identity,
+                                path,
+                                depth: directory.depth + 1,
+                                stable_ids: directory.stable_ids,
+                                volume: directory.volume,
+                                place,
+                                within: directory.place,
+                                mount_root: false,
+                            },
+                            Some(queue),
+                            tally,
+                        );
+                        // A file that stayed keeps the folder, as this entry
+                        // would.
+                        if flushed == Presence::Left {
+                            Presence::Left
+                        } else {
+                            presence
+                        }
+                    }
                     Err(error) => {
                         if identity.kind() == NodeKind::RegularFile {
                             self.fail_file(tally, path, &error, false);
