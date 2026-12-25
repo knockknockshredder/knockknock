@@ -1046,6 +1046,17 @@ mod platform {
         }
 
         #[test]
+        fn fibre_channel_and_usb_over_network_disks_are_refused() {
+            let sysfs = Sysfs(tempfile::tempdir().unwrap());
+            let fibre = "pci0000:00/0000:00:03.0/host5/rport-5:0-1/target5:0:0/block/sdd";
+            let usbip = "platform/vhci_hcd.0/usb3/3-1/host6/target6:0:0/block/sde";
+            for disk in [fibre, usbip] {
+                sysfs.add(disk, &[], &[]);
+                assert_eq!(sysfs.check(disk), Some(false), "{disk}");
+            }
+        }
+
+        #[test]
         fn holes_in_a_file_show_as_sparse() {
             let run = |logical, physical, length| Range {
                 logical,
