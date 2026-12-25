@@ -72,6 +72,8 @@ pub struct ProtectedLocations {
     pub home: Vec<PathBuf>,
     /// The running program and its data folder.
     pub app: Vec<PathBuf>,
+    /// Folders for every account inside a protected users folder.
+    pub shared: Vec<PathBuf>,
     pub(crate) identities: HashMap<Identity, Marks>,
     /// The mount table; empty where paths are not views into a filesystem.
     pub(crate) mounts: Vec<Mount>,
@@ -132,6 +134,7 @@ pub(crate) struct Marks {
     /// the user's, not part of the system above it.
     media: bool,
     home: bool,
+    shared: bool,
     above_home: bool,
     system: bool,
     above_system: bool,
@@ -149,7 +152,8 @@ impl Place {
         // The home may itself lie under a system prefix. A home that is, or
         // contains, a system directory exempts nothing. A removable volume
         // mounted under a system folder is a place of its own.
-        let leaves_system = (marks.home || marks.media) && !marks.system && !marks.above_system;
+        let leaves_system =
+            (marks.home || marks.shared || marks.media) && !marks.system && !marks.above_system;
         Self {
             in_system: !leaves_system && (self.in_system || marks.system),
         }
@@ -245,17 +249,14 @@ impl ProtectedLocations {
         {
             return Some(Rule::MountRoot);
         }
-        if !self.home.is_empty() {
-            if self.home.iter().any(|home| within(home, path, fold)) {
-                return Some(Rule::Home);
-            }
-            // As in `Place::inside`, for text.
-            if self.home.iter().any(|home| {
-                within(path, home, fold)
-                    && !self.system.iter().any(|system| within(system, home, fold))
-            }) {
-                return None;
-            }
+        if self.home.iter().any(|home| within(home, path, fold)) {
+            return Some(Rule::Home);
+        }
+        // As in `Place::inside`, for text.
+        if self.home.iter().chain(&self.shared).any(|open| {
+            within(path, open, fold) && !self.system.iter().any(|system| within(system, open, fold))
+        }) {
+            return None;
         }
         self.system
             .iter()
@@ -357,6 +358,10 @@ impl ProtectedLocations {
         for path in &self.app {
             mark(path, |marks| marks.app = true)?;
         }
+        for path in &self.shared {
+            // Without its identity the folder only stays protected.
+            let _ = mark(path, |marks| marks.shared = true);
+        }
         for path in &self.mount_roots {
             // A volume that cannot be opened now (locked, not ready, another
             // user's) cannot be walked into either; its path stays protected.
@@ -419,6 +424,11 @@ impl ProtectedLocations {
             system: positions(&self.system),
             app: positions(&self.app),
             home,
+            shared: self
+                .shared
+                .iter()
+                .filter_map(|shared| self.position(shared))
+                .collect(),
             ..ProtectedLocations::default()
         }
     }
@@ -513,7 +523,8 @@ impl ProtectedLocations {
         } else if marks.home || marks.above_home {
             Some(Rule::Home)
         } else {
-            (marks.system || marks.above_system || place.in_system).then_some(Rule::System)
+            (marks.system || marks.above_system || (place.in_system && !marks.shared))
+                .then_some(Rule::System)
         };
         let by_path = self.text_rule(reported, IGNORES_CASE || fold_case)?;
         let rule = by_identity
@@ -552,14 +563,17 @@ impl ProtectedLocations {
     pub fn detect() -> Result<Self, ShredError> {
         let home = account_home().map_err(detection_error)?;
         let mounts = mounts().map_err(detection_error)?;
-        Self::from_paths(
+        let mut locations = Self::from_paths(
             system_paths(&home, &mounts.0).map_err(detection_error)?,
             Some(home),
             app_locations().map_err(detection_error)?,
             mounts.0.iter().map(|(path, _)| path.clone()).collect(),
         )
-        .map_err(detection_error)?
-        .recorded_on(mounts)
+        .map_err(detection_error)?;
+        if cfg!(target_os = "macos") {
+            locations.shared = vec![PathBuf::from("/Users/Shared")];
+        }
+        locations.recorded_on(mounts)
     }
 
     /// The protected locations from the names the system reports. Each
@@ -666,9 +680,14 @@ fn is_unreadable_volume(error: &io::Error) -> bool {
     )
 }
 
+/// A dead FUSE mount or a stale network mount, such as another account's
+/// home, cannot be reached either; its path stays protected.
 #[cfg(not(windows))]
-fn is_unreadable_volume(_error: &io::Error) -> bool {
-    false
+fn is_unreadable_volume(error: &io::Error) -> bool {
+    matches!(
+        error.kind(),
+        io::ErrorKind::NotConnected | io::ErrorKind::StaleNetworkFileHandle
+    )
 }
 
 fn detection_error(error: io::Error) -> ShredError {
@@ -811,11 +830,8 @@ fn linux_system_paths(
     // resolved, this account's own home is listed as another's.
     let home = resolve(home)?;
     // There is no shared folder to leave out.
-    match account_folders(&resolve(users)?, &home, &home) {
-        Ok(folders) => paths.extend(folders),
-        Err(error) if error.kind() == io::ErrorKind::NotFound => {}
-        Err(error) => return Err(error),
-    }
+    let listed = resolve(users).and_then(|users| account_folders(&users, &home, &home));
+    paths.extend(or_users_folder(users, listed));
     Ok(paths)
 }
 
@@ -881,7 +897,8 @@ fn account_database_homes() -> io::Result<Vec<PathBuf>> {
 #[cfg(any(target_os = "macos", test))]
 fn macos_system_paths(users: &Path, home: &Path) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = MACOS_SYSTEM_PATHS.iter().map(PathBuf::from).collect();
-    paths.extend(account_folders(users, home, &users.join("Shared"))?);
+    let listed = account_folders(users, home, &users.join("Shared"));
+    paths.extend(or_users_folder(users, listed));
     Ok(paths)
 }
 
@@ -974,6 +991,17 @@ fn local_drive_roots(points: &[(PathBuf, bool)]) -> Vec<PathBuf> {
     roots
 }
 
+/// The listed folders of the other accounts. A users folder that cannot be
+/// listed is protected whole: what is not known stays refused.
+#[cfg(any(target_os = "linux", target_os = "macos", test))]
+fn or_users_folder(users: &Path, listed: io::Result<Vec<PathBuf>>) -> Vec<PathBuf> {
+    match listed {
+        Ok(folders) => folders,
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Vec::new(),
+        Err(_) => vec![users.to_path_buf()],
+    }
+}
+
 /// Folders directly under `root` that belong to other accounts: this
 /// account's home, the shared folder and anything swallowing the home are
 /// left out.
@@ -983,8 +1011,11 @@ fn account_folders(root: &Path, home: &Path, excluded: &Path) -> io::Result<Vec<
     let mut folders = Vec::new();
     for entry in std::fs::read_dir(root)? {
         let entry = entry?;
-        let kind = entry.file_type()?;
-        if !kind.is_dir() || kind.is_symlink() {
+        // An entry of unknown kind is kept: it may be a folder.
+        if entry
+            .file_type()
+            .is_ok_and(|kind| !kind.is_dir() || kind.is_symlink())
+        {
             continue;
         }
         let path = entry.path();
@@ -2445,23 +2476,135 @@ mod tests {
         }
     }
 
+    /// Takes away the right to list `folder`, but not to pass through it, as
+    /// mode 0711 does for other accounts. None when the runner lists it all
+    /// the same, which root does.
     #[cfg(unix)]
-    #[test]
-    fn an_unreadable_users_folder_fails_the_detection() {
+    fn unlistable<T>(folder: &Path, run: impl FnOnce() -> T) -> Option<T> {
         use std::os::unix::fs::PermissionsExt;
-        let directory = tempfile::tempdir().expect("temporary directory");
-        let users = directory.path().join("home");
-        std::fs::create_dir(&users).expect("create folder");
         let mode = |mode| {
-            std::fs::set_permissions(&users, std::fs::Permissions::from_mode(mode))
+            std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode))
                 .expect("set permissions")
         };
-        mode(0o000);
-        // Root reads it all the same.
-        let readable = std::fs::read_dir(&users).is_ok();
-        let found = linux_system_paths(&users, Vec::new(), Path::new("/no-such-home"));
-        mode(0o700);
-        assert_eq!(found.is_err(), !readable);
+        mode(0o111);
+        let result = std::fs::read_dir(folder).is_err().then(run);
+        mode(0o755);
+        if result.is_none() {
+            eprintln!("skipped: this account lists a folder without read permission");
+        }
+        result
+    }
+
+    /// The check deletion applies to `path`, on the identities of the folders
+    /// passed to reach it. The handle adapter itself lists those folders.
+    #[cfg(unix)]
+    fn decide(at: &ProtectedLocations, path: &Path, protect: bool) -> Result<(), FailureReason> {
+        at.check_requested(path, protect)?;
+        let identity = |path: &Path| identity_of(path).expect("identity");
+        let mut ancestors: Vec<Identity> = path.ancestors().skip(1).map(identity).collect();
+        ancestors.reverse();
+        let place = at.enter(&ancestors)?;
+        at.check_root(place, identity(path), path, false, protect, false)
+            .map(|_| ())
+    }
+
+    /// A users folder with this home and another one, also reached by a link.
+    #[cfg(unix)]
+    fn users_with_two_homes() -> (tempfile::TempDir, PathBuf, PathBuf) {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = resolve(directory.path()).expect("resolve");
+        let users = root.join("var-home");
+        for name in ["me", "other"] {
+            std::fs::create_dir_all(users.join(name)).expect("create folder");
+            std::fs::write(users.join(name).join("file"), b"x").expect("write file");
+        }
+        let link = root.join("home");
+        std::os::unix::fs::symlink(&users, &link).expect("link the users folder");
+        (directory, users, link)
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_users_folder_is_protected_but_for_this_home() {
+        let (_directory, users, link) = users_with_two_homes();
+        for (listed, home) in [(&users, &users), (&link, &users), (&link, &link)] {
+            let home = home.join("me");
+            unlistable(&users, || {
+                assert_eq!(users_folders(listed, &home), std::slice::from_ref(listed));
+                let at = ProtectedLocations::from_paths(
+                    users_folders(listed, &home),
+                    Some(home.clone()),
+                    Vec::new(),
+                    Vec::new(),
+                )
+                .and_then(|at| at.record(Vec::new(), &[], &identity_of))
+                .expect("record the locations");
+                assert_eq!(decide(&at, &home.join("file"), true), Ok(()));
+                for refused in [users.join("other"), users.join("other").join("file")] {
+                    assert_eq!(
+                        decide(&at, &refused, true),
+                        Err(FailureReason::ProtectedSystem),
+                        "{}",
+                        refused.display()
+                    );
+                    assert_eq!(decide(&at, &refused, false), Ok(()));
+                }
+            });
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_on_a_dead_mount_keeps_its_name_protected() {
+        let home = Path::new("/no-such-users/gone");
+        for code in [libc::ENOTCONN, libc::ESTALE] {
+            let dead = || io::Error::from_raw_os_error(code);
+            assert_eq!(
+                resolve_system_with(home, |_| Err(dead())).expect("the reported path is kept"),
+                home
+            );
+            let fails = |path: &Path| -> io::Result<Identity> {
+                if path.starts_with(home) {
+                    Err(dead())
+                } else {
+                    Err(io::ErrorKind::NotFound.into())
+                }
+            };
+            let at = ProtectedLocations {
+                system: vec![home.to_path_buf()],
+                ..ProtectedLocations::default()
+            }
+            .record(Vec::new(), &[], &fails)
+            .expect("the home is kept by name");
+            assert_eq!(classify_target(&home.join("x"), &at), SYSTEM);
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn an_unlistable_macos_users_folder_leaves_the_shared_folder_usable() {
+        let (_directory, users, _link) = users_with_two_homes();
+        let shared = users.join("Shared");
+        std::fs::create_dir(&shared).expect("create folder");
+        std::fs::write(shared.join("file"), b"x").expect("write file");
+        let home = users.join("me");
+        unlistable(&users, || {
+            let system = macos_system_paths(&users, &home).expect("macOS system paths");
+            let at = ProtectedLocations {
+                shared: vec![shared.clone()],
+                ..ProtectedLocations::from_paths(system, Some(home.clone()), Vec::new(), Vec::new())
+                    .expect("fake locations")
+            }
+            .record(Vec::new(), &[], &identity_of)
+            .expect("record the locations");
+            for allowed in [&shared, &shared.join("file"), &home.join("file")] {
+                assert_eq!(decide(&at, allowed, true), Ok(()), "{}", allowed.display());
+            }
+            assert_eq!(
+                decide(&at, &users.join("other").join("file"), true),
+                Err(FailureReason::ProtectedSystem)
+            );
+        });
     }
 
     #[cfg(target_os = "linux")]
