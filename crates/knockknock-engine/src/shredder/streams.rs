@@ -49,6 +49,19 @@ pub struct StreamFailure {
     pub error: ShredError,
     /// What was written all the same, into any stream of the node.
     pub bytes: u64,
+    /// The worst write check of all streams; `Failed` only if one really failed.
+    pub write_check: WriteCheckOutcome,
+}
+
+impl StreamFailure {
+    /// A failure before anything was written or checked.
+    fn unwritten(error: ShredError) -> Self {
+        Self {
+            error,
+            bytes: 0,
+            write_check: WriteCheckOutcome::NotRun,
+        }
+    }
 }
 
 /// One overwritten stream, or the sum of them.
@@ -106,7 +119,7 @@ pub fn overwrite_named_streams(
     node: BorrowedHandle,
     policy: DeletionPolicy,
 ) -> Result<OverwrittenStreams, StreamFailure> {
-    let listed = list_streams(node).map_err(|error| StreamFailure { error, bytes: 0 })?;
+    let listed = list_streams(node).map_err(StreamFailure::unwritten)?;
     let mut found = Vec::new();
     let all = total(listed.iter().map(|(name, _)| {
         overwrite_stream(node, name, policy).map(|(expectation, written)| {
@@ -124,7 +137,7 @@ pub fn overwrite_named_streams(
 }
 
 /// Add up the streams. Every one is tried; the first failure is returned, with
-/// the bytes written into all of them.
+/// the bytes and the worst write check of all of them.
 fn total(
     streams: impl Iterator<Item = Result<Written, StreamFailure>>,
 ) -> Result<Written, StreamFailure> {
@@ -139,8 +152,13 @@ fn total(
                 all.bytes += written.bytes;
                 all.write_check = all.write_check.max(written.write_check);
             }
-            Err(StreamFailure { error, bytes }) => {
+            Err(StreamFailure {
+                error,
+                bytes,
+                write_check,
+            }) => {
                 all.bytes += bytes;
+                all.write_check = all.write_check.max(write_check);
                 failure = failure.or(Some(error));
             }
         }
@@ -149,6 +167,7 @@ fn total(
         Some(error) => Err(StreamFailure {
             error,
             bytes: all.bytes,
+            write_check: all.write_check,
         }),
         None => Ok(all),
     }
@@ -193,8 +212,8 @@ fn overwrite_stream(
 ) -> Result<(OverwriteExpectation, Written), StreamFailure> {
     // Only for error messages; nothing is opened by this.
     let label = PathBuf::from(OsString::from_wide(name));
-    let unwritten = |error| StreamFailure { error, bytes: 0 };
-    let io_error = |error| unwritten(ShredError::from_io_error(label.clone(), error));
+    let io_error =
+        |error| StreamFailure::unwritten(ShredError::from_io_error(label.clone(), error));
     let mut stream = open_stream(node, name).map_err(io_error)?;
     let before = record_before_write(&stream, Backing::named_stream()).map_err(io_error)?;
     let outcome = engine::overwrite_file(
@@ -204,7 +223,7 @@ fn overwrite_stream(
         &NoopProgressReporter,
         &label,
     )
-    .map_err(unwritten)?;
+    .map_err(StreamFailure::unwritten)?;
     let written = judge(outcome, label)?;
     Ok((before.after_sync(&stream), written))
 }
@@ -221,6 +240,7 @@ fn judge(mut outcome: OverwriteOutcome, label: PathBuf) -> Result<Written, Strea
                 .pop()
                 .unwrap_or(ShredError::WriteCheckFailed { path: label }),
             bytes: outcome.bytes_written,
+            write_check: outcome.write_check,
         });
     }
     Ok(Written {
@@ -438,7 +458,11 @@ mod tests {
             (OverwriteState::Partial, NotRun),
         ] {
             let failure = judged(state, check).expect_err("not overwritten");
-            assert_eq!(failure.bytes, 7, "{state:?} {check:?}");
+            assert_eq!(
+                (failure.bytes, failure.write_check),
+                (7, check),
+                "{state:?}"
+            );
         }
         for check in [NotRun, Passed, PassedCached] {
             let written = judged(OverwriteState::Completed, check).expect("overwritten");
@@ -460,6 +484,7 @@ mod tests {
                     path: PathBuf::from("s"),
                 },
                 bytes,
+                write_check: WriteCheckOutcome::NotRun,
             })
         };
         let failure =
@@ -478,6 +503,35 @@ mod tests {
         });
         let all = total(streams.into_iter()).expect("no failure");
         assert_eq!(all.write_check, PassedCached);
+    }
+
+    #[test]
+    fn a_failure_keeps_the_worst_write_check_of_every_stream() {
+        use WriteCheckOutcome::{Failed, NotRun, PassedCached};
+        let written = || {
+            Ok(Written {
+                bytes: 1,
+                write_check: PassedCached,
+            })
+        };
+        let failed = |write_check| {
+            Err(StreamFailure {
+                error: ShredError::WriteCheckFailed {
+                    path: PathBuf::from("s"),
+                },
+                bytes: 1,
+                write_check,
+            })
+        };
+        let worst = |streams: [Result<Written, StreamFailure>; 2]| {
+            total(streams.into_iter())
+                .expect_err("one stream failed")
+                .write_check
+        };
+        assert_eq!(worst([failed(NotRun), written()]), PassedCached);
+        assert_eq!(worst([written(), failed(Failed)]), Failed);
+        // The first failure gives the error, not the write check.
+        assert_eq!(worst([failed(NotRun), failed(Failed)]), Failed);
     }
 
     fn open_node(path: &std::path::Path) -> File {

@@ -169,7 +169,7 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
         #[cfg(windows)]
         let (stream_bytes, stream_check) = match &streams {
             Ok(streams) => (streams.bytes(), streams.write_check()),
-            Err(failure) => (failure.bytes, WriteCheckOutcome::NotRun),
+            Err(failure) => (failure.bytes, failure.write_check),
         };
         #[cfg(not(windows))]
         let (stream_bytes, stream_check) = (0, WriteCheckOutcome::NotRun);
