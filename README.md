@@ -140,11 +140,11 @@ The write check reads back data from the final logical file range after the last
 
 Download the latest release from the [Releases page](https://github.com/knockknockshredder/knockknock/releases/latest).
 
-| Platform                | Release file                    | Run                                                         |
-| ----------------------- | ------------------------------- | ----------------------------------------------------------- |
-| **Windows x64**         | `KnockKnock-windows-x64.exe`    | Place in a writable folder and run                          |
-| **macOS Apple Silicon** | `KnockKnock-macos-arm64.dmg`    | Open the DMG and drag `KnockKnock.app` to a writable folder |
-| **Linux x64**           | `KnockKnock-linux-x64.AppImage` | Make executable and run                                     |
+| Platform                | Release file                          | Run                                                         |
+| ----------------------- | ------------------------------------- | ----------------------------------------------------------- |
+| **Windows x64**         | `KnockKnock_<version>_x64.exe`        | Place in a writable folder and run                          |
+| **macOS Apple Silicon** | `KnockKnock_<version>_aarch64.dmg`    | Open the DMG and drag `KnockKnock.app` to a writable folder |
+| **Linux x64**           | `KnockKnock_<version>_amd64.AppImage` | Make executable and run                                     |
 
 > **Note:** current Windows and macOS builds are unsigned, so the operating system may display a security warning.
 
@@ -163,8 +163,8 @@ Windows SmartScreen may warn about the current unsigned build.
 #### Linux
 
 ```bash
-chmod +x KnockKnock-linux-x64.AppImage
-./KnockKnock-linux-x64.AppImage
+chmod +x KnockKnock_*_amd64.AppImage
+./KnockKnock_*_amd64.AppImage
 ```
 
 ---

@@ -5,7 +5,11 @@ All notable changes to KnockKnock will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.7.0] — 2026-12-25
+
+### "Reliable Deletion & Honest Results"
+
+One failed item no longer stops the rest, each result says whether data was really overwritten, and the Recycle Bin / Trash can be deleted from the Files section.
 
 ### Added
 
@@ -34,6 +38,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 
 - **Linux startup** — The app no longer exits during startup with "a webview with label `main` already exists", and no longer creates a web data folder in `~/.local/share` while starting.
+- **Interrupted PIN change** — If KnockKnock closes during a PIN change, one PIN still opens the saved list afterwards. Before, the list could become unreadable. A second PIN change is refused while one is running.
 - **FAT32 and exFAT on Windows** — A mounted FAT32 volume no longer stops deletion, and a drive that cannot answer for its system folders no longer stops deletion on other drives.
 
 ## [0.6.0] — 2026-08-16
