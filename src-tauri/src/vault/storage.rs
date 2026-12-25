@@ -241,14 +241,14 @@ impl VaultStore {
             .map_err(|e| format!("Failed to delete vault: {}", e))
     }
 
-    /// `Err` means the vault is still there, unchanged.
+    /// `Err` means the list was not removed: the vault, if there was one, is
+    /// still there, unchanged.
     fn erase_with_io(&self, io: &dyn VaultIo) -> std::io::Result<Option<EraseWarning>> {
         // Temporary files go first: once the vault is gone, a start-up could
-        // take one of them for an unfinished save.
-        let mut erased = match erase::leftovers(&self.vault_path) {
-            Ok(leftovers) => erase_all(&leftovers, io),
-            Err(_) => false,
-        };
+        // take one of them for an unfinished save. One that could not be
+        // retired keeps the vault in place.
+        let leftovers = erase::retire_leftovers(&self.vault_path, io)?;
+        let mut erased = erase_all(&leftovers, io);
         match erase::erase_file(&self.vault_path, io) {
             Ok(()) => {}
             Err(EraseError::Kept(error)) => return Err(error),
@@ -383,6 +383,8 @@ pub(crate) enum VaultIoFailure {
     CleanupTemp,
     Overwrite,
     RenameErase,
+    /// Renaming a temporary copy fails; renaming the vault itself works.
+    RenameLeftover,
 }
 
 pub(crate) trait VaultIo: EraseSteps {
@@ -524,6 +526,11 @@ impl EraseSteps for FaultInjectingVaultIo {
     fn rename(&self, from: &Path, to: &Path) -> std::io::Result<()> {
         if self.failures.contains(&VaultIoFailure::RenameErase) {
             return Err(std::io::Error::other("fault at RenameErase"));
+        }
+        if self.failures.contains(&VaultIoFailure::RenameLeftover)
+            && from.extension().is_some_and(|extension| extension == "tmp")
+        {
+            return Err(std::io::Error::other("fault at RenameLeftover"));
         }
         ProductionVaultIo.rename(from, to)
     }

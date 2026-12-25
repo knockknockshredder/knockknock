@@ -392,7 +392,9 @@ fn fault_injecting_vault_io_covers_atomic_write_operations() {
             VaultIoFailure::CleanupTemp => adapter
                 .cleanup_temp(&temporary_path)
                 .expect_err("cleanup fault should fail"),
-            VaultIoFailure::Overwrite | VaultIoFailure::RenameErase => unreachable!(),
+            VaultIoFailure::Overwrite
+            | VaultIoFailure::RenameErase
+            | VaultIoFailure::RenameLeftover => unreachable!(),
         };
         assert!(matches!(error, VaultError::Io { .. }));
         let _ = fs::remove_file(&temporary_path);
@@ -744,6 +746,45 @@ fn a_failed_erase_is_reported_and_retried_at_the_next_start() {
 
     witness.assert_overwritten();
     assert!(file_names(&tempdir).is_empty());
+}
+
+/// A complete copy that a crash left behind must not bring a cleared list back.
+fn store_with_temporary_copy() -> (TempDir, VaultStore) {
+    let (tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    fs::copy(store.path(), tempdir.path().join(".vault.json.1.2.tmp")).unwrap();
+    (tempdir, store)
+}
+
+#[test]
+fn a_temporary_copy_that_cannot_be_erased_never_restores_a_cleared_list() {
+    let (tempdir, store) = store_with_temporary_copy();
+    let adapter = FaultInjectingVaultIo::failing_at(VaultIoFailure::Overwrite);
+
+    let warning = store.clear_with_io(&adapter).unwrap();
+
+    assert_eq!(warning, Some(EraseWarning::SavedListEraseFailed));
+    assert_eq!(store.recover().unwrap(), None);
+    assert!(loaded(&store).is_empty());
+    assert!(file_names(&tempdir).is_empty());
+}
+
+/// The list is then reported as not removed, and stays the one in use.
+#[test]
+fn the_vault_is_kept_when_a_temporary_copy_cannot_be_retired() {
+    for failure in [VaultIoFailure::RenameLeftover, VaultIoFailure::SyncParent] {
+        let (tempdir, store) = store_with_temporary_copy();
+        let adapter =
+            FaultInjectingVaultIo::failing_at_operations(&[failure, VaultIoFailure::Overwrite]);
+
+        assert!(store.save_v2_with_io(&[], PIN, &adapter).is_err());
+        assert!(store.clear_with_io(&adapter).is_err());
+
+        assert!(store.path().exists(), "{failure:?}");
+        assert_eq!(store.recover().unwrap(), None);
+        assert_eq!(loaded(&store), list("first"));
+        assert_eq!(file_names(&tempdir), ["vault.json"]);
+    }
 }
 
 #[test]
@@ -1117,8 +1158,8 @@ fn an_interrupted_erase_leaves_the_old_list_or_an_empty_one() {
         },
         &[list("first"), Vec::new()],
     );
-    // overwrite and remove the stale file; rename, sync, overwrite, remove
-    assert_eq!(steps, 6);
+    // stale file and vault alike: rename, sync, overwrite, remove
+    assert_eq!(steps, 8);
 }
 
 /// Loading an empty list here would let the next empty save erase the only

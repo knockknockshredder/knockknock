@@ -17,6 +17,7 @@ use crate::shredder::ShredResult;
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 /// The filesystem operations, replaceable so tests can stop at any of them.
@@ -161,6 +162,29 @@ pub fn leftovers(path: &Path) -> io::Result<Vec<PathBuf>> {
     Ok(found)
 }
 
+/// Give every leftover for `path` an erase name, so that none can be restored,
+/// make that durable and return them. `path` must not be removed if this
+/// fails.
+pub fn retire_leftovers(
+    path: &Path,
+    steps: &(impl EraseSteps + ?Sized),
+) -> io::Result<Vec<PathBuf>> {
+    let mut found = leftovers(path)?;
+    for leftover in &mut found {
+        if !is_erase_name(leftover, path) {
+            let target = erase_name(path);
+            steps.rename(leftover, &target)?;
+            *leftover = target;
+        }
+    }
+    if let Some(last) = found.last() {
+        // One sync covers the renames. It goes through `path` where it exists,
+        // because a leftover may be one that cannot be opened.
+        steps.sync_rename(if path.exists() { path } else { last })?;
+    }
+    Ok(found)
+}
+
 /// Whether `leftover` holds content that was being removed, which must never
 /// be restored.
 pub fn is_erase_name(leftover: &Path, path: &Path) -> bool {
@@ -172,10 +196,14 @@ fn erase_name(path: &Path) -> PathBuf {
         .duration_since(UNIX_EPOCH)
         .map(|duration| duration.as_nanos())
         .unwrap_or_default();
+    // A rename replaces an existing file, and two names can be asked for within
+    // one tick of the clock.
+    static SEQUENCE: AtomicU64 = AtomicU64::new(0);
     path.with_file_name(format!(
-        ".{}.erase-{}-{nanos}.tmp",
+        ".{}.erase-{}-{nanos}-{}.tmp",
         file_name(path),
-        std::process::id()
+        std::process::id(),
+        SEQUENCE.fetch_add(1, Ordering::Relaxed)
     ))
 }
 
