@@ -101,7 +101,13 @@ export function PinSetup({ open, onOpenChange, onPinSet, requireOldPin = false }
     !submitting;
 
   return (
-    <Dialog open={open} onOpenChange={onOpenChange}>
+    <Dialog
+      open={open}
+      onOpenChange={(next) => {
+        // A running change cannot be cancelled.
+        if (next || !submitting) onOpenChange(next);
+      }}
+    >
       <DialogContent>
         <DialogHeader>
           <DialogTitle className="flex items-center gap-2">

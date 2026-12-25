@@ -610,6 +610,34 @@ describe("saved list erasing", () => {
     expect(warnings()).toHaveLength(1);
   });
 
+  it("rejects a second PIN change while one is running", async () => {
+    const rekey = deferred<{ durability_warning: null; erase_warning: null }>();
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(false);
+      if (command === "change_pin") return rekey.promise;
+      return Promise.resolve(undefined);
+    });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("111111");
+    });
+
+    let first!: Promise<unknown>;
+    await act(async () => {
+      first = latest.changeVaultPin("111111", "222222");
+    });
+    await act(async () => {
+      await expect(
+        latest.changeVaultPin("111111", "333333")
+      ).rejects.toThrow("already running");
+    });
+
+    await act(async () => {
+      rekey.resolve({ durability_warning: null, erase_warning: null });
+      await first;
+    });
+  });
+
   it("returns a PIN change whose follow-up save fails and keeps the new PIN", async () => {
     let failSave = false;
     invokeMock.mockImplementation((command: string) => {

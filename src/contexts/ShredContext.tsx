@@ -554,7 +554,11 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
   const changeVaultPin = useCallback(
     (oldPin: string, newPin: string): Promise<PinChangeOutcome> => {
-      if (pinChangePromiseRef.current) return pinChangePromiseRef.current;
+      // Handing out the running change would report success for a PIN
+      // that is being ignored.
+      if (pinChangePromiseRef.current) {
+        return Promise.reject(new Error("A PIN change is already running"));
+      }
 
       let tracked!: Promise<PinChangeOutcome>;
       tracked = (async () => {
