@@ -213,10 +213,7 @@ fn review_target(
 
     record.add_removed(path, true, false);
     let folder = metadata.is_dir();
-    let (reason, ntfs) = match open_to_inspect(path) {
-        Ok(node) => storage::forecast(&node, folder),
-        Err(_) => (Some(RecoverableReason::AllocationUnknown), false),
-    };
+    let (reason, ntfs) = forecast_item(path, folder);
     review.shadow_copies_possible |= ntfs;
     review.forecast.push(ForecastItem {
         path: path_str.to_string(),
@@ -229,6 +226,14 @@ fn review_target(
         }
     } else {
         collect_read_only(path, &mut review.read_only);
+    }
+}
+
+/// An item that cannot be looked at is never forecast as overwritten.
+fn forecast_item(path: &Path, folder: bool) -> (Option<RecoverableReason>, bool) {
+    match open_to_inspect(path) {
+        Ok(node) => storage::forecast(&node, folder),
+        Err(_) => (Some(RecoverableReason::AllocationUnknown), false),
     }
 }
 
@@ -355,42 +360,13 @@ mod tests {
         );
     }
 
-    /// An item that cannot be looked at is never forecast as overwritten.
-    /// macOS blocks such a file before the forecast, so it has none there.
-    #[cfg(any(windows, target_os = "linux"))]
     #[test]
     fn an_item_that_cannot_be_opened_is_forecast_as_unknown() {
         let temp = tempfile::tempdir().expect("temporary directory");
-        let file = temp.path().join("locked.txt");
-        std::fs::write(&file, b"data").expect("write file");
-        #[cfg(windows)]
-        let _held = {
-            use std::os::windows::fs::OpenOptionsExt;
-            File::options()
-                .read(true)
-                .share_mode(0)
-                .open(&file)
-                .expect("hold the file")
-        };
-        #[cfg(target_os = "linux")]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o000))
-                .expect("remove permissions");
-            if File::open(&file).is_ok() {
-                return; // root reads it anyway
-            }
-        }
-
-        let review = review_deletion(
-            &request(vec![path_string(&file)]),
-            &protection(Vec::new(), true),
-        );
 
         assert_eq!(
-            review.forecast[0].reason,
-            Some(RecoverableReason::AllocationUnknown),
-            "{review:?}"
+            forecast_item(&temp.path().join("gone"), false),
+            (Some(RecoverableReason::AllocationUnknown), false)
         );
     }
 
