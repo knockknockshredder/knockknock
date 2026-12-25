@@ -15,6 +15,7 @@ use knockknock_engine::shredder::root_execution::types::{
     TargetKind, VaultError, VaultSchemaSource, VaultTarget,
 };
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
 use std::fs::File;
 use std::io::Write;
 use std::path::{Path, PathBuf};
@@ -60,6 +61,14 @@ pub struct RekeyOutcome {
 /// One writer at a time, so that tidying up cannot take a temporary file a
 /// save is still using.
 static VAULT_LOCK: Mutex<()> = Mutex::new(());
+
+/// Vaults whose replaced content was left in free space without the user being
+/// told, until the next successful save says so.
+static UNREPORTED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
+
+fn unreported() -> MutexGuard<'static, BTreeSet<PathBuf>> {
+    UNREPORTED.lock().unwrap_or_else(PoisonError::into_inner)
+}
 
 fn lock() -> MutexGuard<'static, ()> {
     VAULT_LOCK.lock().unwrap_or_else(PoisonError::into_inner)
@@ -148,15 +157,29 @@ impl VaultStore {
                 erase_warning,
             }),
             // The old content is left alone when the new one may not be durable.
-            Err(error @ VaultError::Committed { .. }) => Ok(RekeyOutcome {
-                durability_warning: Some(error.to_string()),
-                erase_warning: Some(EraseWarning::SavedListEraseFailed),
-            }),
+            Err(error @ VaultError::Committed { .. }) => {
+                unreported().remove(&self.vault_path);
+                Ok(RekeyOutcome {
+                    durability_warning: Some(error.to_string()),
+                    erase_warning: Some(EraseWarning::SavedListEraseFailed),
+                })
+            }
             Err(error) => Err(error),
         }
     }
 
     pub(crate) fn save_v2_with_io(
+        &self,
+        targets: &[VaultTarget],
+        pin: &str,
+        io: &dyn VaultIo,
+    ) -> Result<Option<EraseWarning>, VaultError> {
+        let warning = self.write_v2(targets, pin, io)?;
+        let owed = unreported().remove(&self.vault_path);
+        Ok(warning.or(owed.then_some(EraseWarning::SavedListEraseFailed)))
+    }
+
+    fn write_v2(
         &self,
         targets: &[VaultTarget],
         pin: &str,
@@ -223,10 +246,15 @@ impl VaultStore {
             Err(ReplaceError::Replace(error)) => {
                 Err(save_failure_with_cleanup(io, &temporary_path, error))
             }
-            Err(ReplaceError::NotDurable(source)) => Err(VaultError::Committed {
-                path: self.vault_path.clone(),
-                source,
-            }),
+            Err(ReplaceError::NotDurable(source)) => {
+                if had_vault {
+                    unreported().insert(self.vault_path.clone());
+                }
+                Err(VaultError::Committed {
+                    path: self.vault_path.clone(),
+                    source,
+                })
+            }
         }
     }
 

@@ -314,6 +314,7 @@ It does not contain or encrypt the contents of the target files themselves.
 Content the vault no longer holds is overwritten with one pass of the deletion engine, not only unlinked (`knockknock-engine`'s `erase` module):
 
 * before the vault is removed, every temporary file is renamed to an erase name and the rename is synced, so none can be restored; if that fails, the vault is kept and the save or clear reports an error;
+* a save that replaced the vault but could not sync the replacement leaves the old content unerased, and the next successful save in the same run returns `saved_list_erase_failed`;
 * an empty list is saved by renaming the vault to `.vault.json.erase-*.tmp`, syncing the rename, overwriting it and removing it; a missing vault loads as an empty list;
 * a non-empty list is replaced atomically, and the old content is then overwritten through a handle opened before the replacement;
 * nothing is overwritten until the rename or replacement was synced;

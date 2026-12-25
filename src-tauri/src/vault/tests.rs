@@ -788,6 +788,22 @@ fn the_vault_is_kept_when_a_temporary_copy_cannot_be_retired() {
 }
 
 #[test]
+fn an_old_list_left_by_a_save_that_was_not_durable_is_reported_once() {
+    let (_tempdir, store) = store();
+    store.save_v2(&list("first"), PIN).unwrap();
+    let adapter = FaultInjectingVaultIo::failing_at(VaultIoFailure::SyncParent);
+    assert!(store
+        .save_v2_with_io(&list("second"), PIN, &adapter)
+        .is_err());
+
+    assert_eq!(
+        store.save_v2(&list("third"), PIN).unwrap(),
+        Some(EraseWarning::SavedListEraseFailed)
+    );
+    assert_eq!(store.save_v2(&list("fourth"), PIN).unwrap(), None);
+}
+
+#[test]
 fn a_failed_erase_of_the_replaced_list_keeps_the_new_list() {
     let (_tempdir, store) = store();
     store.save_v2(&list("first"), PIN).unwrap();
