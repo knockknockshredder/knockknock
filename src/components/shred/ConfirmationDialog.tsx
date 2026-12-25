@@ -306,7 +306,7 @@ export function ConfirmationDialog({
               <div className="flex items-center gap-2">
                 <Checkbox
                   id="free-space-cleanup"
-                  aria-label="Free-space cleanup"
+                  aria-label="Clear all free space on this disk"
                   aria-describedby={
                     cleanupSelected ? "free-space-cleanup-note" : undefined
                   }
@@ -319,7 +319,7 @@ export function ConfirmationDialog({
                   htmlFor="free-space-cleanup"
                   className="font-mono text-xs text-foreground"
                 >
-                  Free-space cleanup
+                  Clear all free space on this disk
                 </label>
               </div>
               {cleanupSelected && (

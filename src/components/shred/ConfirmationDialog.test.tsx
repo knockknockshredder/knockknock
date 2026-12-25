@@ -295,7 +295,7 @@ describe("ConfirmationDialog free-space cleanup", () => {
     const checkboxes = screen.getAllByRole("checkbox");
     expect(checkboxes).toHaveLength(1);
     const checkbox = screen.getByRole("checkbox", {
-      name: "Free-space cleanup",
+      name: "Clear all free space on this disk",
     });
     expect(checkbox).not.toBeChecked();
     expect(

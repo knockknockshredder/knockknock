@@ -2197,7 +2197,7 @@ describe("ShredSection free-space cleanup", () => {
     await user.click(
       screen.getByRole("button", { name: "Delete Selected (1 file)" })
     );
-    await screen.findByRole("checkbox", { name: "Free-space cleanup" });
+    await screen.findByRole("checkbox", { name: "Clear all free space on this disk" });
     return user;
   }
 
@@ -2219,7 +2219,7 @@ describe("ShredSection free-space cleanup", () => {
   it("runs cleanup with the run id after a ticked box and shows its outcome separately", async () => {
     const user = await renderReadyWithCleanupBox();
     await user.click(
-      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+      screen.getByRole("checkbox", { name: "Clear all free space on this disk" })
     );
     await user.click(screen.getByRole("button", { name: "DELETE" }));
 
@@ -2280,9 +2280,9 @@ describe("ShredSection free-space cleanup", () => {
         name: "Delete Selected (1 file + 1 profile)",
       })
     );
-    await screen.findByRole("checkbox", { name: "Free-space cleanup" });
+    await screen.findByRole("checkbox", { name: "Clear all free space on this disk" });
     await user.click(
-      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+      screen.getByRole("checkbox", { name: "Clear all free space on this disk" })
     );
     await user.click(screen.getByRole("button", { name: "DELETE" }));
 
@@ -2366,9 +2366,9 @@ describe("ShredSection free-space cleanup", () => {
         name: "Clean Selected Browser Data (1 profile)",
       })
     );
-    await screen.findByRole("checkbox", { name: "Free-space cleanup" });
+    await screen.findByRole("checkbox", { name: "Clear all free space on this disk" });
     await user.click(
-      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+      screen.getByRole("checkbox", { name: "Clear all free space on this disk" })
     );
     await user.click(screen.getByRole("button", { name: "DELETE" }));
 
@@ -2386,7 +2386,7 @@ describe("ShredSection free-space cleanup", () => {
     );
     const user = await renderReadyWithCleanupBox();
     await user.click(
-      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+      screen.getByRole("checkbox", { name: "Clear all free space on this disk" })
     );
     await user.click(screen.getByRole("button", { name: "DELETE" }));
 
@@ -2426,7 +2426,7 @@ describe("ShredSection free-space cleanup", () => {
     );
     const user = await renderReadyWithCleanupBox();
     await user.click(
-      screen.getByRole("checkbox", { name: "Free-space cleanup" })
+      screen.getByRole("checkbox", { name: "Clear all free space on this disk" })
     );
     await user.click(screen.getByRole("button", { name: "DELETE" }));
 
@@ -2825,7 +2825,7 @@ describe("ShredSection deletes only what was reviewed", () => {
     await openDialog();
     await userEvent
       .setup()
-      .click(screen.getByRole("checkbox", { name: "Free-space cleanup" }));
+      .click(screen.getByRole("checkbox", { name: "Clear all free space on this disk" }));
     await pressDelete();
   }
 
@@ -2903,7 +2903,7 @@ describe("ShredSection deletes only what was reviewed", () => {
         screen.getByRole("button", { name: /^Delete Selected/ })
       );
       await user.click(
-        await screen.findByRole("checkbox", { name: "Free-space cleanup" })
+        await screen.findByRole("checkbox", { name: "Clear all free space on this disk" })
       );
       await pressDelete();
       await waitFor(() => expect(holding).toBe(true));
