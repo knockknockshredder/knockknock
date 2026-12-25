@@ -320,6 +320,8 @@ Content the vault no longer holds is overwritten with one pass of the deletion e
 
 PIN change, PIN removal, app reset and clearing the vault use the same code. A failed erase is returned as `saved_list_erase_failed` and never changes a deletion result.
 
+The list is saved when it changes. Targets whose root was removed leave the saved list; failed and not-started targets stay. An empty list removes the saved-list file. Removing the saved list does not remove the PIN or settings. See [LIMITATIONS.md](LIMITATIONS.md#encrypted-target-list) for what can remain.
+
 ### `paths`
 
 Defines where KnockKnock-managed persistent application data is stored.
@@ -416,6 +418,10 @@ The execution layer is responsible for:
 * reporting per-item results, with failures and their reasons;
 * preserving actionable failures.
 
+Selected roots may be on any local drive and do not have to be inside the home folder. On Windows, only fixed local volumes are accepted. A network location is refused, and a volume mounted inside a selected folder is refused whatever the protection setting. A filesystem root is never an execution root.
+
+The frontend sends only the targets and browser profiles captured when the confirmation opened. Targets added later stay in the list and are not sent.
+
 Platform-specific filesystem adapters provide the native operations required to enforce the execution model.
 
 ## Single-File Deletion Pipeline
@@ -477,7 +483,34 @@ Current validation concepts include:
 
 Validation must be repeated at security-sensitive boundaries when a race between validation and execution could otherwise change target identity.
 
-The stored `protect_system_files` setting (on by default) decides whether protected system locations, mount roots, and the home folder are refused. A missing, unreadable, or corrupt settings file keeps protection on. KnockKnock's own program and data folder are refused regardless of the setting. The deletion path repeats the protection check before mutating an item.
+The stored `protect_system_files` setting (on by default) decides whether protected system locations, mount roots, and the home folder are refused. A missing, unreadable, or corrupt settings file keeps protection on. KnockKnock's own program and data folder are refused regardless of the setting. The deletion path repeats the protection check before mutating an item. See [Protect System Files](#protect-system-files) for the exact places.
+
+## Protect System Files
+
+The `protect_system_files` setting is on by default. It covers the running system and other accounts on it. It does not cover another operating system installed on another drive. On Windows, another drive only has the named files and folders at its root protected.
+
+A protected system location and every folder that contains it are refused. Protected paths are also matched under the path they resolve to. On Unix, the protected folder above a removable volume mounted under `/run/media` or `/Volumes` does not apply to what is on that volume; the mount point itself stays protected.
+
+| System | Protected system locations | Other accounts |
+| --- | --- | --- |
+| Windows | `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`, and the system's known-folder paths for them; `Windows.old` next to `Windows`; on the root of each fixed, removable, or RAM drive: `System Volume Information`, `Recovery`, `Boot`, `EFI`, `bootmgr`, `$WinREAgent`, `pagefile.sys`, `hiberfil.sys`, `swapfile.sys` | profile folders in the system's Users folder, other than your own home folder and `Public` |
+| macOS | `/System`, `/System/Library`, `/Applications`, `/Library`, `/usr`, `/etc`, `/bin`, `/sbin`, `/boot`, `/dev`, `/proc`, `/sys`, `/lib`, `/lib64`, `/opt`, `/var`, `/private/etc`, `/private/var`, `/cores`, `/Volumes` | folders in `/Users`, other than your own home folder and `/Users/Shared` |
+| Linux | `/System`, `/System/Library`, `/Applications`, `/Library`, `/usr`, `/etc`, `/bin`, `/sbin`, `/boot`, `/dev`, `/proc`, `/sys`, `/lib`, `/lib64`, `/opt`, `/var`, `/root`, `/run`, `/nix`, `/gnu`, `/snap`, `/ostree`, `/sysroot`, `/efi`, `/lib32`, `/libx32`, `/swapfile`, `/swap.img` | home folders from the account database, not your own and not one that contains it |
+
+Linux and macOS use the shared Unix list, so some listed names may not exist on that system.
+
+The setting also protects mount roots, and the home folder and every folder that contains it. Your own files inside the home folder stay deletable.
+
+KnockKnock's own program (its executable, macOS app bundle, or Linux AppImage) and its data folder are always refused, with the setting on or off.
+
+The setting does not protect these places:
+
+* the Recycle Bin;
+* the `Public` folder and `/Users/Shared`;
+* `/srv` and `/mnt`;
+* your own `~/Library` (it is inside your home folder).
+
+With the setting off, protected system locations, mount roots, and the home folder can be selected. A selected mount root stays in place and its contents are deleted. The refusals under [Destructive Root Execution](#destructive-root-execution) still apply, and KnockKnock's own program and data folder stay refused.
 
 ## Link and Path Safety
 
@@ -549,7 +582,7 @@ It is not proof of physical-media sanitization, and no mode is ranked as providi
 
 Cancellation is coordinated through a shared cancellation token observed at safe file and root boundaries.
 
-Stop is stop-after-current-file: an active file completes its overwrite passes, optional final check, journal, rename, and deletion before Stop takes effect. No further file or target is started. Items not started are reported as not started. On large files, cancellation latency is bounded by the time to finish the current file.
+Stop is stop-after-current-file: an active file completes its overwrite passes, optional final check, journal, rename, and deletion before Stop takes effect. No further file or target is started. Items not started are reported as not started. On large files, cancellation latency is bounded by the time to finish the current file. Stop also skips optional free-space cleanup for the run.
 
 The design intentionally does not present cancellation as data restoration.
 
@@ -602,7 +635,8 @@ The backend:
 * asks the browser to quit, waits for it to exit, and ends it if it does not;
 * ends only processes whose executable lies in a recognised installation of that browser and whose owner is the current user, matching by executable path rather than name;
 * rescans and checks profile locks before touching data;
-* refuses browser cleanup while the browser is still running or its state cannot be confirmed; data is never touched in an uncertain state.
+* refuses browser cleanup when the browser is still running after that, or its state cannot be confirmed; data is never touched in an uncertain state;
+* checks the browser again before writing each file, and refuses further writes when it runs again or cannot be confirmed closed.
 
 If the browser cannot be closed, that browser's profile cleanup fails; other selected items continue. The running-state check is also exposed through `check_browser_running_states`, which reuses the same lock check without running installed-browser discovery or profile enumeration.
 

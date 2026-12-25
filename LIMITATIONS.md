@@ -181,7 +181,7 @@ Data may also exist in:
 * application caches;
 * browser-managed recovery/session data.
 
-Before deleting browser data, KnockKnock closes the selected browser and confirms it has exited. Closing the selected browser also closes all of its profiles. If the browser is running or its state cannot be confirmed, its data is not touched and browser cleanup is refused.
+Before deleting browser data, KnockKnock closes the selected browser and confirms it has exited. Closing the selected browser also closes all of its profiles. If KnockKnock cannot close the browser or confirm it has exited, its data is not touched and browser cleanup is refused for that browser. The browser is checked again before every file; a browser started after a check is noticed at the next file.
 
 KnockKnock ends only processes that belong to the selected browser's recognised installation and the current user, matching by executable path rather than name. Unrelated processes with similar names and other browsers are left alone.
 
@@ -189,7 +189,7 @@ Portable, Flatpak, Snap, Store, and AppImage installations are not recognised: t
 
 KnockKnock's browser cleanup affects selected local data only. It does not represent deletion from an online account or another device.
 
-Browser cleanup is confined to the selected profile: collection skips filesystem-link/reparse entries that it directly inspects, and a profile path that is itself a filesystem link is rejected. Inspection failures are surfaced rather than silently skipped. Collected candidates pass through the secure handle-relative root executor, which enforces component-level no-follow confinement before mutation. On Linux, profile paths are resolved from the home directory or from `XDG_CONFIG_HOME`; execution roots must be inside the home directory, so profile paths resolved from an `XDG_CONFIG_HOME` outside the home directory are blocked by root confinement.
+Browser cleanup is confined to the selected profile: collection skips filesystem-link/reparse entries that it directly inspects, and a profile path that is itself a filesystem link is rejected. Inspection failures are surfaced rather than silently skipped. Collected candidates pass through the secure handle-relative root executor, which enforces component-level no-follow confinement before mutation. On Linux, profile paths are resolved from the home directory or from `XDG_CONFIG_HOME`; a profile path must lie inside the named browser's own data folders.
 
 Firefox discovery currently supports conventional default profile roots only. Parsing `profiles.ini` for custom profiles and supporting Microsoft Store/MSIX Firefox profile locations are explicitly deferred; those locations are not currently discovered or cleaned by KnockKnock.
 
@@ -213,7 +213,7 @@ No link-handling implementation should be treated as a reason to skip target rev
 
 ## Network Filesystems
 
-KnockKnock refuses detected network filesystems in destructive execution paths.
+KnockKnock refuses detected network filesystems in destructive execution paths. It also refuses a volume mounted inside a selected folder, whatever the protection setting. On Windows, only volumes reported as fixed local drives are accepted as execution roots; removable, CD-ROM, and RAM disks are refused. On systems without `openat2`, a same-device bind mount created after detection is not seen.
 
 Network storage can have:
 
@@ -268,7 +268,7 @@ It does **not** prove that:
 
 Cancellation is not Undo.
 
-Cancellation is stop-after-current-file: the file currently being processed completes its destructive lifecycle — including its cleanup — and no further file or target is started. On large files, the stop takes effect only after the current file completes, so cancellation latency can be significant.
+Cancellation is stop-after-current-file: the file currently being processed completes its destructive lifecycle — including its cleanup — and no further file or target is started. On large files, the stop takes effect only after the current file completes, so cancellation latency can be significant. Stop also skips optional free-space cleanup for the run.
 
 Once a target has begun destructive processing:
 
@@ -316,10 +316,14 @@ This protects target metadata managed by KnockKnock.
 
 It does **not** encrypt the target files themselves.
 
+The list is saved when it changes, and an empty list removes the saved-list file. Your PIN and settings stay when the saved list is removed. Failed and not-started targets stay in the saved list.
+
 When the list changes, KnockKnock tries to overwrite its previous saved copy. This is best effort:
 
-* SSDs, copy-on-write filesystems (such as APFS and Btrfs), snapshots, and backups can keep earlier copies;
+* SSDs, copy-on-write filesystems (such as APFS and Btrfs), snapshots, and backups may keep earlier copies;
+* a power cut during a save on FAT32 or exFAT can lose the saved list;
 * if KnockKnock is interrupted between replacing a non-empty list and overwriting the old copy, the old copy stays in free space;
+* two running copies of the app can disturb each other's saves and startup cleanup;
 * the recovery journal is not erased this way and can hold paths in plain text.
 
 ## Picked Files and Recent Lists
@@ -328,9 +332,13 @@ On Windows, KnockKnock asks the file picker not to add picked items to the recen
 
 Other records are outside its control or not changed by it:
 
-* on Linux, the GTK file chooser may add picked items to the desktop's recently-used list;
+* on Linux, the GTK file chooser may keep its own recent-files list;
 * on macOS, the file panel may remember the last folder used in the app's preferences;
 * drag and drop, the file manager, and the operating system keep their own records.
+
+## Protect System Files
+
+The Protect system files setting covers the running system and other accounts on it. It does not cover another operating system installed on another drive. KnockKnock's own program and data folder are always refused. See [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) for the protected and unprotected places on each system.
 
 ## Application Data
 

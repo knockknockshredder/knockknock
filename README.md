@@ -66,7 +66,7 @@ This distinction matters:
 - **Browser cleanup** — detects supported browser profiles, closes the selected browser and its other profiles, then deletes selected local browser data.
 - **Per-item results** — each item is processed on its own; one failure does not stop the rest, and failures stay listed with a path and reason.
 - **Review before deletion** — the confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
-- **Protect system files** — on by default; the stored setting is checked in the deletion path, and KnockKnock's own program and data folder are always refused.
+- **Protect system files** — on by default; covers the running system and other accounts on it, the home folder, and mount roots. A second system on another drive is not covered. KnockKnock's own program and data folder are always refused. See [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) for the exact protected and unprotected places.
 - **Optional free-space cleanup** — off by default; asks the operating system to trim free space on affected volumes after deletion, without changing deletion results.
 - **Cross-platform** — Windows, macOS, and Linux.
 - **Storage-aware behavior** — media detection gates the Legacy 3-pass method to confirmed magnetic HDD storage.
@@ -99,7 +99,7 @@ Browser cleanup can target selected local data types such as cache, cookies, his
 
 Safari browser cleanup is not currently exposed because KnockKnock does not yet have a reliable running-state policy for Safari.
 
-> Before deleting browser data, KnockKnock closes the selected browser and confirms it has exited. Closing a browser also closes its other profiles. Browser data is never touched while the browser is running or its state cannot be confirmed.
+> Before deleting browser data, KnockKnock closes the selected browser and confirms it has exited. Closing a browser also closes its other profiles. KnockKnock checks the browser again before every file. Browser data is never touched while the browser is running or its state cannot be confirmed.
 
 ---
 
@@ -180,6 +180,10 @@ chmod +x KnockKnock-linux-x64.AppImage
 6. **Confirm the destructive operation.** The confirmation screen lists read-only files, protected and blocked items, and available cleanup options.
 7. KnockKnock processes each item on its own and reports a result for each item. Failures stay listed with their path and reason; one failure does not stop the rest.
 
+> Files and folders on a local drive can be added; they do not have to be inside your home folder. On Windows, only fixed local volumes can be processed. Network locations and volumes mounted inside a selected folder are refused.
+
+> The confirmation covers the targets and browser profiles shown when the dialog opens. Items added later stay in the list and are not deleted.
+
 > Symlinks are rejected as a safety measure.
 
 ### Browser Cleanup
@@ -188,7 +192,7 @@ chmod +x KnockKnock-linux-x64.AppImage
 2. Select the browser profile and local data types you want to process.
 3. Review the confirmation screen before confirming. It lists read-only files, protected and blocked items, and browsers that will close.
 4. On confirmation, KnockKnock closes the selected browser and confirms it has exited. Closing a browser also closes its other profiles.
-5. Selected browser data is processed using the same per-item deletion pipeline as other targets. If the browser is running or its state cannot be confirmed, its data is not touched.
+5. Selected browser data is processed using the same per-item deletion pipeline as other targets. If KnockKnock cannot close the browser or confirm it has exited, its data is not touched.
 
 > Browser cleanup is destructive. Review selected profiles and data types carefully before confirming.
 
@@ -216,7 +220,7 @@ The target list is encrypted using:
 
 After unlocking KnockKnock with the configured PIN, persisted targets can be restored.
 
-Successfully deleted items leave the saved list; failed and not-started items stay so you can retry them. KnockKnock tries to overwrite the previous saved copy. Earlier copies [may remain](LIMITATIONS.md#encrypted-target-list).
+The list is saved when it changes, and KnockKnock overwrites the previous saved copy. When the list is empty, the saved-list file is removed; your PIN and settings stay. Successfully deleted items leave the saved list; failed and not-started items stay so you can retry them. Earlier copies [may remain](LIMITATIONS.md#encrypted-target-list).
 
 > The encrypted vault protects **KnockKnock's persisted target information**. It does not move the target files into an encrypted container or encrypt the contents of those files.
 
@@ -261,7 +265,7 @@ Each item is processed on its own. One failure does not stop the remaining items
 
 Cancelling an active operation does **not** undo work that has already occurred.
 
-KnockKnock uses stop-after-current-file cancellation. The file currently being processed completes its overwrite passes, optional final check, journal, rename, and destructive cleanup before Stop takes effect. No further file or target is started. On large files, cancellation can take until the active file completes.
+KnockKnock uses stop-after-current-file cancellation. The file currently being processed completes its overwrite passes, optional final check, journal, rename, and destructive cleanup before Stop takes effect. No further file or target is started. On large files, cancellation can take until the active file completes. Stop also skips optional free-space cleanup.
 
 > Do not use cancellation as a recovery mechanism.
 
@@ -298,7 +302,7 @@ KnockKnock includes multiple safeguards around destructive filesystem operations
 - The Protect system files setting, on by default; a missing, unreadable, or corrupt settings file keeps it on.
 - Per-item results: one failure does not stop the remaining items, and a folder stays if something inside it could not be deleted.
 - Rejection of symlinks.
-- Rejection of detected network drives.
+- Rejection of network locations and of volumes mounted inside a selected folder.
 - Blocking of hard-linked targets (preflight plus open-handle recheck).
 - Per-target HDD-only validation for the Legacy 3-pass method.
 - Browser data cleaned only after the selected browser is closed and confirmed exited.
@@ -307,7 +311,7 @@ KnockKnock includes multiple safeguards around destructive filesystem operations
 - Journal-based recovery of interrupted cleanup operations.
 - Persistent PIN lockout state.
 - Authenticated AES-256-GCM encryption for persisted target data.
-- Explicit user confirmation after a read-only pre-deletion review.
+- Explicit user confirmation after a read-only pre-deletion review. Only the targets present when the confirmation opens are processed.
 
 > These protections reduce the risk of unintended deletion but do not replace careful review of the selected targets.
 

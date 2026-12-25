@@ -59,7 +59,7 @@ Target information should not be exposed through KnockKnock-controlled logging w
 
 ### G1 — Correct target execution
 
-KnockKnock should delete only the file, folder, or local browser-profile data that the user selected and confirmed.
+KnockKnock should delete only the file, folder, or local browser-profile data that the user selected and confirmed. Items added after the confirmation opens are not part of it.
 
 ### G2 — Path-redirection resistance
 
@@ -242,19 +242,19 @@ This is particularly important for SSDs.
 
 | Threat                                                  | Current mitigation                                                |
 | ------------------------------------------------------- | ----------------------------------------------------------------- |
-| Path points to an unsafe or protected target            | Backend path validation; protection setting on by default; protection rechecked in the deletion path; app program and data folder always refused |
+| Path points to an unsafe or protected target            | Backend path validation; protection setting on by default (running system and other accounts, not another system on another drive); protection rechecked in the deletion path; app program and data folder always refused; exact places in [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) |
 | Link redirects deletion                                 | Link/reparse handling and no-follow execution safeguards          |
 | Directory traversal escapes selected root               | Root-scoped platform execution                                    |
 | Target changes between validation and deletion          | Identity checks and handle-relative execution in folder workflows |
 | Entry swapped between check and removal on Unix         | Identity verified immediately before rename/unlink; short window remains if another process can write to the parent directory |
-| Network filesystem behaves unpredictably                | Detected network filesystems are rejected                         |
+| Network filesystem behaves unpredictably                | Detected network filesystems are rejected; a volume mounted inside a selected folder is refused |
 | Multiple hard links create ambiguous deletion semantics | Hard links are blocked at preflight and rechecked at execution  |
 | Process interruption during cleanup                     | Durable cleanup journal tracks unresolved operations              |
 | Authentication bypass                                   | PIN verification gates configured operations                      |
 | Repeated interactive PIN guessing                       | Persistent lockout state                                          |
 | Persisted target list disclosure/tampering              | Authenticated encryption with PIN-derived keys                    |
 | Sensitive paths exposed in KnockKnock log UI            | User-selectable path masking                                      |
-| Browser modified while being cleaned                    | Selected browser is closed first and confirmed exited; cleanup refused while running or state unknown |
+| Browser modified while being cleaned                    | Selected browser is closed first and confirmed exited; the check repeats before every file; cleanup stops when it cannot be confirmed closed or runs again |
 | SSD overwrite interpreted as physical erasure           | SSD-specific warnings and documented limitations                  |
 
 The browser is confirmed closed before each browser file is written, so one that starts between that check and the write is noticed only at the next file; on Windows, a program under a name the installation did not have at the start is then noticed only by its profile lock.
@@ -279,6 +279,8 @@ It does **not** encrypt the contents of the target files.
 
 The target files remain wherever the user originally stored them.
 
+KnockKnock overwrites the previous saved copy when the list changes; earlier copies may remain (see [LIMITATIONS.md](LIMITATIONS.md#encrypted-target-list)). An empty list removes the saved-list file. Removing the saved list does not remove the PIN or settings. Failed and not-started targets stay in the list.
+
 ## Cancellation Model
 
 Cancellation means:
@@ -289,7 +291,7 @@ Cancellation does **not** mean:
 
 > restore data already overwritten or processed.
 
-Cancellation is stop-after-current-file: the file in progress completes its destructive lifecycle and cleanup, and no further file or target is started.
+Cancellation is stop-after-current-file: the file in progress completes its destructive lifecycle and cleanup, and no further file or target is started. Stop also skips optional free-space cleanup for the run.
 
 ## Crash Recovery Model
 
