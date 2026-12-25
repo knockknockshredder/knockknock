@@ -2,15 +2,14 @@
 
 use crate::shredder::errors::ShredError;
 use crate::shredder::types::*;
-use crate::shredder::verification::PrngSeed;
-use std::fs::File;
+use crate::shredder::verification::{PrngSeed, ReadSeek};
 use std::path::Path;
 
 /// Trait for verification strategies
 pub trait VerificationStrategy: Send + Sync {
     fn verify(
         &self,
-        file: &mut File,
+        file: &mut dyn ReadSeek,
         expected_pattern: &PatternType,
         file_size: u64,
         seed: Option<&PrngSeed>,

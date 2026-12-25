@@ -1,8 +1,9 @@
 // src-tauri/src/shredder/verification.rs
 
+use crate::shredder::direct_read;
 use crate::shredder::errors::ShredError;
 use crate::shredder::traits::VerificationStrategy;
-use crate::shredder::types::{PatternType, VerificationResult, WriteCheck};
+use crate::shredder::types::{PatternType, VerificationResult, WriteCheck, WriteCheckOutcome};
 use chacha20::cipher::{KeyIvInit, StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
 use getrandom::getrandom;
@@ -10,6 +11,11 @@ use std::collections::HashSet;
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
+
+/// What a write check reads from: the file, or a reader that bypasses the cache.
+pub trait ReadSeek: Read + Seek {}
+
+impl<T: Read + Seek> ReadSeek for T {}
 
 /// Deterministic seed for ChaCha20-based PRNG used to write and verify random data.
 ///
@@ -127,7 +133,7 @@ impl FullVerification {
 impl VerificationStrategy for FullVerification {
     fn verify(
         &self,
-        file: &mut File,
+        file: &mut dyn ReadSeek,
         pattern: &PatternType,
         size: u64,
         seed: Option<&PrngSeed>,
@@ -233,7 +239,7 @@ impl SpotVerification {
 impl VerificationStrategy for SpotVerification {
     fn verify(
         &self,
-        file: &mut File,
+        file: &mut dyn ReadSeek,
         pattern: &PatternType,
         size: u64,
         seed: Option<&PrngSeed>,
@@ -274,6 +280,57 @@ pub(crate) fn create_write_checker(
         WriteCheck::Off => None,
         WriteCheck::Spot => Some(Box::new(SpotVerification::new())),
         WriteCheck::Full => Some(Box::new(FullVerification)),
+    }
+}
+
+/// The write check of a synced file and the issue it raises. It reads back
+/// from the drive where the system allows that. A read through the cache shows
+/// what was handed to the system, so it never counts as more than
+/// `PassedCached`.
+#[cfg_attr(not(test), allow(dead_code))] // the engine calls this from part 2B
+pub(crate) fn final_write_check(
+    file: &mut File,
+    write_check: WriteCheck,
+    pattern: &PatternType,
+    size: u64,
+    seed: Option<&PrngSeed>,
+    path: &Path,
+) -> (WriteCheckOutcome, Option<ShredError>) {
+    let Some(checker) = create_write_checker(write_check) else {
+        return (WriteCheckOutcome::NotRun, None);
+    };
+    let device = direct_read::open_for_device_read(file);
+    read_back(checker.as_ref(), device, file, pattern, size, seed, path)
+}
+
+fn read_back(
+    checker: &dyn VerificationStrategy,
+    device: Option<impl ReadSeek>,
+    cached: &mut impl ReadSeek,
+    pattern: &PatternType,
+    size: u64,
+    seed: Option<&PrngSeed>,
+    path: &Path,
+) -> (WriteCheckOutcome, Option<ShredError>) {
+    let (result, passed) = match device {
+        Some(mut device) => (
+            checker.verify(&mut device, pattern, size, seed, path),
+            WriteCheckOutcome::Passed,
+        ),
+        None => (
+            checker.verify(cached, pattern, size, seed, path),
+            WriteCheckOutcome::PassedCached,
+        ),
+    };
+    match result {
+        Ok(result) if result.passed => (passed, None),
+        Ok(_) => (
+            WriteCheckOutcome::Failed,
+            Some(ShredError::WriteCheckFailed {
+                path: path.to_path_buf(),
+            }),
+        ),
+        Err(error) => (WriteCheckOutcome::Failed, Some(error)),
     }
 }
 
@@ -560,6 +617,54 @@ mod tests {
             .verify(&mut file, &PatternType::Random, 0, None, temp.path())
             .unwrap();
         assert!(result.passed);
+    }
+
+    /// `device` is what the drive holds; `None` is a system without uncached
+    /// reads. The cache always shows the written zeros.
+    fn outcome(device: Option<&[u8]>) -> WriteCheckOutcome {
+        let mut device = device.map(std::io::Cursor::new);
+        let (outcome, issue) = read_back(
+            &FullVerification,
+            device.as_mut(),
+            &mut std::io::Cursor::new([0u8; 4096]),
+            &PatternType::Zeros,
+            4096,
+            None,
+            Path::new("file"),
+        );
+        assert_eq!(issue.is_some(), outcome == WriteCheckOutcome::Failed);
+        outcome
+    }
+
+    #[test]
+    fn only_a_device_read_passes_outright() {
+        assert_eq!(outcome(None), WriteCheckOutcome::PassedCached);
+        assert_eq!(outcome(Some(&[0; 4096])), WriteCheckOutcome::Passed);
+        assert_eq!(outcome(Some(&[1; 4096])), WriteCheckOutcome::Failed);
+        assert_eq!(outcome(Some(&[0; 100])), WriteCheckOutcome::Failed);
+    }
+
+    #[test]
+    fn final_write_check_reads_a_real_file() {
+        let temp = NamedTempFile::new().unwrap();
+        temp.as_file().set_len(8192).unwrap();
+        let mut file = temp.reopen().unwrap();
+        let mut run = |mode| {
+            final_write_check(
+                &mut file,
+                mode,
+                &PatternType::Zeros,
+                8192,
+                None,
+                temp.path(),
+            )
+            .0
+        };
+        assert_eq!(run(WriteCheck::Off), WriteCheckOutcome::NotRun);
+        assert!(matches!(
+            run(WriteCheck::Full),
+            WriteCheckOutcome::Passed | WriteCheckOutcome::PassedCached
+        ));
     }
 
     #[test]
