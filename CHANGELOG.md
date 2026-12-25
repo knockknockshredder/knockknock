@@ -9,6 +9,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ### Added
 
+- **Recycle Bin / Trash** — A checkbox in the Files section deletes the current user's Recycle Bin (Windows) or Trash (macOS, Linux) the same way as selected files: same confirmation, PIN, per-item results, Stop and free-space cleanup. It is unticked by default and never ticked by KnockKnock. Network drives and other users' bins are left out. See [LIMITATIONS.md](LIMITATIONS.md#recycle-bin-and-trash).
 - **Unfinished deletions** — Deletions interrupted after a file was renamed are finished at the next start. What cannot be finished is listed with a reason and can be discarded.
 - **Review before deletion** — The confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
 - **Per-item results** — Each selected item is processed on its own; a failure does not stop the remaining items, and every failure stays listed with its path and reason. A folder remains if something inside it could not be removed.

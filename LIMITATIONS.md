@@ -193,6 +193,16 @@ Browser cleanup is confined to the selected profile: collection skips filesystem
 
 Firefox discovery currently supports conventional default profile roots only. Parsing `profiles.ini` for custom profiles and supporting Microsoft Store/MSIX Firefox profile locations are explicitly deferred; those locations are not currently discovered or cleaned by KnockKnock.
 
+## Recycle Bin and Trash
+
+* Only the current user's bins on local drives and volumes are listed. Network locations and other users' bins are left out.
+* A bin that cannot be read is skipped and named. macOS may refuse access to the Trash without Full Disk Access.
+* An item restored, removed or replaced after the confirmation is reported as failed. An item whose name is not valid Unicode cannot be deleted and is reported as failed.
+* Results name an item as it is stored in the bin, which on Windows is not its original name.
+* On macOS, `.DS_Store` in a Trash folder can hold original names, including those of deleted items. It is deleted only once nothing else is left in that folder.
+* A record left without its content counts as an item.
+* Other places can still hold the names or copies of items that were in the bin, such as thumbnail caches, search indexes and recent lists.
+
 ## Hard Links
 
 Multiple directory entries may refer to the same underlying file data.

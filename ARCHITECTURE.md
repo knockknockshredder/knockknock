@@ -175,7 +175,8 @@ The backend currently exposes command groups covering areas including:
 * `open_files_windows`, `open_folders_windows`;
 * `request_elevation`;
 * `review_deletion` — read-only pre-deletion review;
-* `run_cleanup` — optional free-space cleanup for stored run records.
+* `run_cleanup` — optional free-space cleanup for stored run records;
+* `get_trash_report`, `shred_trash` — list the current user's Recycle Bin / Trash and delete confirmed items from it.
 
 ### Browsers
 
@@ -427,6 +428,14 @@ Selected roots may be on any local drive and do not have to be inside the home f
 The frontend sends only the targets and browser profiles captured when the confirmation opened. Targets added later stay in the list and are not sent.
 
 Platform-specific filesystem adapters provide the native operations required to enforce the execution model.
+
+## Recycle Bin and Trash
+
+`trash` lists the current user's bin on each local drive or volume: `$Recycle.Bin/<SID>` on Windows, the XDG home trash and `.Trash/<uid>` / `.Trash-<uid>` on Linux, `~/.Trash` and `.Trashes/<uid>` on macOS. Network filesystems are left out. An unreadable bin is reported as unreadable, never as empty, and does not stop the others.
+
+The frontend sends only drive and item ids. `shred_trash` lists the bins again and deletes an id only if it still names an item directly inside the user's own bin. On Linux and macOS an id includes the file's inode and change time, so a new item under an old name does not match.
+
+Each item runs through the same root execution as a selected file. A link that is itself a bin item is removed, never followed; this target kind cannot be sent over IPC. An item's record (`$I…`, `info/*.trashinfo`) is deleted in a second run only after its content is gone, so a failed or stopped item keeps its record. Stop does not apply to that second run. The bin folders and `desktop.ini` stay. `directorysizes` on Linux is deleted when anything was; `.DS_Store` on macOS only once nothing else is left in that folder.
 
 ## Single-File Deletion Pipeline
 
