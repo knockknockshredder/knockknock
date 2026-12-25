@@ -392,6 +392,7 @@ pub(super) fn scan_local_drives() -> Result<Vec<TrashBin>, TrashReason> {
 
 #[cfg(windows)]
 fn current_user_sid() -> Option<String> {
+    use std::ffi::OsString;
     use std::os::windows::ffi::OsStringExt;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use windows_sys::Win32::Foundation::{LocalFree, HANDLE, INVALID_HANDLE_VALUE};
