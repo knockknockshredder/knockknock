@@ -259,6 +259,8 @@ This is particularly important for SSDs.
 
 The browser is confirmed closed before each browser file is written, so one that starts between that check and the write is noticed only at the next file.
 
+A drive swapped for another with the same device number and mount path, or a swap while the password prompt is open, may not be detected by the identity check.
+
 ## PIN Model
 
 The PIN is an application authorization mechanism and an input to persisted-target protection.
