@@ -135,16 +135,6 @@ pub struct OpenedForWrite {
 }
 
 impl OpenedForWrite {
-    /// The handle that will be overwritten.
-    pub fn file(&self) -> &File {
-        &self.file
-    }
-
-    /// The same handle, for the passes to write through.
-    pub fn file_mut(&mut self) -> &mut File {
-        &mut self.file
-    }
-
     /// The handle and the state recorded before its first write.
     pub fn into_parts(self) -> (File, BeforeWrite) {
         (self.file, self.before)
@@ -253,13 +243,8 @@ pub(crate) fn record_before_write(file: &File, backing: Backing) -> std::io::Res
 
 impl BeforeWrite {
     /// The length the passes have to cover.
-    pub fn len(&self) -> u64 {
+    pub(crate) fn len(&self) -> u64 {
         self.len
-    }
-
-    /// Whether there is nothing to overwrite.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
     }
 
     /// The answer for the file, after the last pass was synced. `InPlace` only
@@ -268,8 +253,8 @@ impl BeforeWrite {
     ///
     /// `file` is the handle that was recorded; another file gets
     /// [`RecoverableReason::AllocationUnknown`], and a length other than
-    /// [`Self::len`] gets [`RecoverableReason::OverwriteIncomplete`]. Call this
-    /// only after every pass was written and the file was synced: nothing here
+    /// the recorded one gets [`RecoverableReason::OverwriteIncomplete`].
+    /// Call this only after every pass was written and the file was synced: nothing here
     /// can tell. A volume change made between this check
     /// and the one before the write is caught here while it still shows in the
     /// volume's layers. A snapshot created and removed between the two checks
