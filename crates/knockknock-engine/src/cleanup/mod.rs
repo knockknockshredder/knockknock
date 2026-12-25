@@ -8,6 +8,7 @@
 mod elevation;
 mod trim;
 
+use crate::shredder::cancel::{get_global_token, CancellationToken};
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -27,6 +28,8 @@ pub enum CleanupStatus {
     Declined,
     Unsupported,
     Failed,
+    /// Stop was requested before this volume's turn.
+    NotStarted,
 }
 
 /// The outcome of trimming one volume.
@@ -141,7 +144,9 @@ pub fn run_cleanup(request: CleanupRequest) -> Vec<CleanupStepDto> {
     let runner = elevation::SystemRunner;
     #[cfg(not(any(target_os = "linux", windows)))]
     let runner = ();
-    cleanup_stored(&RUNS, &request, &runner)
+    // The token of the operation that asked: a later one starts a new token.
+    let cancel = get_global_token().unwrap_or_default();
+    cleanup_stored(&RUNS, &request, &runner, &cancel)
 }
 
 #[cfg(any(target_os = "linux", windows))]
@@ -153,6 +158,7 @@ fn cleanup_stored(
     store: &Mutex<Store>,
     request: &CleanupRequest,
     runner: &Runner,
+    cancel: &CancellationToken,
 ) -> Vec<CleanupStepDto> {
     let mut run_ids: Vec<&str> = Vec::new();
     for run_id in &request.run_ids {
@@ -194,7 +200,7 @@ fn cleanup_stored(
         volumes
     };
 
-    trim::run(&volumes, runner)
+    trim::run(&volumes, runner, cancel)
 }
 
 #[cfg(test)]

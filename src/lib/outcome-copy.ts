@@ -102,6 +102,7 @@ export const CLEANUP_STATUS_COPY: Record<CleanupStatus, string> = {
   declined: "Free-space cleanup was declined",
   unsupported: "Free-space cleanup is not supported",
   failed: "Free-space cleanup failed",
+  not_started: "Free-space cleanup not started",
 };
 
 export const WINDOWS_CLEANUP_STATUS_COPY: Partial<

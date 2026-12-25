@@ -132,7 +132,12 @@ fn trim_leaves_no_content(image: Image, marker: &[u8]) {
     let request = CleanupRequest {
         run_ids: vec!["real".into()],
     };
-    let steps = cleanup_stored(&Mutex::new(vec![record]), &request, &Sudo);
+    let steps = cleanup_stored(
+        &Mutex::new(vec![record]),
+        &request,
+        &Sudo,
+        &Default::default(),
+    );
 
     assert_eq!(steps.len(), 1, "{steps:?}");
     assert_eq!(steps[0].status, CleanupStatus::Done, "{steps:?}");

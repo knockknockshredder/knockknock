@@ -2,6 +2,7 @@
 //! one elevated system tool per volume.
 
 use super::{CleanupStatus, CleanupStepDto, RunVolume, Runner};
+use crate::shredder::cancel::CancellationToken;
 #[cfg(any(target_os = "linux", windows))]
 use std::ffi::OsString;
 use std::path::{Path, PathBuf};
@@ -348,11 +349,17 @@ const EXIT_ZERO: (CleanupStatus, &str) = (
 
 /// One admin prompt per volume: `Defrag.exe` trims none of its volumes if one
 /// path is invalid. After a declined prompt, or one that could not be
-/// shown, no further prompt is opened.
+/// shown, no further prompt is opened, nor after Stop. A running trim is left to
+/// finish.
 #[cfg(any(target_os = "linux", windows))]
-pub(super) fn run(volumes: &[RunVolume], runner: &Runner) -> Vec<CleanupStepDto> {
+pub(super) fn run(
+    volumes: &[RunVolume],
+    runner: &Runner,
+    cancel: &CancellationToken,
+) -> Vec<CleanupStepDto> {
     use super::elevation::Elevated;
 
+    let not_started = |volume| step(volume, CleanupStatus::NotStarted, "");
     let mut stopped: Option<(CleanupStatus, String)> = None;
     volumes
         .iter()
@@ -361,6 +368,9 @@ pub(super) fn run(volumes: &[RunVolume], runner: &Runner) -> Vec<CleanupStepDto>
                 let detail = "this volume does not report trim support";
                 return step(volume, CleanupStatus::Unsupported, detail);
             }
+            if cancel.is_cancelled() {
+                return not_started(volume);
+            }
             if let Some((status, detail)) = &stopped {
                 return step(volume, *status, detail.clone());
             }
@@ -368,6 +378,10 @@ pub(super) fn run(volumes: &[RunVolume], runner: &Runner) -> Vec<CleanupStepDto>
                 Ok(command) => command,
                 Err(detail) => return step(volume, CleanupStatus::Failed, detail),
             };
+            // Preparing flushes the volume, which can take a while.
+            if cancel.is_cancelled() {
+                return not_started(volume);
+            }
             match runner.elevate(&program, &args) {
                 Elevated::Exited(0) => step(volume, EXIT_ZERO.0, EXIT_ZERO.1),
                 Elevated::Exited(code) => step(
@@ -391,7 +405,11 @@ pub(super) fn run(volumes: &[RunVolume], runner: &Runner) -> Vec<CleanupStepDto>
 }
 
 #[cfg(not(any(target_os = "linux", windows)))]
-pub(super) fn run(volumes: &[RunVolume], _runner: &Runner) -> Vec<CleanupStepDto> {
+pub(super) fn run(
+    volumes: &[RunVolume],
+    _runner: &Runner,
+    _cancel: &CancellationToken,
+) -> Vec<CleanupStepDto> {
     let detail = "no supported command trims free space on this system";
     volumes
         .iter()

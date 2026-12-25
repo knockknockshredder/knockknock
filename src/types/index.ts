@@ -291,7 +291,8 @@ export type CleanupStatus =
   | "not_checked"
   | "declined"
   | "unsupported"
-  | "failed";
+  | "failed"
+  | "not_started";
 
 export interface CleanupStepDto {
   volume: string;

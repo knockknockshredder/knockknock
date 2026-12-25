@@ -1,4 +1,5 @@
 use super::*;
+use crate::shredder::cancel::{begin_global_operation, global_state_test_guard};
 use crate::shredder::root_execution::types::{
     BatchRootResult, RootResultDto, RootStatus, TargetKind,
 };
@@ -83,7 +84,12 @@ fn an_old_or_invented_run_is_refused_and_keeps_the_record() {
     let store = record("current", vec![volume("data")]);
 
     for bad in ["older", "invented", ""] {
-        let steps = cleanup_stored(&store, &request(&[bad]), NO_RUNNER);
+        let steps = cleanup_stored(
+            &store,
+            &request(&[bad]),
+            NO_RUNNER,
+            &CancellationToken::new(),
+        );
         assert_eq!(steps.len(), 1);
         assert_eq!(steps[0].status, CleanupStatus::Failed);
         assert_eq!(steps[0].volume, "");
@@ -94,7 +100,13 @@ fn an_old_or_invented_run_is_refused_and_keeps_the_record() {
 #[test]
 fn the_record_is_dropped_when_there_is_nothing_to_trim() {
     let store = record("current", Vec::new());
-    assert!(cleanup_stored(&store, &request(&["current"]), NO_RUNNER).is_empty());
+    assert!(cleanup_stored(
+        &store,
+        &request(&["current"]),
+        NO_RUNNER,
+        &CancellationToken::new()
+    )
+    .is_empty());
     assert!(lock(&store).is_empty());
 }
 
@@ -103,12 +115,23 @@ fn the_record_is_dropped_when_cleanup_ends() {
     let mut plain = volume("data");
     plain.trim_supported = false;
     let store = record("current", vec![plain]);
-    let steps = cleanup_stored(&store, &request(&["current"]), NO_RUNNER);
+    let steps = cleanup_stored(
+        &store,
+        &request(&["current"]),
+        NO_RUNNER,
+        &CancellationToken::new(),
+    );
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].status, CleanupStatus::Unsupported);
     assert!(lock(&store).is_empty());
     assert_eq!(
-        cleanup_stored(&store, &request(&["current"]), NO_RUNNER)[0].status,
+        cleanup_stored(
+            &store,
+            &request(&["current"]),
+            NO_RUNNER,
+            &CancellationToken::new()
+        )[0]
+        .status,
         CleanupStatus::Failed
     );
 }
@@ -119,7 +142,12 @@ fn two_runs_on_the_same_drive_are_trimmed_once() {
     store_run_in(&store, run_record("one", vec![plain_volume("same")]));
     store_run_in(&store, run_record("two", vec![plain_volume("same")]));
 
-    let steps = cleanup_stored(&store, &request(&["one", "two"]), NO_RUNNER);
+    let steps = cleanup_stored(
+        &store,
+        &request(&["one", "two"]),
+        NO_RUNNER,
+        &CancellationToken::new(),
+    );
 
     assert_eq!(steps.len(), 1, "{steps:?}");
     assert_eq!(steps[0].volume, "same");
@@ -133,7 +161,12 @@ fn two_runs_on_two_drives_trim_both() {
     store_run_in(&store, run_record("one", vec![plain_volume("first")]));
     store_run_in(&store, run_record("two", vec![plain_volume("second")]));
 
-    let steps = cleanup_stored(&store, &request(&["one", "two"]), NO_RUNNER);
+    let steps = cleanup_stored(
+        &store,
+        &request(&["one", "two"]),
+        NO_RUNNER,
+        &CancellationToken::new(),
+    );
 
     let volumes: Vec<&str> = steps.iter().map(|step| step.volume.as_str()).collect();
     assert_eq!(volumes, ["first", "second"]);
@@ -148,7 +181,12 @@ fn a_failed_second_run_leaves_the_first_record_usable() {
     let store = Mutex::new(Vec::new());
     store_run_in(&store, run_record("first", vec![plain_volume("data")]));
     // The second command failed before it could store its own record.
-    let steps = cleanup_stored(&store, &request(&["first"]), NO_RUNNER);
+    let steps = cleanup_stored(
+        &store,
+        &request(&["first"]),
+        NO_RUNNER,
+        &CancellationToken::new(),
+    );
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].volume, "data");
     assert!(lock(&store).is_empty());
@@ -161,7 +199,12 @@ fn an_unknown_id_refuses_the_request_and_runs_nothing() {
         run_record("two", vec![volume("second")]),
     ]);
 
-    let steps = cleanup_stored(&store, &request(&["one", "missing"]), NO_RUNNER);
+    let steps = cleanup_stored(
+        &store,
+        &request(&["one", "missing"]),
+        NO_RUNNER,
+        &CancellationToken::new(),
+    );
 
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].status, CleanupStatus::Failed);
@@ -176,7 +219,12 @@ fn a_new_review_discards_records_from_earlier_confirmations() {
 
     discard_runs_in(&store);
 
-    let steps = cleanup_stored(&store, &request(&["old"]), NO_RUNNER);
+    let steps = cleanup_stored(
+        &store,
+        &request(&["old"]),
+        NO_RUNNER,
+        &CancellationToken::new(),
+    );
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].status, CleanupStatus::Failed);
     assert!(lock(&store).is_empty());
@@ -244,7 +292,12 @@ fn a_volume_without_trim_is_unsupported_and_never_elevated() {
     let mut plain = volume("data");
     plain.trim_supported = false;
     let store = record("current", vec![plain]);
-    let steps = cleanup_stored(&store, &request(&["current"]), NO_RUNNER);
+    let steps = cleanup_stored(
+        &store,
+        &request(&["current"]),
+        NO_RUNNER,
+        &CancellationToken::new(),
+    );
     assert_eq!(steps.len(), 1);
     assert_eq!(steps[0].status, CleanupStatus::Unsupported);
 }
@@ -296,7 +349,12 @@ mod prompts {
             answers: RefCell::new(answers),
             asked: RefCell::new(Vec::new()),
         };
-        let steps = cleanup_stored(&store, &request(&["current"]), &fake);
+        let steps = cleanup_stored(
+            &store,
+            &request(&["current"]),
+            &fake,
+            &CancellationToken::new(),
+        );
         let named: Vec<&str> = steps.iter().map(|step| step.volume.as_str()).collect();
         assert_eq!(named, mount_points);
         (
@@ -325,7 +383,12 @@ mod prompts {
             asked: RefCell::new(Vec::new()),
         };
 
-        let steps = cleanup_stored(&store, &request(&["one", "two"]), &fake);
+        let steps = cleanup_stored(
+            &store,
+            &request(&["one", "two"]),
+            &fake,
+            &CancellationToken::new(),
+        );
 
         assert_eq!(steps.len(), 1, "{steps:?}");
         assert_eq!(steps[0].volume, "a");
@@ -344,7 +407,12 @@ mod prompts {
             asked: RefCell::new(Vec::new()),
         };
 
-        let steps = cleanup_stored(&store, &request(&["one", "two"]), &fake);
+        let steps = cleanup_stored(
+            &store,
+            &request(&["one", "two"]),
+            &fake,
+            &CancellationToken::new(),
+        );
 
         assert_eq!(
             steps
@@ -383,6 +451,68 @@ mod prompts {
         assert_eq!(asked, ["a", "b"]);
     }
 
+    /// The user presses Stop while the volume is prepared or its prompt is open.
+    struct Stops {
+        token: CancellationToken,
+        while_preparing: bool,
+        asked: RefCell<Vec<OsString>>,
+    }
+
+    impl Runner for Stops {
+        fn prepare(&self, volume: &RunVolume) -> Result<(PathBuf, Vec<OsString>), String> {
+            if self.while_preparing {
+                self.token.cancel();
+            }
+            Ok(("tool".into(), vec![volume.mount_point.clone().into()]))
+        }
+
+        fn elevate(&self, _program: &Path, args: &[OsString]) -> Elevated {
+            self.asked.borrow_mut().push(args[0].clone());
+            self.token.cancel();
+            Elevated::Exited(0)
+        }
+    }
+
+    #[test]
+    fn no_prompt_is_opened_after_stop() {
+        for (while_preparing, prompts) in [(false, 1), (true, 0)] {
+            let stops = Stops {
+                token: CancellationToken::new(),
+                while_preparing,
+                asked: RefCell::new(Vec::new()),
+            };
+            let store = record("current", vec![volume("a"), volume("b")]);
+
+            let steps = cleanup_stored(&store, &request(&["current"]), &stops, &stops.token);
+
+            let statuses: Vec<CleanupStatus> = steps.iter().map(|step| step.status).collect();
+            let first = if prompts == 1 {
+                RAN
+            } else {
+                CleanupStatus::NotStarted
+            };
+            assert_eq!(statuses, [first, CleanupStatus::NotStarted]);
+            assert_eq!(stops.asked.into_inner().len(), prompts);
+        }
+    }
+
+    #[test]
+    fn stop_from_an_earlier_operation_does_not_skip_a_new_cleanup() {
+        let _state = global_state_test_guard();
+        begin_global_operation().cancel();
+        begin_global_operation();
+        let fake = Fake {
+            answers: RefCell::new(vec![Elevated::Exited(0)]),
+            asked: RefCell::new(Vec::new()),
+        };
+        let store = record("current", vec![volume("a")]);
+        let cancel = get_global_token().expect("an operation was begun");
+
+        let steps = cleanup_stored(&store, &request(&["current"]), &fake, &cancel);
+
+        assert_eq!(steps[0].status, RAN);
+    }
+
     #[test]
     fn a_prompt_that_cannot_be_shown_is_not_tried_again() {
         let (statuses, asked) = trim(&["a", "b"], vec![Elevated::Failed("no".into())]);
@@ -418,7 +548,12 @@ mod checks {
         let mut volume = real_volume();
         volume.device.push('0');
         let store = record("current", vec![volume]);
-        let steps = cleanup_stored(&store, &request(&["current"]), NO_RUNNER);
+        let steps = cleanup_stored(
+            &store,
+            &request(&["current"]),
+            NO_RUNNER,
+            &CancellationToken::new(),
+        );
         assert_eq!(steps[0].status, CleanupStatus::Failed, "{steps:?}");
     }
 
