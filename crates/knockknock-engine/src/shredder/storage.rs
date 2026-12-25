@@ -303,9 +303,8 @@ fn record(
         return Err(reason);
     }
     let mut ranges = None;
-    let found = decide_file(volume, || {
-        facts().inspect(|facts| ranges = Some(normalize(facts.ranges.clone())))
-    });
+    let found =
+        decide_file(|| facts().inspect(|facts| ranges = Some(normalize(facts.ranges.clone()))));
     match found {
         NotInPlace(reason) => Err(reason),
         OverwriteExpectation::InPlace => ranges.ok_or(RecoverableReason::AllocationUnknown),
@@ -373,14 +372,8 @@ fn decide_volume(facts: Option<VolumeFacts>) -> OverwriteExpectation {
     OverwriteExpectation::NotInPlace(reason)
 }
 
-fn decide_file(
-    volume: OverwriteExpectation,
-    facts: impl FnOnce() -> Option<FileFacts>,
-) -> OverwriteExpectation {
+fn decide_file(facts: impl FnOnce() -> Option<FileFacts>) -> OverwriteExpectation {
     use RecoverableReason as Reason;
-    if volume != OverwriteExpectation::InPlace {
-        return volume;
-    }
     let Some(facts) = facts() else {
         return OverwriteExpectation::NotInPlace(Reason::AllocationUnknown);
     };
@@ -1805,7 +1798,7 @@ mod tests {
     fn a_failed_query_is_allocation_unknown() {
         assert_eq!(decide_volume(None), not_in_place(Reason::AllocationUnknown));
         assert_eq!(
-            decide_file(OverwriteExpectation::InPlace, || None),
+            decide_file(|| None),
             not_in_place(Reason::AllocationUnknown)
         );
     }
@@ -1904,24 +1897,23 @@ mod tests {
             ),
         ] {
             assert_eq!(
-                decide_file(OverwriteExpectation::InPlace, || Some(facts.clone())),
+                decide_file(|| Some(facts.clone())),
                 not_in_place(reason),
                 "{facts:?}"
             );
         }
-        assert_eq!(
-            decide_file(OverwriteExpectation::InPlace, || Some(file())),
-            OverwriteExpectation::InPlace
-        );
+        assert_eq!(decide_file(|| Some(file())), OverwriteExpectation::InPlace);
     }
 
     #[test]
     fn the_volume_answer_wins_without_querying_the_file() {
         assert_eq!(
-            decide_file(not_in_place(Reason::FilesystemNotInPlace), || panic!(
-                "the file must not be queried"
-            )),
-            not_in_place(Reason::FilesystemNotInPlace)
+            record(
+                not_in_place(Reason::FilesystemNotInPlace),
+                Backing(None),
+                || panic!("the file must not be queried")
+            ),
+            Err(Reason::FilesystemNotInPlace)
         );
     }
 
