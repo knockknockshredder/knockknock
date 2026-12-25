@@ -493,9 +493,9 @@ A protected system location and every folder that contains it are refused. Prote
 
 | System | Protected system locations | Other accounts |
 | --- | --- | --- |
-| Windows | `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`, and the system's known-folder paths for them; `Windows.old` next to `Windows`; on the root of each fixed, removable, or RAM drive: `System Volume Information`, `Recovery`, `Boot`, `EFI`, `bootmgr`, `$WinREAgent`, `pagefile.sys`, `hiberfil.sys`, `swapfile.sys` | profile folders in the system's Users folder, other than your own home folder and `Public` |
-| macOS | `/System`, `/System/Library`, `/Applications`, `/Library`, `/usr`, `/etc`, `/bin`, `/sbin`, `/boot`, `/dev`, `/proc`, `/sys`, `/lib`, `/lib64`, `/opt`, `/var`, `/private/etc`, `/private/var`, `/cores`, `/Volumes` | folders in `/Users`, other than your own home folder and `/Users/Shared` |
-| Linux | `/System`, `/System/Library`, `/Applications`, `/Library`, `/usr`, `/etc`, `/bin`, `/sbin`, `/boot`, `/dev`, `/proc`, `/sys`, `/lib`, `/lib64`, `/opt`, `/var`, `/root`, `/run`, `/nix`, `/gnu`, `/snap`, `/ostree`, `/sysroot`, `/efi`, `/lib32`, `/libx32`, `/swapfile`, `/swap.img` | home folders from the account database, not your own and not one that contains it |
+| Windows | `C:\Windows`, `C:\Program Files`, `C:\Program Files (x86)`, `C:\ProgramData`, and the system's known-folder paths for them; `Windows.old` next to `Windows`; on the root of each fixed, removable, or RAM drive: `System Volume Information`, `Recovery`, `Boot`, `EFI`, `bootmgr`, `$WinREAgent`, `$WINDOWS.~BT`, `$Windows.~WS`, `pagefile.sys`, `hiberfil.sys`, `swapfile.sys`; `WindowsApps` and `WpSystem` on the root of every such drive other than the system one | profile folders in the system's Users folder, other than your own home folder and `Public` |
+| macOS | `/System`, `/Applications`, `/Library`, `/usr`, `/etc`, `/bin`, `/sbin`, `/boot`, `/dev`, `/proc`, `/sys`, `/lib`, `/lib64`, `/opt`, `/var`, `/private/etc`, `/private/var`, `/cores`, `/Volumes`, `/nix` | folders in `/Users`, other than your own home folder and `/Users/Shared` |
+| Linux | `/System`, `/Applications`, `/Library`, `/usr`, `/etc`, `/bin`, `/sbin`, `/boot`, `/dev`, `/proc`, `/sys`, `/lib`, `/lib64`, `/opt`, `/var`, `/root`, `/run`, `/nix`, `/gnu`, `/snap`, `/ostree`, `/sysroot`, `/efi`, `/lib32`, `/libx32`, `/swapfile`, `/swap.img` | home folders from the account database, and every folder directly in `/home` (under `sudo` this includes the invoking user's); not your own and not one that contains it |
 
 Linux and macOS use the shared Unix list, so some listed names may not exist on that system.
 
@@ -507,7 +507,7 @@ The setting does not protect these places:
 
 * the Recycle Bin;
 * the `Public` folder and `/Users/Shared`;
-* `/srv` and `/mnt`;
+* `/srv` and `/mnt` (`/srv` is refused when a service account's home is there);
 * your own `~/Library` (it is inside your home folder).
 
 With the setting off, protected system locations, mount roots, and the home folder can be selected. A selected mount root stays in place and its contents are deleted. The refusals under [Destructive Root Execution](#destructive-root-execution) still apply, and KnockKnock's own program and data folder stay refused.
