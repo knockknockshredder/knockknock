@@ -49,6 +49,7 @@ const DRIVE_RAMDISK: u32 = 6;
 
 #[cfg(windows)]
 pub(super) fn scan_local_drives() -> Result<Vec<Bin>, super::TrashReason> {
+    use windows_sys::Win32::Foundation::ERROR_NOT_READY;
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 
     let sid = crate::browser::process::current_user_sid().ok_or(super::TrashReason::Io)?;
@@ -58,7 +59,12 @@ pub(super) fn scan_local_drives() -> Result<Vec<Bin>, super::TrashReason> {
         let wide: Vec<u16> = root_text.encode_utf16().chain(std::iter::once(0)).collect();
         // SAFETY: `wide` is a NUL-terminated UTF-16 string.
         let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
-        if matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK) {
+        // A drive without a medium, such as an empty card reader, has no bin.
+        let no_medium = || {
+            std::fs::symlink_metadata(&root_text)
+                .is_err_and(|error| error.raw_os_error() == Some(ERROR_NOT_READY as i32))
+        };
+        if matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK) && !no_medium() {
             let drive = format!("{}:", letter as char);
             bins.push(scan_recycle_bin_root(Path::new(&root_text), &sid, drive));
         }
@@ -70,13 +76,10 @@ pub(super) fn scan_local_drives() -> Result<Vec<Bin>, super::TrashReason> {
 mod tests {
     use super::*;
     use crate::shredder::root_execution::types::TargetKind;
+    use crate::test_support::tempdir;
     use crate::trash::{Entry, TrashReason};
     use std::fs;
     use std::path::PathBuf;
-
-    fn tempdir() -> tempfile::TempDir {
-        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory")
-    }
 
     fn make_bin(root: &Path, sid: &str) -> PathBuf {
         let bin = root.join("$Recycle.Bin").join(sid);

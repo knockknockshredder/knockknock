@@ -75,6 +75,16 @@ pub struct DeletionReview {
 }
 
 pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> DeletionReview {
+    let bin_items = crate::trash::selected_paths(&request.bins);
+    review_with(request, &bin_items, protection)
+}
+
+/// `review_deletion` with the selected bin items already looked up.
+fn review_with(
+    request: &ReviewRequest,
+    bin_items: &[PathBuf],
+    protection: &Protection,
+) -> DeletionReview {
     let mut review = DeletionReview {
         read_only: Vec::new(),
         protected: Vec::new(),
@@ -92,8 +102,13 @@ pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> Dele
     for path in &request.targets {
         review_target(path, protection, &mut review, &mut record);
     }
-    for path in crate::trash::selected_paths(&request.bins) {
-        forecast_path(&path, path.is_dir(), &mut review, &mut record);
+    for path in bin_items {
+        review_target(
+            &path.to_string_lossy(),
+            protection,
+            &mut review,
+            &mut record,
+        );
     }
     let mut listed = HashSet::new();
     for browser in &request.browsers {
@@ -211,7 +226,15 @@ fn review_target(
         });
     }
 
-    forecast_path(path, metadata.is_dir(), review, record);
+    record.add_removed(path, true, false);
+    let folder = metadata.is_dir();
+    let (reason, ntfs) = forecast_item(path, folder);
+    review.shadow_copies_possible |= ntfs;
+    review.forecast.push(ForecastItem {
+        path: path_str.to_string(),
+        folder,
+        reason,
+    });
     if metadata.is_file() {
         if is_read_only(&metadata) {
             review.read_only.push(path_str.to_string());
@@ -219,18 +242,6 @@ fn review_target(
     } else {
         collect_read_only(path, &mut review.read_only);
     }
-}
-
-/// Count an item that will be deleted into the forecast and the cleanup offer.
-fn forecast_path(path: &Path, folder: bool, review: &mut DeletionReview, record: &mut RunRecord) {
-    record.add_removed(path, true, false);
-    let (reason, ntfs) = forecast_item(path, folder);
-    review.shadow_copies_possible |= ntfs;
-    review.forecast.push(ForecastItem {
-        path: path.to_string_lossy().into_owned(),
-        folder,
-        reason,
-    });
 }
 
 /// An item that cannot be looked at is never forecast as overwritten.
@@ -586,6 +597,36 @@ mod tests {
             review.read_only
         );
         assert!(!review.read_only.contains(&path_string(&normal)));
+
+        #[allow(clippy::permissions_set_readonly_false)]
+        permissions.set_readonly(false);
+        std::fs::set_permissions(&read_only, permissions).expect("restore permissions");
+    }
+
+    #[test]
+    fn bin_items_get_the_checks_that_files_get() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let guarded = temp.path().join("guarded");
+        std::fs::create_dir_all(&guarded).expect("create guarded folder");
+        let protected_item = guarded.join("protected.txt");
+        std::fs::write(&protected_item, b"keep").expect("write protected file");
+        let read_only = temp.path().join("read-only.txt");
+        std::fs::write(&read_only, b"data").expect("write read-only file");
+        let mut permissions = std::fs::metadata(&read_only)
+            .expect("read-only metadata")
+            .permissions();
+        permissions.set_readonly(true);
+        std::fs::set_permissions(&read_only, permissions.clone()).expect("set read-only");
+
+        let review = review_with(
+            &request(Vec::new()),
+            &[protected_item.clone(), read_only.clone()],
+            &protection(vec![guarded], true),
+        );
+
+        assert_eq!(review.read_only, [path_string(&read_only)]);
+        let protected: Vec<_> = review.protected.iter().map(|item| &item.path).collect();
+        assert_eq!(protected, [&path_string(&protected_item)]);
 
         #[allow(clippy::permissions_set_readonly_false)]
         permissions.set_readonly(false);

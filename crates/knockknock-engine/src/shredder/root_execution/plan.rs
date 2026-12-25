@@ -755,17 +755,28 @@ impl Run<'_> {
                 mount_crossing,
             )
             .map_err(protected)?;
-        let on_ssd = self.check_media(path, identity.mount_id())?;
+        // Classifying a link would follow it, possibly to another volume, and
+        // the answer counts for the whole volume it is on.
+        let media_at = match identity.kind() {
+            NodeKind::Link => path.parent().unwrap_or(path),
+            _ => path,
+        };
+        let on_ssd = self.check_media(path, media_at, identity.mount_id())?;
         Ok((identity, on_ssd, stable_ids, place, mount_root))
     }
 
     /// One classification per volume. The legacy 3-pass method needs a
     /// confirmed HDD and fails closed; otherwise media only labels the result.
-    fn check_media(&mut self, path: &Path, mount_id: u64) -> Result<bool, ShredError> {
+    fn check_media(
+        &mut self,
+        path: &Path,
+        media_at: &Path,
+        mount_id: u64,
+    ) -> Result<bool, ShredError> {
         let media = match self.media.get(&mount_id) {
             Some(media) => *media,
             None => {
-                let media = match (self.classify_media)(path) {
+                let media = match (self.classify_media)(media_at) {
                     Ok(media) => media,
                     Err(error) if self.policy.requires_hdd() => {
                         return Err(ShredError::refused(

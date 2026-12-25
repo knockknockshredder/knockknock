@@ -160,23 +160,9 @@ fn shared_dir(topdir: &Path, uid: u32) -> Result<Option<PathBuf>, TrashReason> {
 mod tests {
     use super::*;
     use crate::shredder::policy::parse_mountinfo;
+    use crate::test_support::{tempdir, RestoreMode};
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
-
-    fn tempdir() -> tempfile::TempDir {
-        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory")
-    }
-
-    struct RestoreMode {
-        path: PathBuf,
-        mode: u32,
-    }
-
-    impl Drop for RestoreMode {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
-        }
-    }
 
     fn set_mode(path: &Path, mode: u32) {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();

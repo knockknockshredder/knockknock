@@ -2,8 +2,6 @@
 //! `.DS_Store` there holds what "Put Back" needs, the original names included.
 
 use super::{entry, is_folder, names, Bin, Folder, Leftover, TrashReason};
-#[cfg(target_os = "macos")]
-use std::ffi::OsStr;
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
@@ -55,64 +53,26 @@ fn scan_volume_trash(mount: &Path, uid: u32) -> Option<Bin> {
     Some(Bin::new(mount.to_string_lossy().into_owned(), listing))
 }
 
-/// Local mounted volumes. Network filesystems (`MNT_LOCAL` unset) are ignored.
-/// See `getfsstat(2)` and `statfs(2)`.
+/// Local mounted volumes. Network filesystems are ignored.
 #[cfg(target_os = "macos")]
 fn local_mounts() -> Result<Vec<PathBuf>, TrashReason> {
-    use std::ffi::CStr;
-    use std::os::unix::ffi::OsStrExt;
-
-    // SAFETY: a null buffer asks only for the number of filesystems.
-    let count = unsafe { libc::getfsstat(std::ptr::null_mut(), 0, libc::MNT_NOWAIT) };
-    if count < 0 {
-        return Err(TrashReason::Io);
-    }
-    let count = count as usize;
-    let mut list = Vec::<libc::statfs>::with_capacity(count);
-    let size = libc::c_int::try_from(count * std::mem::size_of::<libc::statfs>())
-        .map_err(|_| TrashReason::Io)?;
-    // SAFETY: `list` has room for `size` bytes.
-    let filled = unsafe { libc::getfsstat(list.as_mut_ptr(), size, libc::MNT_NOWAIT) };
-    if filled < 0 {
-        return Err(TrashReason::Io);
-    }
-    // SAFETY: the call initialized `filled` records, within the capacity.
-    unsafe { list.set_len((filled as usize).min(count)) };
-    Ok(list
-        .iter()
-        .filter(|entry| entry.f_flags & libc::MNT_LOCAL as u32 != 0)
-        .map(|entry| {
-            // SAFETY: the system NUL-terminates `f_mntonname`.
-            let point = unsafe { CStr::from_ptr(entry.f_mntonname.as_ptr()) };
-            PathBuf::from(OsStr::from_bytes(point.to_bytes()))
-        })
+    let (points, _) = crate::shredder::policy::mounts().map_err(|_| TrashReason::Io)?;
+    Ok(points
+        .into_iter()
+        .filter_map(|(point, network)| (!network).then_some(point))
         .collect())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::{tempdir, RestoreMode};
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
 
-    fn tempdir() -> tempfile::TempDir {
-        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory")
-    }
-
     fn current_uid() -> u32 {
         rustix::process::getuid().as_raw()
-    }
-
-    struct RestoreMode {
-        path: PathBuf,
-        mode: u32,
-    }
-
-    impl Drop for RestoreMode {
-        fn drop(&mut self) {
-            let _ = fs::set_permissions(&self.path, fs::Permissions::from_mode(self.mode));
-        }
     }
 
     fn item_names(bin: &Bin) -> Vec<&str> {

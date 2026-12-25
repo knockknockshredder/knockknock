@@ -20,7 +20,7 @@ pub(super) enum Stage {
     Records,
 }
 
-fn refused(id: &str, path: &str, reason: FailureReason, detail: &str) -> RootResultDto {
+pub(super) fn refused(id: &str, path: &str, reason: FailureReason, detail: &str) -> RootResultDto {
     RootResultDto {
         target_id: id.to_string(),
         requested_path: path.to_string(),
@@ -210,13 +210,10 @@ pub(super) fn delete_listed(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_support::tempdir;
     use crate::trash::Leftover;
     use std::fs;
     use std::path::PathBuf;
-
-    fn tempdir() -> tempfile::TempDir {
-        tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory")
-    }
 
     fn entry(id: &str, path: PathBuf, record: Option<PathBuf>) -> Entry {
         Entry {
@@ -312,6 +309,24 @@ mod tests {
         // The record is not counted as a second file of the user.
         assert_eq!(result.roots[0].files_overwritten, 1);
         assert_eq!(result.roots[1].status, RootStatus::Failed);
+    }
+
+    #[test]
+    fn a_record_that_stays_fails_its_item() {
+        let base = std::env::temp_dir().join("bin");
+        let bins = [bin(
+            "C:",
+            vec![entry("a", base.join("gone"), Some(base.join("keep")))],
+        )];
+        let mut calls = Vec::new();
+        let result = delete_listed(&bins, &select("C:", &["a"]), &mut record_calls(&mut calls));
+
+        let item = &result.roots[0];
+        assert_eq!(item.status, RootStatus::Failed);
+        assert!(item.root_removed);
+        assert_eq!(item.files_failed, 1);
+        assert_eq!(item.failures.len(), 1);
+        assert_eq!(item.failures[0].path, strings(&[&base.join("keep")])[0]);
     }
 
     #[test]
