@@ -10,6 +10,8 @@ use crate::shredder::root_execution::types::{
 };
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::{DeletionMethod, DeletionPolicy, FailureReason, WriteCheck};
+#[cfg(unix)]
+use crate::shredder::{ShredError, ShredResult};
 use crate::test_support::tiny_file_status;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -713,45 +715,47 @@ fn a_read_only_file_that_cannot_be_removed_keeps_its_read_only_state() {
 fn a_read_only_file_whose_removal_fails_keeps_its_mode() {
     use std::os::unix::fs::PermissionsExt;
 
-    let home = temp_home();
-    let inner = home.inner();
-    let file = inner.join("locked.txt");
-    std::fs::write(&file, b"locked file data").expect("locked file");
-    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).expect("read-only");
-
-    let journal_dir = inner.join("journal-dir");
-    std::fs::create_dir(&journal_dir).expect("journal directory");
-    std::fs::set_permissions(&journal_dir, std::fs::Permissions::from_mode(0o500))
-        .expect("lock journal directory");
+    /// Locks the folder once the content is overwritten, so the removal fails.
+    struct LockFolder(PathBuf);
+    impl ProgressReporter for LockFolder {
+        fn on_file_start(&self, _: &std::path::Path, _: u64) {}
+        fn on_pass_start(&self, _: u32, _: u32) {}
+        fn on_progress(&self, _: u64, _: u64) {}
+        fn on_pass_complete(&self, _: u32, _: u32) {}
+        fn on_file_complete(&self, _: &std::path::Path, _: &ShredResult, _: u32) {
+            std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o500))
+                .expect("lock the folder");
+        }
+        fn on_error(&self, _: &std::path::Path, _: &ShredError) {}
+        fn on_warning(&self, _: &std::path::Path, _: &str) {}
+    }
     struct Unlock(PathBuf);
     impl Drop for Unlock {
         fn drop(&mut self) {
             let _ = std::fs::set_permissions(&self.0, std::fs::Permissions::from_mode(0o700));
         }
     }
-    let _unlock = Unlock(journal_dir.clone());
-    let journal = JournalStore::at(journal_dir.join("journal.json"));
 
-    let result = execute_roots_core(
+    let home = temp_home();
+    let inner = home.inner();
+    let file = inner.join("locked.txt");
+    std::fs::write(&file, b"locked file data").expect("locked file");
+    std::fs::set_permissions(&file, std::fs::Permissions::from_mode(0o444)).expect("read-only");
+    let _unlock = Unlock(inner.clone());
+
+    let result = run_with_progress(
         ExecuteRootsRequest {
             roots: vec![root_request("file", &file, TargetKind::File)],
         },
-        DeletionPolicy {
-            method: DeletionMethod::Automatic,
-            write_check: WriteCheck::Off,
-        },
-        &Protection {
-            locations: ProtectedLocations::detect().expect("protected locations"),
-            protect_system_files: true,
-        },
-        Arc::new(NoopProgressReporter),
-        &CancellationToken::new(),
-        &journal,
+        Arc::new(LockFolder(inner)),
     );
 
     assert_eq!(result.roots[0].status, RootStatus::Failed);
     assert!(!result.roots[0].root_removed);
-    assert_eq!(failure_of(&result.roots[0], &file), FailureReason::Io);
+    assert_eq!(
+        failure_of(&result.roots[0], &file),
+        FailureReason::PermissionDenied
+    );
     assert!(file.exists(), "the file whose removal failed stays");
     assert_eq!(
         std::fs::metadata(&file)
