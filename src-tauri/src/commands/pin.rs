@@ -4,7 +4,10 @@ use crate::pin;
 use crate::vault::storage::EraseWarning;
 
 #[tauri::command]
-pub async fn setup_pin(old_pin: Option<String>, new_pin: String) -> Result<(), String> {
+pub async fn setup_pin(
+    old_pin: Option<String>,
+    new_pin: String,
+) -> Result<Option<pin::PinWarning>, String> {
     tokio::task::spawn_blocking(move || pin::setup_pin(old_pin.as_deref(), &new_pin))
         .await
         .map_err(|e| format!("Task panicked: {:?}", e))?

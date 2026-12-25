@@ -95,9 +95,30 @@ impl VaultStore {
         Self { vault_path }
     }
 
-    #[cfg(test)]
     pub(crate) fn path(&self) -> &std::path::Path {
         &self.vault_path
+    }
+
+    /// Fresh random bytes on every save, so it tells one saved list from
+    /// another without the PIN. `None` without a saved list.
+    pub fn salt(&self) -> Result<Option<Vec<u8>>, VaultError> {
+        match read_vault_file(&self.vault_path) {
+            Ok(file) => Ok(Some(file.salt)),
+            Err(VaultError::Io { source, .. }) if source.kind() == std::io::ErrorKind::NotFound => {
+                Ok(None)
+            }
+            Err(error) => Err(error),
+        }
+    }
+
+    /// Make the saved list that is in place survive a power cut. `false` means
+    /// an earlier one may still come back.
+    pub fn sync(&self) -> bool {
+        #[cfg(test)]
+        if crate::pin::config::faults::LIST_SYNC_FAILS.get() {
+            return false;
+        }
+        !self.vault_path.exists() || ProductionVaultIo.sync_parent(&self.vault_path).is_ok()
     }
 
     pub fn load(&self, pin: &str) -> Result<VaultLoadDto, VaultError> {

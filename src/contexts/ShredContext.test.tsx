@@ -9,7 +9,9 @@ import type {
   TargetKind,
   TargetMetadataDto,
   VaultTarget,
+  PinWarning,
 } from "@/types";
+import { PIN_CHANGED_LIST_NOT_SAVED_COPY } from "@/lib/vault-errors";
 
 const { invokeMock } = vi.hoisted(() => ({
   invokeMock: vi.fn(),
@@ -282,7 +284,7 @@ describe("authoritative vault writer", () => {
     });
     const firstOldSave = deferred<void>();
     const newestOldSave = deferred<void>();
-    const rekey = deferred<{ durability_warning: string | null }>();
+    const rekey = deferred<{ durability_warning: PinWarning | null }>();
     let saveAttempt = 0;
     invokeMock.mockImplementation((command: string) => {
       if (command === "save_vault") {
@@ -321,14 +323,12 @@ describe("authoritative vault writer", () => {
     });
     expect(saveCalls()).toHaveLength(2);
 
-    rekey.resolve({ durability_warning: "Vault committed; parent durability sync failed" });
-    let changeOutcome!: { durability_warning: string | null };
+    rekey.resolve({ durability_warning: "pin_changed_with_error" });
+    let changeOutcome!: { durability_warning: PinWarning | null };
     await act(async () => {
       changeOutcome = await changePromise;
     });
-    expect(changeOutcome.durability_warning).toBe(
-      "Vault committed; parent durability sync failed"
-    );
+    expect(changeOutcome.durability_warning).toBe("pin_changed_with_error");
     expect(saveCalls().length).toBeGreaterThanOrEqual(3);
     expect(saveCalls()[0].pin).toBe("old-pin");
     expect(saveCalls()[1].pin).toBe("old-pin");
@@ -608,6 +608,71 @@ describe("saved list erasing", () => {
     });
 
     expect(warnings()).toHaveLength(1);
+  });
+
+  it("rejects a second PIN change while one is running", async () => {
+    const rekey = deferred<{ durability_warning: null; erase_warning: null }>();
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(false);
+      if (command === "change_pin") return rekey.promise;
+      return Promise.resolve(undefined);
+    });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("111111");
+    });
+
+    let first!: Promise<unknown>;
+    await act(async () => {
+      first = latest.changeVaultPin("111111", "222222");
+    });
+    await act(async () => {
+      await expect(
+        latest.changeVaultPin("111111", "333333")
+      ).rejects.toThrow("already running");
+    });
+
+    await act(async () => {
+      rekey.resolve({ durability_warning: null, erase_warning: null });
+      await first;
+    });
+  });
+
+  it("returns a PIN change whose follow-up save fails and keeps the new PIN", async () => {
+    let failSave = false;
+    invokeMock.mockImplementation((command: string) => {
+      if (command === "vault_exists") return Promise.resolve(false);
+      if (command === "change_pin") {
+        failSave = true;
+        return Promise.resolve({
+          durability_warning: "pin_changed_with_error",
+          erase_warning: null,
+        });
+      }
+      if (command === "save_vault" && failSave) {
+        return Promise.reject("Failed to sync pin.json");
+      }
+      return Promise.resolve(undefined);
+    });
+    renderContext();
+    await act(async () => {
+      await latest.loadVault("111111");
+    });
+
+    await act(async () => {
+      await latest.changeVaultPin("111111", "222222");
+    });
+
+    expect(
+      latest.logEntries.filter(
+        (entry) => entry.message === PIN_CHANGED_LIST_NOT_SAVED_COPY
+      )
+    ).toHaveLength(1);
+    failSave = false;
+    act(() => latest.addFiles([readyFile("C:\\after.txt")]));
+    const lastSave = () => saveCalls()[saveCalls().length - 1]!;
+    await waitFor(() => expect(lastSave().targets).toHaveLength(1));
+    expect(lastSave().pin).toBe("222222");
   });
 });
 

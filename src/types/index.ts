@@ -81,6 +81,8 @@ export interface LogEntry {
  */
 export type EraseWarning = "saved_list_erase_failed";
 
+export type PinWarning = "pin_changed_with_error";
+
 /**
  * Deletion method (v2 policy). Mirrors backend `DeletionMethod` snake_case
  * serialization in `src-tauri/src/shredder/types.rs`.

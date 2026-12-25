@@ -14,8 +14,10 @@ pub async fn save_vault(
     pin: String,
 ) -> Result<Option<EraseWarning>, String> {
     tokio::task::spawn_blocking(move || {
-        let store = VaultStore::production().map_err(String::from)?;
-        store.save_v2(&targets, &pin).map_err(String::from)
+        pin::with_pin_settled(|| {
+            let store = VaultStore::production().map_err(String::from)?;
+            store.save_v2(&targets, &pin).map_err(String::from)
+        })
     })
     .await
     .map_err(|e| format!("Task panicked: {:?}", e))?

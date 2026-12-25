@@ -11,8 +11,11 @@ import { OperationLog } from "@/components/layout/OperationLog";
 import { PinSetup } from "@/components/settings/PinSetup";
 import { PinVerify } from "@/components/settings/PinVerify";
 import { useNavigation } from "@/contexts/NavigationContext";
-import { SAVED_LIST_ERASE_FAILED_COPY } from "@/lib/vault-errors";
-import type { EraseWarning } from "@/types";
+import {
+  PIN_WARNING_COPY,
+  SAVED_LIST_ERASE_FAILED_COPY,
+} from "@/lib/vault-errors";
+import type { EraseWarning, PinWarning } from "@/types";
 import { ShredSection } from "@/sections/ShredSection";
 import { SettingsSection } from "@/sections/SettingsSection";
 import { useBrowserDetection } from "@/hooks/useBrowserDetection";
@@ -58,7 +61,10 @@ function AppGate() {
     setShowOnboarding(true);
   };
 
-  const handleOnboardingPinSet = async (newPin: string) => {
+  const handleOnboardingPinSet = async (newPin: string, warning?: PinWarning) => {
+    if (warning) {
+      addLogEntry("warning", PIN_WARNING_COPY[warning], { retain: true });
+    }
     try {
       await loadVault(newPin);
     } catch {

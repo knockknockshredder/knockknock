@@ -346,14 +346,15 @@ This protects target metadata managed by KnockKnock.
 
 It does **not** encrypt the target files themselves.
 
-The list is saved when it changes, and an empty list removes the saved-list file. Your PIN and settings stay when the saved list is removed. Failed and not-started targets stay in the saved list.
+If a PIN change is interrupted, only one PIN works afterwards: the previous one if the saved list is still the one saved under it, otherwise the new one, including when the list is damaged or missing. While the saved list cannot be read, no PIN is accepted. Do not go back to version 0.6.0 while a change is unfinished: it only knows the new PIN, which may not open the list; unlock once in this version first. A list left unreadable by an interrupted PIN change in version 0.6.0 or earlier cannot be repaired.
 
-If the app or computer stops during a PIN change, the saved list can become unreadable; only a reset helps, which erases the saved list and touches no selected files.
+The list is saved when it changes, and an empty list removes the saved-list file. Your PIN and settings stay when the saved list is removed. Failed and not-started targets stay in the saved list.
 
 When the list changes, KnockKnock tries to overwrite its previous saved copy. This is best effort:
 
 * SSDs, copy-on-write filesystems (such as APFS and Btrfs), snapshots, and backups may keep earlier copies;
 * a power cut during a save on FAT32 or exFAT can lose the saved list;
+* a power cut while the stored PIN is replaced on FAT32 or exFAT can damage it, so that no PIN is accepted and only a reset helps;
 * if KnockKnock is interrupted between replacing a non-empty list and overwriting the old copy, the old copy stays in free space;
 * two running copies of the app can disturb each other's saves and startup cleanup.
 

@@ -263,6 +263,8 @@ The PIN is an application authorization mechanism and an input to persisted-targ
 
 A numeric PIN has lower entropy than a strong random password.
 
+While a PIN change with a saved list is unfinished, `pin.json` holds the hashes of both the previous and the new PIN. Only one of the two is accepted. The previous hash is removed when the change is settled, and overwritten in the same best-effort way as other replaced files.
+
 Rate limiting and lockout help against interactive attempts through KnockKnock, but should not be interpreted as proof against unlimited offline guessing by an attacker who can copy local application data.
 
 Users with a high-risk threat model should also rely on operating-system account security and full-disk encryption.

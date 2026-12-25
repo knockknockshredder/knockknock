@@ -13,6 +13,7 @@ import { isNextRunTarget } from "@/lib/shred-targets";
 import {
   isVaultSaveError,
   REMOVED_ITEMS_NOT_SAVED_COPY,
+  PIN_CHANGED_LIST_NOT_SAVED_COPY,
   SAVED_LIST_ERASE_FAILED_COPY,
   SavedListSaveError,
   VAULT_SAVE_ERROR_PREFIX,
@@ -20,6 +21,7 @@ import {
 import type {
   DeletionMethod,
   EraseWarning,
+  PinWarning,
   ExecuteRootsRequest,
   FileMetadata,
   LogEntry,
@@ -36,7 +38,7 @@ import type {
 export type VaultState = "locked" | "loading" | "clean" | "dirty" | "saving" | "error";
 
 export interface PinChangeOutcome {
-  durability_warning: string | null;
+  durability_warning: PinWarning | null;
   erase_warning: EraseWarning | null;
 }
 
@@ -552,7 +554,11 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
   const changeVaultPin = useCallback(
     (oldPin: string, newPin: string): Promise<PinChangeOutcome> => {
-      if (pinChangePromiseRef.current) return pinChangePromiseRef.current;
+      // Handing out the running change would report success for a PIN
+      // that is being ignored.
+      if (pinChangePromiseRef.current) {
+        return Promise.reject(new Error("A PIN change is already running"));
+      }
 
       let tracked!: Promise<PinChangeOutcome>;
       tracked = (async () => {
@@ -607,8 +613,15 @@ export function ShredProvider({ children }: { children: ReactNode }) {
             createSnapshot(newPin, barrierEpoch, postRevision),
             true
           );
-          await flushRevision(barrierEpoch, postRevision);
-          setVaultState("clean");
+          // The PIN has changed; a failed save must not say otherwise.
+          try {
+            await flushRevision(barrierEpoch, postRevision);
+            setVaultState("clean");
+          } catch {
+            addLogEntry("warning", PIN_CHANGED_LIST_NOT_SAVED_COPY, {
+              retain: true,
+            });
+          }
           return outcome;
         } catch (reason) {
           if (
@@ -633,7 +646,13 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       pinChangePromiseRef.current = tracked;
       return tracked;
     },
-    [createSnapshot, flushRevision, queueSnapshot, reportEraseWarning]
+    [
+      addLogEntry,
+      createSnapshot,
+      flushRevision,
+      queueSnapshot,
+      reportEraseWarning,
+    ]
   );
 
   const replaceLoadedFiles = useCallback((metadata: TargetMetadataDto[]) => {
