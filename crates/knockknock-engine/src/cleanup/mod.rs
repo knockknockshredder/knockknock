@@ -41,7 +41,6 @@ pub struct CleanupStepDto {
 #[derive(Debug, Clone, Deserialize)]
 pub struct CleanupRequest {
     pub run_ids: Vec<String>,
-    pub free_space: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -135,7 +134,8 @@ pub fn cleanup_offer(run: &RunRecord) -> CleanupOffer {
     }
 }
 
-/// Runs what the user ticked. Blocks while an admin prompt is open.
+/// Trims the runs' volumes, so only for a user who ticked it. Blocks while an
+/// admin prompt is open.
 pub fn run_cleanup(request: CleanupRequest) -> Vec<CleanupStepDto> {
     #[cfg(any(target_os = "linux", windows))]
     let runner = elevation::SystemRunner;
@@ -194,9 +194,6 @@ fn cleanup_stored(
         volumes
     };
 
-    if !request.free_space {
-        return Vec::new();
-    }
     trim::run(&volumes, runner)
 }
 

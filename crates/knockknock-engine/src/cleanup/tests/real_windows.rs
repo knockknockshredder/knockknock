@@ -98,7 +98,6 @@ fn retrims_a_virtual_disk_through_the_elevated_system_tool() {
 
     let request = CleanupRequest {
         run_ids: vec!["real".into()],
-        free_space: true,
     };
     let steps = cleanup_stored(&Mutex::new(vec![run]), &request, &elevation::SystemRunner);
     assert_eq!(steps.len(), 1);

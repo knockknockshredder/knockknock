@@ -131,7 +131,6 @@ fn trim_leaves_no_content(image: Image, marker: &[u8]) {
     );
     let request = CleanupRequest {
         run_ids: vec!["real".into()],
-        free_space: true,
     };
     let steps = cleanup_stored(&Mutex::new(vec![record]), &request, &Sudo);
 

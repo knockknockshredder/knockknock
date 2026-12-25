@@ -704,7 +704,7 @@ export function ShredSection() {
               runIds.length === 0
                 ? []
                 : ((await invoke<CleanupStepDto[]>("run_cleanup", {
-                    request: { run_ids: runIds, free_space: true },
+                    request: { run_ids: runIds },
                   })) ?? []);
             if (steps.length === 0) {
               show("warning", "Free-space cleanup: nothing to do");

@@ -2125,7 +2125,7 @@ describe("ShredSection free-space cleanup", () => {
 
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("run_cleanup", {
-        request: { run_ids: ["run-1"], free_space: true },
+        request: { run_ids: ["run-1"] },
       })
     );
     await waitFor(() => expect(latest.isShredding).toBe(false));
@@ -2188,7 +2188,7 @@ describe("ShredSection free-space cleanup", () => {
 
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("run_cleanup", {
-        request: { run_ids: ["run-1", "run-browser"], free_space: true },
+        request: { run_ids: ["run-1", "run-browser"] },
       })
     );
     await waitFor(() => expect(latest.isShredding).toBe(false));
@@ -2274,7 +2274,7 @@ describe("ShredSection free-space cleanup", () => {
 
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("run_cleanup", {
-        request: { run_ids: ["run-browser"], free_space: true },
+        request: { run_ids: ["run-browser"] },
       })
     );
     await waitFor(() => expect(latest.isShredding).toBe(false));
@@ -2876,7 +2876,7 @@ describe("ShredSection deletes only what was reviewed", () => {
 
     await waitFor(() =>
       expect(invokeMock).toHaveBeenCalledWith("run_cleanup", {
-        request: { run_ids: ["run-1"], free_space: true },
+        request: { run_ids: ["run-1"] },
       })
     );
   });
