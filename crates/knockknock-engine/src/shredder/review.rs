@@ -7,6 +7,7 @@ use crate::shredder::policy::{check_target, classify_target, Protection};
 use crate::shredder::storage;
 use crate::shredder::types::{FailureReason, RecoverableReason};
 use crate::shredder::validation::{classify_path, is_network_drive, PathClassification};
+use crate::trash::BinSelection;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
 use std::fs::File;
@@ -18,6 +19,8 @@ pub struct ReviewRequest {
     pub targets: Vec<String>,
     #[serde(default)]
     pub browsers: Vec<ReviewBrowser>,
+    #[serde(default)]
+    pub bins: Vec<BinSelection>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -88,6 +91,9 @@ pub fn review_deletion(request: &ReviewRequest, protection: &Protection) -> Dele
     let mut record = RunRecord::new(RunId(String::new()));
     for path in &request.targets {
         review_target(path, protection, &mut review, &mut record);
+    }
+    for path in crate::trash::selected_paths(&request.bins) {
+        forecast_path(&path, path.is_dir(), &mut review, &mut record);
     }
     let mut listed = HashSet::new();
     for browser in &request.browsers {
@@ -205,15 +211,7 @@ fn review_target(
         });
     }
 
-    record.add_removed(path, true, false);
-    let folder = metadata.is_dir();
-    let (reason, ntfs) = forecast_item(path, folder);
-    review.shadow_copies_possible |= ntfs;
-    review.forecast.push(ForecastItem {
-        path: path_str.to_string(),
-        folder,
-        reason,
-    });
+    forecast_path(path, metadata.is_dir(), review, record);
     if metadata.is_file() {
         if is_read_only(&metadata) {
             review.read_only.push(path_str.to_string());
@@ -221,6 +219,18 @@ fn review_target(
     } else {
         collect_read_only(path, &mut review.read_only);
     }
+}
+
+/// Count an item that will be deleted into the forecast and the cleanup offer.
+fn forecast_path(path: &Path, folder: bool, review: &mut DeletionReview, record: &mut RunRecord) {
+    record.add_removed(path, true, false);
+    let (reason, ntfs) = forecast_item(path, folder);
+    review.shadow_copies_possible |= ntfs;
+    review.forecast.push(ForecastItem {
+        path: path.to_string_lossy().into_owned(),
+        folder,
+        reason,
+    });
 }
 
 /// An item that cannot be looked at is never forecast as overwritten.
@@ -317,6 +327,7 @@ mod tests {
         ReviewRequest {
             targets,
             browsers: Vec::new(),
+            bins: Vec::new(),
         }
     }
 

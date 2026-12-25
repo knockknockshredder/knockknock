@@ -3,6 +3,7 @@
 use crate::progress::TauriProgressReporter;
 use knockknock_engine::cleanup::{CleanupRequest, CleanupStepDto};
 use knockknock_engine::drive::{self, DriveInfo};
+use knockknock_engine::shredder::cancel::CancellationToken;
 use knockknock_engine::shredder::errors::ShredError;
 use knockknock_engine::shredder::journal::JournalStore;
 use knockknock_engine::shredder::logging::LogObfuscation;
@@ -28,6 +29,38 @@ pub async fn execute_roots(
     log_obfuscation: String,
     protect_system_files: bool,
 ) -> Result<BatchRootResult, String> {
+    let policy = DeletionPolicy {
+        method,
+        write_check,
+    };
+    run_confirmed(
+        app,
+        log_obfuscation,
+        protect_system_files,
+        move |protection, progress, cancel, journal| {
+            Ok(knockknock_engine::shredder::execute_roots_core(
+                request, policy, protection, progress, cancel, journal,
+            ))
+        },
+    )
+    .await
+}
+
+/// What every confirmed run shares: its Stop, its progress, its crash record,
+/// the protection it was confirmed with and its free-space cleanup record.
+pub(crate) async fn run_confirmed(
+    app: AppHandle,
+    log_obfuscation: String,
+    protect_system_files: bool,
+    run: impl FnOnce(
+            &Protection,
+            Arc<dyn ProgressReporter>,
+            &CancellationToken,
+            &JournalStore,
+        ) -> Result<BatchRootResult, String>
+        + Send
+        + 'static,
+) -> Result<BatchRootResult, String> {
     let cancel = knockknock_engine::shredder::cancel::get_global_token().ok_or_else(|| {
         "No active shred operation; call begin_shred_operation before executing roots.".to_string()
     })?;
@@ -37,11 +70,6 @@ pub async fn execute_roots(
         "partial_mask" => LogObfuscation::PartialMask,
         _ => LogObfuscation::None,
     };
-    let policy = DeletionPolicy {
-        method,
-        write_check,
-    };
-
     let progress: Arc<dyn ProgressReporter> =
         Arc::new(TauriProgressReporter::new(app, obfuscation));
     let journal = JournalStore::portable().map_err(|error| error.to_string())?;
@@ -49,14 +77,7 @@ pub async fn execute_roots(
     tokio::task::spawn_blocking(move || {
         crate::commands::recovery::finish_recovery();
         let protection = run_protection(protect_system_files)?;
-        let result = knockknock_engine::shredder::execute_roots_core(
-            request,
-            policy,
-            &protection,
-            progress,
-            &cancel,
-            &journal,
-        );
+        let result = run(&protection, progress, &cancel, &journal)?;
         knockknock_engine::cleanup::store_run(knockknock_engine::shredder::cleanup_run(&result));
         Ok(result)
     })

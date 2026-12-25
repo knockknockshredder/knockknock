@@ -1,33 +1,39 @@
 //! freedesktop.org Trash specification 1.0 implementation for Linux:
 //! <https://specifications.freedesktop.org/trash/latest/>
+//! `files/NAME` is a trashed item and `info/NAME.trashinfo` is its record.
 
-use super::unix::{self, is_directory, list_entries, open_dir_at};
-use super::{Listing, TrashBin, TrashReason};
-#[cfg(target_os = "linux")]
-use crate::shredder::policy::mount_table;
+use super::{entry, is_folder, kind_of, names, Bin, Folder, Leftover, TrashReason};
 use crate::shredder::policy::{is_network_filesystem, Mount};
-use rustix::fd::OwnedFd;
-use rustix::fs::{accessat, statat, Access, AtFlags, CWD};
+use rustix::fs::{accessat, Access, AtFlags, CWD};
 use rustix::io::Errno;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::ffi::OsString;
+use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
-pub(super) fn scan_local_trash() -> Result<Vec<TrashBin>, TrashReason> {
-    let home = unix::account_home().map_err(|_| TrashReason::Io)?;
+pub(super) fn scan_local_trash() -> Result<Vec<Bin>, TrashReason> {
+    let home = crate::shredder::policy::account_home().map_err(|_| TrashReason::Io)?;
     let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
-    let mut bins = vec![scan_home_trash(&home_trash_dir(
-        xdg_data_home.as_deref(),
-        &home,
-    ))];
+    let trash = home_trash_dir(xdg_data_home.as_deref(), &home);
+    // A bind mount shows one folder at two places; it is listed once.
+    let mut seen = HashSet::from_iter(identity(&trash));
+    let mut bins = vec![scan_home_trash(&trash)];
 
-    let uid = unix::current_uid();
+    let uid = rustix::process::getuid().as_raw();
+    let (_, table) = crate::shredder::policy::mounts().map_err(|_| TrashReason::Io)?;
     bins.extend(
-        local_points(mount_table().map_err(|_| TrashReason::Io)?)
+        local_points(table)
             .iter()
-            .filter_map(|point| scan_mount_trash(point, uid)),
+            .filter_map(|point| scan_mount_trash(point, uid, &mut seen)),
     );
     Ok(bins)
+}
+
+fn identity(path: &Path) -> Option<(u64, u64)> {
+    std::fs::symlink_metadata(path)
+        .ok()
+        .map(|metadata| (metadata.dev(), metadata.ino()))
 }
 
 /// Mount points to look for a bin on. An `autofs` entry is not one, since
@@ -47,62 +53,106 @@ fn local_points(mounts: Vec<Mount>) -> Vec<PathBuf> {
     points.into_iter().map(Path::to_path_buf).collect()
 }
 
-pub(super) fn home_trash_dir(xdg_data_home: Option<&Path>, home: &Path) -> PathBuf {
+fn home_trash_dir(xdg_data_home: Option<&Path>, home: &Path) -> PathBuf {
     match xdg_data_home {
         Some(path) if path.is_absolute() => path.join("Trash"),
         _ => home.join(".local/share/Trash"),
     }
 }
 
-pub(super) fn scan_home_trash(trash_dir: &Path) -> TrashBin {
-    let listing = list_trash(open_dir_at(CWD, trash_dir), "Home");
-    TrashBin::new("Home".to_string(), listing)
+/// One trash directory: `files`, `info` and the folder size cache, which
+/// names the folders in it.
+fn trash_dir(dir: &Path, scope: &str, owner: Option<u32>) -> Folder {
+    if !is_folder(dir, owner)? {
+        return Ok((Vec::new(), Vec::new()));
+    }
+    let files = dir.join("files");
+    let info = dir.join("info");
+    let contents = names(&files, None)?;
+    let mut records: BTreeMap<OsString, _> = names(&info, None)?
+        .into_iter()
+        .filter(|(name, metadata)| {
+            !metadata.is_dir() && name.as_encoded_bytes().ends_with(b".trashinfo")
+        })
+        .collect();
+    let mut entries = Vec::new();
+    for (name, metadata) in contents {
+        let mut record_name = name.clone();
+        record_name.push(".trashinfo");
+        let record = records
+            .remove(&record_name)
+            .map(|metadata| (info.join(&record_name), kind_of(&metadata)));
+        entries.push(entry(scope, &files, &name, &metadata, record));
+    }
+    // A record without content still holds the item's original name.
+    let orphan_scope = format!("{scope}-record");
+    for (name, metadata) in records {
+        entries.push(entry(&orphan_scope, &info, &name, &metadata, None));
+    }
+    let sizes = Leftover {
+        path: dir.join("directorysizes"),
+        only_if_alone: false,
+    };
+    Ok((entries, vec![sizes]))
 }
 
-pub(super) fn scan_mount_trash(topdir: &Path, uid: u32) -> Option<TrashBin> {
+fn scan_home_trash(dir: &Path) -> Bin {
+    Bin::new("Home".to_string(), trash_dir(dir, "home", None))
+}
+
+fn scan_mount_trash(topdir: &Path, uid: u32, seen: &mut HashSet<(u64, u64)>) -> Option<Bin> {
     // A mount point the user cannot enter, as most kernel and system mounts,
     // cannot hold a bin of theirs.
     if accessat(CWD, topdir, Access::EXEC_OK, AtFlags::empty()) == Err(Errno::ACCESS) {
         return None;
     }
-    let shared = open_shared_trash(topdir, uid);
-    let private = open_dir_at(CWD, topdir.join(format!(".Trash-{uid}")));
-    if matches!((&shared, &private), (Ok(None), Ok(None))) {
+    let mut folders = Vec::new();
+    let mut failed = None;
+    match shared_dir(topdir, uid) {
+        Ok(shared) => folders.extend(shared.map(|dir| ("shared", dir))),
+        Err(reason) => failed = Some(reason),
+    }
+    let private = topdir.join(format!(".Trash-{uid}"));
+    match std::fs::symlink_metadata(&private) {
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => {}
+        _ => folders.push(("private", private)),
+    }
+    folders.retain(|(_, dir)| identity(dir).is_none_or(|identity| seen.insert(identity)));
+    if folders.is_empty() && failed.is_none() {
         return None;
     }
-    let drive = topdir.to_string_lossy().into_owned();
-    let listing = list_trash(shared, &format!("{drive}:shared")).and_then(|mut entries| {
-        entries.extend(list_trash(private, &format!("{drive}:private"))?);
-        Ok(entries)
-    });
-    Some(TrashBin::new(drive, listing))
+    let listing = match failed {
+        Some(reason) => Err(reason),
+        None => folders.iter().try_fold(
+            (Vec::new(), Vec::new()),
+            |(mut entries, mut leftovers), (scope, dir)| {
+                let (found, lists) = trash_dir(dir, scope, Some(uid))?;
+                entries.extend(found);
+                leftovers.extend(lists);
+                Ok((entries, leftovers))
+            },
+        ),
+    };
+    Some(Bin::new(topdir.to_string_lossy().into_owned(), listing))
 }
 
-/// `$topdir/.Trash/$uid`. The specification says to ignore `$topdir/.Trash`
-/// unless it is a real directory, not a link, with the sticky bit set.
-fn open_shared_trash(topdir: &Path, uid: u32) -> Result<Option<OwnedFd>, TrashReason> {
+/// `$topdir/.Trash/$uid`, if there. The specification says to ignore
+/// `$topdir/.Trash` unless it is a real directory, not a link, with the sticky
+/// bit set.
+fn shared_dir(topdir: &Path, uid: u32) -> Result<Option<PathBuf>, TrashReason> {
     let root = topdir.join(".Trash");
-    match statat(CWD, &root, AtFlags::SYMLINK_NOFOLLOW) {
-        Ok(stat) if is_directory(&stat) && stat.st_mode & 0o1000 != 0 => {
-            match open_dir_at(CWD, &root)? {
-                Some(shared) => open_dir_at(&shared, uid.to_string()),
-                None => Ok(None),
+    match std::fs::symlink_metadata(&root) {
+        Ok(metadata) if metadata.is_dir() && metadata.mode() & 0o1000 != 0 => {
+            let own = root.join(uid.to_string());
+            match std::fs::symlink_metadata(&own) {
+                Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+                Err(error) => Err(super::io_reason(error)),
+                Ok(_) => Ok(Some(own)),
             }
         }
         Ok(_) => Ok(None),
-        Err(error) if error == Errno::NOENT => Ok(None),
-        Err(error) => Err(unix::map_errno(error)),
-    }
-}
-
-/// Every entry in `$trash/files` is one trashed item.
-fn list_trash(trash_dir: Result<Option<OwnedFd>, TrashReason>, id_prefix: &str) -> Listing {
-    let Some(trash_dir) = trash_dir? else {
-        return Ok(Vec::new());
-    };
-    match open_dir_at(&trash_dir, "files")? {
-        Some(files) => list_entries(&files, id_prefix, None),
-        None => Ok(Vec::new()),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => Ok(None),
+        Err(error) => Err(super::io_reason(error)),
     }
 }
 
@@ -110,7 +160,6 @@ fn list_trash(trash_dir: Result<Option<OwnedFd>, TrashReason>, id_prefix: &str) 
 mod tests {
     use super::*;
     use crate::shredder::policy::parse_mountinfo;
-    use crate::trash::item_id;
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
 
@@ -133,10 +182,44 @@ mod tests {
         fs::set_permissions(path, fs::Permissions::from_mode(mode)).unwrap();
     }
 
-    fn make_home_trash(root: &Path) -> PathBuf {
-        let trash = root.join("Trash");
+    fn uid() -> u32 {
+        rustix::process::getuid().as_raw()
+    }
+
+    fn make_trash(trash: &Path) -> PathBuf {
         fs::create_dir_all(trash.join("files")).unwrap();
-        trash
+        fs::create_dir_all(trash.join("info")).unwrap();
+        trash.to_path_buf()
+    }
+
+    fn mount_trash(topdir: &Path, uid: u32) -> Option<Bin> {
+        scan_mount_trash(topdir, uid, &mut HashSet::new())
+    }
+
+    /// Content and record of every entry, relative to `base`.
+    fn contents(bin: &Bin, base: &Path) -> Vec<(String, Option<String>)> {
+        let relative = |path: &Path| {
+            path.strip_prefix(base)
+                .unwrap()
+                .to_string_lossy()
+                .into_owned()
+        };
+        let mut contents: Vec<_> = bin
+            .listing
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|entry| {
+                let record = entry.record.as_ref().map(|(path, _)| relative(path));
+                (relative(&entry.path), record)
+            })
+            .collect();
+        contents.sort();
+        contents
+    }
+
+    fn pair(content: &str, record: Option<&str>) -> (String, Option<String>) {
+        (content.to_string(), record.map(str::to_string))
     }
 
     #[test]
@@ -145,44 +228,59 @@ mod tests {
             home_trash_dir(Some(Path::new("/data/xdg")), Path::new("/home/u")),
             PathBuf::from("/data/xdg/Trash")
         );
-        assert_eq!(
-            home_trash_dir(Some(Path::new("relative")), Path::new("/home/u")),
-            PathBuf::from("/home/u/.local/share/Trash")
-        );
-        assert_eq!(
-            home_trash_dir(Some(Path::new("")), Path::new("/home/u")),
-            PathBuf::from("/home/u/.local/share/Trash")
-        );
-        assert_eq!(
-            home_trash_dir(None, Path::new("/home/u")),
-            PathBuf::from("/home/u/.local/share/Trash")
-        );
+        for unusable in [Some(Path::new("relative")), Some(Path::new("")), None] {
+            assert_eq!(
+                home_trash_dir(unusable, Path::new("/home/u")),
+                PathBuf::from("/home/u/.local/share/Trash")
+            );
+        }
     }
 
     #[test]
-    fn home_trash_lists_every_entry_in_files() {
+    fn content_is_paired_with_its_record() {
         let temp = tempdir();
-        let trash = make_home_trash(temp.path());
+        let trash = make_trash(&temp.path().join("Trash"));
         fs::write(trash.join("files/note.txt"), b"hello").unwrap();
+        fs::write(trash.join("info/note.txt.trashinfo"), b"record").unwrap();
         fs::create_dir(trash.join("files/folder")).unwrap();
         fs::write(trash.join("files/folder/a"), b"abc").unwrap();
+        fs::write(trash.join("info/gone.trashinfo"), b"record").unwrap();
+        fs::write(trash.join("info/unrelated"), b"not a record").unwrap();
 
         let bin = scan_home_trash(&trash);
-        assert_eq!(bin.error, None);
         assert_eq!(
-            bin.items,
-            [item_id("Home", b"folder"), item_id("Home", b"note.txt")]
+            contents(&bin, &trash),
+            [
+                pair("files/folder", None),
+                pair("files/note.txt", Some("info/note.txt.trashinfo")),
+                pair("info/gone.trashinfo", None),
+            ]
         );
-        assert_eq!(bin.bytes, 8);
+        assert_eq!(bin.report().bytes, 5 + 3 + 6);
+        assert_eq!(bin.leftovers[0].path, trash.join("directorysizes"));
     }
 
     #[test]
-    fn empty_trash_is_readable_and_empty() {
+    fn a_new_item_under_an_old_name_has_another_id() {
         let temp = tempdir();
-        let trash = make_home_trash(temp.path());
-        let bin = scan_home_trash(&trash);
-        assert_eq!(bin.error, None);
-        assert!(bin.items.is_empty());
+        let trash = make_trash(&temp.path().join("Trash"));
+        fs::write(trash.join("files/note.txt"), b"first").unwrap();
+        let before = scan_home_trash(&trash).report();
+        // Kept, so the new file cannot take over the inode.
+        fs::rename(trash.join("files/note.txt"), temp.path().join("kept")).unwrap();
+        fs::write(trash.join("files/note.txt"), b"other").unwrap();
+        assert_ne!(scan_home_trash(&trash).report().items, before.items);
+    }
+
+    #[test]
+    fn empty_and_missing_trash_are_readable_and_empty() {
+        let temp = tempdir();
+        let trash = make_trash(&temp.path().join("Trash"));
+        for dir in [trash, temp.path().join("none")] {
+            let bin = scan_home_trash(&dir).report();
+            assert_eq!(bin.error, None);
+            assert!(bin.items.is_empty());
+        }
     }
 
     #[test]
@@ -190,56 +288,49 @@ mod tests {
         let temp = tempdir();
         let trash = temp.path().join("Trash");
         fs::write(&trash, b"file").unwrap();
-        let bin = scan_home_trash(&trash);
+        let bin = scan_home_trash(&trash).report();
         assert_eq!(bin.error, Some(TrashReason::NotADirectory));
         assert!(bin.items.is_empty());
 
-        let locked = temp.path().join("locked");
-        fs::create_dir(&locked).unwrap();
+        let locked = make_trash(&temp.path().join("locked"));
         set_mode(&locked, 0o000);
         let _restore = RestoreMode {
             path: locked.clone(),
             mode: 0o755,
         };
-        let bin = scan_home_trash(&locked);
+        let bin = scan_home_trash(&locked).report();
         assert_eq!(bin.error, Some(TrashReason::PermissionDenied));
     }
 
     #[test]
     fn links_as_bin_or_inside_are_never_followed() {
         let temp = tempdir();
-        let outside = temp.path().join("outside");
-        let outside_trash = make_home_trash(&outside);
-        fs::write(
-            outside_trash.join("files/outside.bin"),
-            vec![1_u8; 1024 * 1024],
-        )
-        .unwrap();
+        let outside = make_trash(&temp.path().join("outside/Trash"));
+        fs::write(outside.join("files/outside.bin"), vec![1_u8; 1024 * 1024]).unwrap();
 
         let linked_trash = temp.path().join("linked");
-        symlink(&outside_trash, &linked_trash).unwrap();
-        let bin = scan_home_trash(&linked_trash);
+        symlink(&outside, &linked_trash).unwrap();
+        let bin = scan_home_trash(&linked_trash).report();
         assert_eq!(bin.error, Some(TrashReason::Link));
         assert!(bin.items.is_empty());
 
-        let home = temp.path().join("home");
-        let trash = make_home_trash(&home);
-        fs::create_dir_all(trash.join("files/folder")).unwrap();
+        let trash = make_trash(&temp.path().join("home/Trash"));
+        fs::create_dir(trash.join("files/folder")).unwrap();
         symlink(
-            outside_trash.join("files/outside.bin"),
+            outside.join("files/outside.bin"),
             trash.join("files/folder/big-link"),
         )
         .unwrap();
-        symlink(&outside_trash, trash.join("files/top-link")).unwrap();
-        let bin = scan_home_trash(&trash);
+        symlink(&outside, trash.join("files/top-link")).unwrap();
+        let bin = scan_home_trash(&trash).report();
         assert_eq!(bin.error, None);
         assert_eq!(bin.items.len(), 2);
         assert!(bin.bytes < 1024 * 1024);
 
         let files_link = temp.path().join("files-link");
         fs::create_dir(&files_link).unwrap();
-        symlink(outside_trash.join("files"), files_link.join("files")).unwrap();
-        let bin = scan_home_trash(&files_link);
+        symlink(outside.join("files"), files_link.join("files")).unwrap();
+        let bin = scan_home_trash(&files_link).report();
         assert_eq!(bin.error, Some(TrashReason::Link));
     }
 
@@ -247,20 +338,24 @@ mod tests {
     fn mount_trash_uses_private_fallback_and_ignores_other_users() {
         let temp = tempdir();
         let mount = temp.path().join("mount");
-        fs::create_dir_all(mount.join(".Trash-1000/files")).unwrap();
-        fs::write(mount.join(".Trash-1000/files/mine.txt"), b"mine").unwrap();
-        fs::create_dir_all(mount.join(".Trash-2000/files")).unwrap();
-        fs::write(mount.join(".Trash-2000/files/other.txt"), b"other").unwrap();
+        let mine = make_trash(&mount.join(format!(".Trash-{}", uid())));
+        fs::write(mine.join("files/mine.txt"), b"mine").unwrap();
+        let other = make_trash(&mount.join(format!(".Trash-{}", uid() + 1)));
+        fs::write(other.join("files/other.txt"), b"other").unwrap();
 
-        let bin = scan_mount_trash(&mount, 1000).unwrap();
-        let drive = mount.to_string_lossy();
-        assert_eq!(bin.error, None);
-        assert_eq!(bin.drive, drive);
-        assert_eq!(
-            bin.items,
-            [item_id(&format!("{drive}:private"), b"mine.txt")]
-        );
-        assert_eq!(bin.bytes, 4);
+        let bin = mount_trash(&mount, uid()).unwrap();
+        assert_eq!(bin.drive, mount.to_string_lossy());
+        assert_eq!(contents(&bin, &mine), [pair("files/mine.txt", None)]);
+    }
+
+    #[test]
+    fn a_folder_of_another_owner_is_unreadable() {
+        let temp = tempdir();
+        let mount = temp.path().join("mount");
+        // Named for another user, but owned by the one running the test.
+        make_trash(&mount.join(format!(".Trash-{}", uid() + 1)));
+        let bin = mount_trash(&mount, uid() + 1).unwrap().report();
+        assert_eq!(bin.error, Some(TrashReason::Io));
     }
 
     #[test]
@@ -268,38 +363,44 @@ mod tests {
         let temp = tempdir();
         let mount = temp.path().join("mount");
         let shared = mount.join(".Trash");
-        fs::create_dir_all(shared.join("1000/files")).unwrap();
-        fs::write(shared.join("1000/files/same.txt"), b"shared").unwrap();
-        fs::create_dir_all(shared.join("2000/files")).unwrap();
-        fs::write(shared.join("2000/files/other.txt"), b"other").unwrap();
+        let own = make_trash(&shared.join(uid().to_string()));
+        fs::write(own.join("files/same.txt"), b"shared").unwrap();
+        let other = make_trash(&shared.join((uid() + 1).to_string()));
+        fs::write(other.join("files/other.txt"), b"other").unwrap();
         set_mode(&shared, 0o1777);
-        fs::create_dir_all(mount.join(".Trash-1000/files")).unwrap();
-        fs::write(mount.join(".Trash-1000/files/same.txt"), b"priv").unwrap();
+        let private = make_trash(&mount.join(format!(".Trash-{}", uid())));
+        fs::write(private.join("files/same.txt"), b"priv").unwrap();
 
-        let bin = scan_mount_trash(&mount, 1000).unwrap();
-        let drive = mount.to_string_lossy();
-        assert_eq!(bin.error, None);
-        assert_eq!(
-            bin.items,
-            [
-                item_id(&format!("{drive}:private"), b"same.txt"),
-                item_id(&format!("{drive}:shared"), b"same.txt"),
-            ]
-        );
-        assert_eq!(bin.bytes, 10);
+        let bin = mount_trash(&mount, uid()).unwrap();
+        assert_eq!(bin.report().items.len(), 2);
+        assert_eq!(bin.report().bytes, 10);
+    }
+
+    #[test]
+    fn a_folder_seen_at_another_mount_point_is_listed_once() {
+        let temp = tempdir();
+        let mount = temp.path().join("mount");
+        make_trash(&mount.join(format!(".Trash-{}", uid())));
+        let mut seen = HashSet::new();
+        assert!(scan_mount_trash(&mount, uid(), &mut seen).is_some());
+        assert!(scan_mount_trash(&mount, uid(), &mut seen).is_none());
     }
 
     #[test]
     fn a_shared_trash_failing_the_checks_is_ignored_and_the_private_one_is_read() {
         let temp = tempdir();
         let outside = temp.path().join("outside");
-        fs::create_dir_all(outside.join("1000/files")).unwrap();
-        fs::write(outside.join("1000/files/outside.txt"), b"outside").unwrap();
+        make_trash(&outside.join(uid().to_string()));
+        fs::write(
+            outside.join(uid().to_string()).join("files/outside.txt"),
+            b"outside",
+        )
+        .unwrap();
         set_mode(&outside, 0o1777);
 
         let not_sticky = temp.path().join("not-sticky");
-        fs::create_dir_all(not_sticky.join(".Trash/1000/files")).unwrap();
-        fs::write(not_sticky.join(".Trash/1000/files/item.txt"), b"item").unwrap();
+        let ignored = make_trash(&not_sticky.join(".Trash").join(uid().to_string()));
+        fs::write(ignored.join("files/item.txt"), b"item").unwrap();
         set_mode(&not_sticky.join(".Trash"), 0o777);
         let linked = temp.path().join("linked");
         fs::create_dir(&linked).unwrap();
@@ -309,33 +410,30 @@ mod tests {
         fs::write(file.join(".Trash"), b"file").unwrap();
 
         for mount in [not_sticky, linked, file] {
-            assert_eq!(scan_mount_trash(&mount, 1000), None, "{mount:?}");
+            assert!(mount_trash(&mount, uid()).is_none(), "{mount:?}");
 
-            fs::create_dir_all(mount.join(".Trash-1000/files")).unwrap();
-            fs::write(mount.join(".Trash-1000/files/mine.txt"), b"mine").unwrap();
-            let bin = scan_mount_trash(&mount, 1000).unwrap();
-            let prefix = format!("{}:private", mount.to_string_lossy());
-            assert_eq!(bin.error, None);
-            assert_eq!(bin.items, [item_id(&prefix, b"mine.txt")]);
+            let private = make_trash(&mount.join(format!(".Trash-{}", uid())));
+            fs::write(private.join("files/mine.txt"), b"mine").unwrap();
+            let bin = mount_trash(&mount, uid()).unwrap();
+            assert_eq!(contents(&bin, &private), [pair("files/mine.txt", None)]);
         }
     }
 
     #[test]
     fn a_linked_user_folder_or_private_trash_is_unreadable() {
         let temp = tempdir();
-        let outside = temp.path().join("outside");
-        fs::create_dir_all(outside.join("files")).unwrap();
+        let outside = make_trash(&temp.path().join("outside"));
 
         let linked_uid = temp.path().join("linked-uid");
         fs::create_dir_all(linked_uid.join(".Trash")).unwrap();
         set_mode(&linked_uid.join(".Trash"), 0o1777);
-        symlink(&outside, linked_uid.join(".Trash/1000")).unwrap();
+        symlink(&outside, linked_uid.join(".Trash").join(uid().to_string())).unwrap();
         let linked_private = temp.path().join("linked-private");
         fs::create_dir(&linked_private).unwrap();
-        symlink(&outside, linked_private.join(".Trash-1000")).unwrap();
+        symlink(&outside, linked_private.join(format!(".Trash-{}", uid()))).unwrap();
 
         for mount in [linked_uid, linked_private] {
-            let bin = scan_mount_trash(&mount, 1000).unwrap();
+            let bin = mount_trash(&mount, uid()).unwrap().report();
             assert_eq!(bin.error, Some(TrashReason::Link));
             assert!(bin.items.is_empty());
         }
@@ -345,15 +443,14 @@ mod tests {
     fn only_a_mount_point_the_user_cannot_enter_is_left_out() {
         let temp = tempdir();
         let mount = temp.path().join("mount");
-        let bin = mount.join(".Trash-1000");
-        fs::create_dir_all(bin.join("files")).unwrap();
+        let bin = make_trash(&mount.join(format!(".Trash-{}", uid())));
 
         set_mode(&bin, 0o000);
         let _restore_bin = RestoreMode {
             path: bin,
             mode: 0o755,
         };
-        let listed = scan_mount_trash(&mount, 1000).unwrap();
+        let listed = mount_trash(&mount, uid()).unwrap().report();
         assert_eq!(listed.error, Some(TrashReason::PermissionDenied));
 
         set_mode(&mount, 0o600);
@@ -361,7 +458,7 @@ mod tests {
             path: mount.clone(),
             mode: 0o755,
         };
-        assert_eq!(scan_mount_trash(&mount, 1000), None);
+        assert!(mount_trash(&mount, uid()).is_none());
     }
 
     #[test]
@@ -392,6 +489,6 @@ mod tests {
         let temp = tempdir();
         let mount = temp.path().join("mount");
         fs::create_dir(&mount).unwrap();
-        assert!(scan_mount_trash(&mount, 1000).is_none());
+        assert!(mount_trash(&mount, uid()).is_none());
     }
 }

@@ -1629,6 +1629,10 @@ fn validate_root_path(path: &Path, protection: &Protection) -> Result<(), ShredE
 }
 
 fn validate_root_kind(requested: TargetKind, actual: NodeKind) -> Result<(), ShredError> {
+    // A link that is itself a bin item: the link is removed, never followed.
+    if requested == TargetKind::BinLink && actual == NodeKind::Link {
+        return Ok(());
+    }
     if matches!(actual, NodeKind::Link | NodeKind::Special) {
         let reason = if actual == NodeKind::Link {
             FailureReason::Link
@@ -1644,7 +1648,7 @@ fn validate_root_kind(requested: TargetKind, actual: NodeKind) -> Result<(), Shr
     let valid = match requested {
         TargetKind::File => actual == NodeKind::RegularFile,
         TargetKind::Directory => actual == NodeKind::Directory,
-        TargetKind::Link => false,
+        TargetKind::Link | TargetKind::BinLink => false,
         TargetKind::UnknownLegacy => true,
     };
     if valid {
@@ -1665,5 +1669,31 @@ fn validate_child_name(name: &OsStr) -> Result<(), ShredError> {
         _ => Err(ShredError::ValidationFailed(
             "adapter returned an unsafe child name".to_string(),
         )),
+    }
+}
+
+#[cfg(test)]
+mod root_kind_tests {
+    use super::*;
+
+    #[test]
+    fn a_link_is_a_root_only_as_a_bin_item() {
+        assert!(validate_root_kind(TargetKind::BinLink, NodeKind::Link).is_ok());
+        for requested in [
+            TargetKind::File,
+            TargetKind::Directory,
+            TargetKind::Link,
+            TargetKind::UnknownLegacy,
+        ] {
+            assert!(validate_root_kind(requested, NodeKind::Link).is_err());
+        }
+        // What was a link when it was listed and is not now is left alone.
+        for actual in [
+            NodeKind::RegularFile,
+            NodeKind::Directory,
+            NodeKind::Special,
+        ] {
+            assert!(validate_root_kind(TargetKind::BinLink, actual).is_err());
+        }
     }
 }

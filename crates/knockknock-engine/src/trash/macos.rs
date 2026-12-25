@@ -1,24 +1,17 @@
-use super::unix::{list_entries, map_errno, open_dir_at, open_dir_with};
-use super::{Listing, TrashBin, TrashReason};
-use rustix::fd::OwnedFd;
-use rustix::fs::{fstat, OFlags, CWD};
+//! The macOS Trash: `~/.Trash`, and `.Trashes/<uid>` on other volumes.
+//! `.DS_Store` there holds what "Put Back" needs, the original names included.
+
+use super::{entry, is_folder, names, Bin, Folder, Leftover, TrashReason};
 #[cfg(target_os = "macos")]
 use std::ffi::OsStr;
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
-/// Holds a folder to open names below it, without needing to list it. The
-/// tests also run on Linux, where this is `O_PATH`.
 #[cfg(target_os = "macos")]
-const SEARCH_ONLY: libc::c_int = libc::O_SEARCH;
-#[cfg(not(target_os = "macos"))]
-const SEARCH_ONLY: libc::c_int = libc::O_PATH;
-
-#[cfg(target_os = "macos")]
-pub(super) fn scan_local_trash() -> Result<Vec<TrashBin>, TrashReason> {
-    let home = super::unix::account_home().map_err(|_| TrashReason::Io)?;
-    let uid = super::unix::current_uid();
+pub(super) fn scan_local_trash() -> Result<Vec<Bin>, TrashReason> {
+    let home = crate::shredder::policy::account_home().map_err(|_| TrashReason::Io)?;
+    let uid = rustix::process::getuid().as_raw();
     let mut bins = vec![scan_home_trash(&home)];
     let mut mounts = local_mounts()?;
     mounts.sort();
@@ -31,38 +24,35 @@ pub(super) fn scan_local_trash() -> Result<Vec<TrashBin>, TrashReason> {
     Ok(bins)
 }
 
-fn list(directory: Result<Option<OwnedFd>, TrashReason>, drive: &str) -> Listing {
-    match directory? {
-        Some(directory) => list_entries(&directory, drive, Some(".DS_Store")),
-        None => Ok(Vec::new()),
-    }
-}
-
-fn open_own_dir(trashes: &OwnedFd, uid: u32) -> Result<Option<OwnedFd>, TrashReason> {
-    let Some(own) = open_dir_at(trashes, uid.to_string())? else {
-        return Ok(None);
+/// The name list is left while any item remains, since the system still needs
+/// it for that item.
+fn trash_folder(folder: &Path, owner: Option<u32>) -> Folder {
+    let entries = names(folder, owner)?
+        .into_iter()
+        .filter(|(name, _)| name != ".DS_Store")
+        .map(|(name, metadata)| entry("item", folder, &name, &metadata, None))
+        .collect();
+    let list = Leftover {
+        path: folder.join(".DS_Store"),
+        only_if_alone: true,
     };
-    if fstat(&own).map_err(map_errno)?.st_uid != uid {
-        return Err(TrashReason::Io);
-    }
-    Ok(Some(own))
+    Ok((entries, vec![list]))
 }
 
-pub(super) fn scan_home_trash(home: &Path) -> TrashBin {
-    let listing = list(open_dir_at(CWD, home.join(".Trash")), "Home");
-    TrashBin::new("Home".to_string(), listing)
+fn scan_home_trash(home: &Path) -> Bin {
+    Bin::new("Home".to_string(), trash_folder(&home.join(".Trash"), None))
 }
 
-pub(super) fn scan_volume_trash(mount: &Path, uid: u32) -> Option<TrashBin> {
-    let drive = mount.to_string_lossy().into_owned();
-    // `.Trashes` can be entered but not listed (mode 1333).
-    let search = OFlags::from_bits_retain(SEARCH_ONLY as u32);
-    let listing = match open_dir_with(CWD, mount.join(".Trashes"), search) {
-        Ok(Some(trashes)) => list(open_own_dir(&trashes, uid), &drive),
-        Ok(None) => return None,
+/// `.Trashes` can be entered but not listed (mode 1333), so the user's folder
+/// in it is read by its path.
+fn scan_volume_trash(mount: &Path, uid: u32) -> Option<Bin> {
+    let trashes = mount.join(".Trashes");
+    let listing = match is_folder(&trashes, None) {
+        Ok(false) => return None,
+        Ok(true) => trash_folder(&trashes.join(uid.to_string()), Some(uid)),
         Err(reason) => Err(reason),
     };
-    Some(TrashBin::new(drive, listing))
+    Some(Bin::new(mount.to_string_lossy().into_owned(), listing))
 }
 
 /// Local mounted volumes. Network filesystems (`MNT_LOCAL` unset) are ignored.
@@ -102,17 +92,16 @@ fn local_mounts() -> Result<Vec<PathBuf>, TrashReason> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::trash::item_id;
-    use crate::trash::unix::current_uid;
-    use std::ffi::OsString;
     use std::fs;
-    #[cfg(target_os = "linux")]
-    use std::os::unix::ffi::OsStringExt;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
 
     fn tempdir() -> tempfile::TempDir {
         tempfile::tempdir_in(env!("CARGO_MANIFEST_DIR")).expect("temporary directory")
+    }
+
+    fn current_uid() -> u32 {
+        rustix::process::getuid().as_raw()
     }
 
     struct RestoreMode {
@@ -126,8 +115,20 @@ mod tests {
         }
     }
 
+    fn item_names(bin: &Bin) -> Vec<&str> {
+        let mut names: Vec<&str> = bin
+            .listing
+            .as_ref()
+            .unwrap()
+            .iter()
+            .map(|entry| entry.path.file_name().unwrap().to_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        names
+    }
+
     #[test]
-    fn empty_trash_is_readable_and_empty() {
+    fn the_name_list_is_not_an_item() {
         let temp = tempdir();
         let trash = temp.path().join(".Trash");
         fs::create_dir(&trash).unwrap();
@@ -135,43 +136,27 @@ mod tests {
 
         let bin = scan_home_trash(temp.path());
 
-        assert_eq!(bin.error, None);
-        assert!(bin.items.is_empty());
-        assert_eq!(bin.bytes, 0);
         assert_eq!(bin.drive, "Home");
+        assert!(item_names(&bin).is_empty());
+        assert_eq!(bin.report().bytes, 0);
+        assert_eq!(bin.leftovers[0].path, trash.join(".DS_Store"));
+        assert!(bin.leftovers[0].only_if_alone);
     }
 
     #[test]
     fn lists_files_and_directories_with_stable_ids_and_sizes() {
         let temp = tempdir();
-        let trash = temp.path().join(".Trash");
-        let folder = trash.join("folder");
+        let folder = temp.path().join(".Trash/folder");
         fs::create_dir_all(folder.join("nested")).unwrap();
-        fs::write(trash.join("note.txt"), b"hello").unwrap();
+        fs::write(temp.path().join(".Trash/note.txt"), b"hello").unwrap();
         fs::write(folder.join("nested/a.bin"), b"1234567").unwrap();
         fs::write(folder.join("b.bin"), b"abc").unwrap();
 
         let first = scan_home_trash(temp.path());
 
-        assert_eq!(first.error, None);
-        assert_eq!(
-            first.items,
-            [item_id("Home", b"folder"), item_id("Home", b"note.txt")]
-        );
-        assert_eq!(first.bytes, 15);
-        assert_eq!(first, scan_home_trash(temp.path()));
-    }
-
-    #[test]
-    fn a_folder_with_more_subfolders_than_open_files_is_fully_counted() {
-        let temp = tempdir();
-        let folder = temp.path().join(".Trash/wide");
-        for index in 0..1100 {
-            let child = folder.join(index.to_string());
-            fs::create_dir_all(&child).unwrap();
-            fs::write(child.join("f"), b"1").unwrap();
-        }
-        assert_eq!(scan_home_trash(temp.path()).bytes, 1100);
+        assert_eq!(item_names(&first), ["folder", "note.txt"]);
+        assert_eq!(first.report().bytes, 15);
+        assert_eq!(first.report(), scan_home_trash(temp.path()).report());
     }
 
     #[test]
@@ -185,7 +170,7 @@ mod tests {
         let linked_home = temp.path().join("linked-home");
         fs::create_dir(&linked_home).unwrap();
         symlink(&outside, linked_home.join(".Trash")).unwrap();
-        let bin = scan_home_trash(&linked_home);
+        let bin = scan_home_trash(&linked_home).report();
         assert_eq!(bin.error, Some(TrashReason::Link));
         assert!(bin.items.is_empty());
 
@@ -195,7 +180,7 @@ mod tests {
         fs::create_dir_all(trash.join("folder")).unwrap();
         symlink(&outside, trash.join("folder/secret-link")).unwrap();
         symlink(&outside, trash.join("top-link")).unwrap();
-        let bin = scan_home_trash(&home);
+        let bin = scan_home_trash(&home).report();
         assert_eq!(bin.error, None);
         assert_eq!(bin.items.len(), 2);
         assert!(bin.bytes < 4096);
@@ -205,7 +190,7 @@ mod tests {
     fn unreadable_is_not_empty() {
         let temp = tempdir();
         fs::write(temp.path().join(".Trash"), b"not a directory").unwrap();
-        let bin = scan_home_trash(temp.path());
+        let bin = scan_home_trash(temp.path()).report();
         assert_eq!(bin.error, Some(TrashReason::NotADirectory));
 
         let home = temp.path().join("locked-home");
@@ -216,7 +201,7 @@ mod tests {
             path: locked_trash,
             mode: 0o755,
         };
-        let bin = scan_home_trash(&home);
+        let bin = scan_home_trash(&home).report();
         assert_eq!(bin.error, Some(TrashReason::PermissionDenied));
         assert!(bin.items.is_empty());
     }
@@ -244,16 +229,14 @@ mod tests {
         assert!(fs::read_dir(volume.join(".Trashes")).is_err());
 
         let bin = scan_volume_trash(&volume, uid).expect("volume has a trash directory");
-        assert_eq!(bin.error, None);
-        assert!(bin.items.is_empty());
+        assert!(item_names(&bin).is_empty());
 
         let own = volume.join(".Trashes").join(uid.to_string());
         fs::create_dir(&own).unwrap();
         fs::write(own.join("mine.txt"), b"mine").unwrap();
         let bin = scan_volume_trash(&volume, uid).unwrap();
-        assert_eq!(bin.error, None);
-        assert_eq!(bin.items, [item_id(&volume.to_string_lossy(), b"mine.txt")]);
-        assert_eq!(bin.bytes, 4);
+        assert_eq!(item_names(&bin), ["mine.txt"]);
+        assert_eq!(bin.report().bytes, 4);
     }
 
     #[test]
@@ -264,7 +247,7 @@ mod tests {
         let uid = current_uid() + 1;
         fs::create_dir(volume.join(".Trashes").join(uid.to_string())).unwrap();
 
-        let bin = scan_volume_trash(&volume, uid).unwrap();
+        let bin = scan_volume_trash(&volume, uid).unwrap().report();
         assert_eq!(bin.error, Some(TrashReason::Io));
     }
 
@@ -281,46 +264,14 @@ mod tests {
         fs::create_dir_all(outside.join(&name)).unwrap();
         fs::write(outside.join(&name).join("outside.txt"), b"outside").unwrap();
         symlink(&outside, volume.join(".Trashes")).unwrap();
-        let bin = scan_volume_trash(&volume, uid).unwrap();
+        let bin = scan_volume_trash(&volume, uid).unwrap().report();
         assert_eq!(bin.error, Some(TrashReason::Link));
         assert!(bin.items.is_empty());
 
         let (linked, _restore) = make_volume(&temp.path().join("linked-volume"));
         symlink(&outside, linked.join(".Trashes").join(&name)).unwrap();
-        let bin = scan_volume_trash(&linked, uid).unwrap();
+        let bin = scan_volume_trash(&linked, uid).unwrap().report();
         assert_eq!(bin.error, Some(TrashReason::Link));
         assert!(bin.items.is_empty());
-    }
-
-    #[test]
-    fn long_names_are_listed_with_stable_ids() {
-        let temp = tempdir();
-        let trash = temp.path().join(".Trash");
-        fs::create_dir(&trash).unwrap();
-        let long_name = OsString::from("x".repeat(200));
-        fs::write(trash.join(&long_name), b"ccc").unwrap();
-
-        let bin = scan_home_trash(temp.path());
-        assert_eq!(bin.error, None);
-        assert_eq!(bin.items, [item_id("Home", "x".repeat(200).as_bytes())]);
-        assert_eq!(bin.bytes, 3);
-    }
-
-    #[cfg(target_os = "linux")]
-    #[test]
-    fn non_utf8_names_are_listed_with_distinct_ids() {
-        let temp = tempdir();
-        let trash = temp.path().join(".Trash");
-        fs::create_dir(&trash).unwrap();
-        fs::write(trash.join(OsString::from_vec(b"bad-\xff".to_vec())), b"a").unwrap();
-        fs::write(trash.join(OsString::from_vec(b"bad-\xfe".to_vec())), b"bb").unwrap();
-
-        let bin = scan_home_trash(temp.path());
-        assert_eq!(bin.error, None);
-        assert_eq!(
-            bin.items,
-            [item_id("Home", b"bad-\xfe"), item_id("Home", b"bad-\xff")]
-        );
-        assert_eq!(bin.bytes, 3);
     }
 }

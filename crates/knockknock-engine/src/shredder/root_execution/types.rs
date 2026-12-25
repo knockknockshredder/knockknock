@@ -9,6 +9,10 @@ pub enum TargetKind {
     File,
     Directory,
     Link,
+    /// A link that is itself an item of the recycle bin: it is removed, never
+    /// followed. Only the backend can ask for this.
+    #[serde(skip_deserializing)]
+    BinLink,
     UnknownLegacy,
 }
 

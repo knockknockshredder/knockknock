@@ -128,6 +128,7 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::save_settings,
             commands::trash::get_trash_report,
+            commands::trash::shred_trash,
         ])
         .run(context)
         .expect("error while running tauri application");
