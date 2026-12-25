@@ -152,7 +152,9 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
             use std::os::windows::io::AsRawHandle;
             validate_open_handle_link_count(
                 request.diagnostic_path(),
-                windows_link_count(file.as_raw_handle()),
+                root_execution::windows::link_count(file.as_raw_handle()).map_err(|error| {
+                    ShredError::from_io_error(std::path::PathBuf::from("<open-handle>"), error)
+                }),
             )?;
         }
 
@@ -231,29 +233,6 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
         self.report_completion(path, outcome.passes_completed, result.bytes_shredded);
         Ok(result)
     }
-}
-
-/// Query the hard-link count of an already-open Windows handle for the M6
-/// execution-time recheck. Never opens by path.
-#[cfg(windows)]
-fn windows_link_count(handle: std::os::windows::io::RawHandle) -> Result<u64, ShredError> {
-    use std::mem::MaybeUninit;
-    use windows_sys::Win32::Storage::FileSystem::{
-        GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION,
-    };
-    let mut information = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
-    // SAFETY: `information` is writable storage for the documented structure
-    // and the handle is owned by the caller for the duration of the call.
-    if unsafe { GetFileInformationByHandle(handle as _, information.as_mut_ptr()) } == 0 {
-        return Err(ShredError::from_io_error(
-            std::path::PathBuf::from("<open-handle>"),
-            std::io::Error::last_os_error(),
-        ));
-    }
-    // SAFETY: GetFileInformationByHandle returned success and initialized the
-    // complete structure.
-    let information = unsafe { information.assume_init() };
-    Ok(information.nNumberOfLinks as u64)
 }
 
 /// Build the platform's secure tree adapter. Only Windows and Unix adapters

@@ -942,14 +942,16 @@ fn file_name_offset() -> usize {
 /// Hard-link count of an already-open handle (M6 preflight and execution-time
 /// recheck). Never opens by path.
 fn query_link_count(handle: RawHandle) -> Result<u64, ShredError> {
+    link_count(handle).map_err(|error| io_error("inspect Windows link count", error))
+}
+
+/// How many names the open file has.
+pub(crate) fn link_count(handle: RawHandle) -> std::io::Result<u64> {
     let mut information = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
     // SAFETY: `information` is writable storage for the documented structure
     // and `handle` is owned by the caller.
     if unsafe { GetFileInformationByHandle(handle as HANDLE, information.as_mut_ptr()) } == 0 {
-        return Err(io_error(
-            "inspect Windows link count",
-            std::io::Error::last_os_error(),
-        ));
+        return Err(std::io::Error::last_os_error());
     }
     // SAFETY: GetFileInformationByHandle returned success and initialized the
     // complete BY_HANDLE_FILE_INFORMATION structure.

@@ -79,27 +79,11 @@ pub(crate) enum NodeKind {
     Special,
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct NodeIdentity {
     id: u128,
     mount_id: u64,
     kind: NodeKind,
-}
-
-impl PartialEq for NodeIdentity {
-    fn eq(&self, other: &Self) -> bool {
-        self.id == other.id && self.mount_id == other.mount_id && self.kind == other.kind
-    }
-}
-
-impl Eq for NodeIdentity {}
-
-impl std::hash::Hash for NodeIdentity {
-    fn hash<H: std::hash::Hasher>(&self, state: &mut H) {
-        self.id.hash(state);
-        self.mount_id.hash(state);
-        self.kind.hash(state);
-    }
 }
 
 impl NodeIdentity {
@@ -625,30 +609,6 @@ impl Run<'_> {
             .map_err(protected)
     }
 
-    /// The protection check for a selected root. Also says whether its own
-    /// entry stays: a mount root the setting allows keeps its entry while its
-    /// contents are deleted.
-    fn check_root_protection(
-        &self,
-        node: &NodeHandle,
-        identity: NodeIdentity,
-        place: Place,
-        stable_ids: bool,
-        mount_crossing: bool,
-    ) -> Result<(Place, bool), ShredError> {
-        self.protection
-            .locations
-            .check_root(
-                place,
-                (identity.mount_id(), identity.id()),
-                &self.io.reported_path(node)?,
-                !stable_ids,
-                self.protection.protect_system_files,
-                mount_crossing,
-            )
-            .map_err(protected)
-    }
-
     fn fail_root(&self, tally: &mut Tally, request: &ExecuteRootRequest, error: &ShredError) {
         let path = Path::new(&request.path);
         if request.kind == TargetKind::File {
@@ -781,8 +741,20 @@ impl Run<'_> {
         validate_root_kind(request.kind, identity.kind())?;
         let mount_crossing = filesystem_root || identity.mount_id() != parent_identity.mount_id();
         let stable_ids = self.io.has_stable_ids(&parent)?;
-        let (place, mount_root) =
-            self.check_root_protection(node, identity, place, stable_ids, mount_crossing)?;
+        // A mount root the setting allows keeps its own entry while its
+        // contents are deleted.
+        let (place, mount_root) = self
+            .protection
+            .locations
+            .check_root(
+                place,
+                (identity.mount_id(), identity.id()),
+                &self.io.reported_path(node)?,
+                !stable_ids,
+                self.protection.protect_system_files,
+                mount_crossing,
+            )
+            .map_err(protected)?;
         let on_ssd = self.check_media(path, identity.mount_id())?;
         Ok((identity, on_ssd, stable_ids, place, mount_root))
     }
