@@ -14,10 +14,6 @@ use std::process::Command;
 use std::sync::Arc;
 use std::time::Instant;
 
-// Task 2: the engine phase stays off until Task 5 lifts the home-only rule.
-// Flip this single constant to run the engine deletion and its assertions.
-const RUN_ENGINE_ASSERTIONS: bool = false;
-
 const CONTENT_MARKER_LEN: usize = 32;
 const NAME_MARKER_LEN: usize = 8;
 const MAX_MARKER_BYTES: usize = 32;
@@ -732,6 +728,17 @@ fn assert_engine_results(fs_name: &str, cases: &[RawCase], runs: &[CaseRun], aft
                 "reflinked case {} on {fs_name} must never report Overwritten",
                 case.name
             );
+        } else if fs_name == "ntfs" && case.name == "file_100b" {
+            // Content this small is in the MFT record, which no file overwrite
+            // is known to reach.
+            assert_eq!(
+                run.status.outcome,
+                Outcome::MayBeRecoverable,
+                "resident case {} must report MayBeRecoverable, got {} errors={:?}",
+                case.name,
+                run.status.label,
+                run.errors
+            );
         } else if matches!(fs_name, "ext4" | "xfs" | "ntfs") {
             assert_eq!(
                 run.status.outcome,
@@ -794,17 +801,6 @@ fn raw_disk_residue() {
     let before = scan_file(&image, &markers).expect("scan raw image before deletion");
     assert_self_check(&fs_name, &markers, &before);
     let (content_before, names_before) = totals(&markers, &before);
-
-    if !RUN_ENGINE_ASSERTIONS {
-        println!(
-            "RAW notice fs={fs_name} engine assertions are disabled; running the self-check only (enable after Task 5 lifts the home-only rule)"
-        );
-        println!(
-            "RAW fs={fs_name} content_before={content_before} content_after=not_run names_before={names_before} names_after=not_run status=self_check_only"
-        );
-        guard.cleanup().unwrap_or_else(|error| panic!("{error}"));
-        return;
-    }
 
     guard
         .run("remount")
