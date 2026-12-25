@@ -13,6 +13,7 @@ import {
 import { useShred } from "@/contexts/ShredContext";
 import {
   FAILURE_REASON_COPY,
+  isStoppedPartway,
   RECOVERABLE_REASON_COPY,
   ROOT_STATUS_COPY,
   rootStatusCopy,
@@ -292,14 +293,19 @@ export function FileListItem({ file }: { file: ShredFile }) {
             </span>
           )}
         </span>
-        <span className="flex items-center gap-2">
+        <span className="flex flex-wrap items-center gap-x-2">
           {isDirectory ? (
             <span className="font-mono text-xs text-muted-foreground">
               folder
             </span>
           ) : (
-            <span className="font-mono text-xs text-muted-foreground">
+            <span className="whitespace-nowrap font-mono text-xs text-muted-foreground">
               {file.size > 0 ? formatBytes(file.size) : "—"}
+            </span>
+          )}
+          {result && isStoppedPartway(result) && (
+            <span className="text-xs font-medium text-foreground">
+              {rootStatusCopy(result)}
             </span>
           )}
           {file.status === "error" && !hasExecutionResult && file.error && (
@@ -308,7 +314,7 @@ export function FileListItem({ file }: { file: ShredFile }) {
             </span>
           )}
           {saveErrorLine && (
-            <span className="truncate text-xs font-medium text-red-500">
+            <span className="text-xs font-medium text-red-500">
               {saveErrorLine}
             </span>
           )}
@@ -320,31 +326,33 @@ export function FileListItem({ file }: { file: ShredFile }) {
   return (
     <div className="flex flex-col border-b border-border bg-surface">
       <div className="flex items-center gap-3 px-4 py-2 hover:bg-elevated">
-        {result ? (
-          <button
-            type="button"
-            onClick={() => setDetailsOpen((open) => !open)}
-            aria-expanded={detailsOpen}
-            aria-controls={detailsId}
-            aria-label={detailsLabel}
-            className="flex min-w-0 flex-1 items-center gap-3 text-left"
-          >
-            {content}
-          </button>
-        ) : (
-          <div className="flex min-w-0 flex-1 items-center gap-3">
-            {content}
-          </div>
-        )}
-        {showElevation && (
-          <button
-            type="button"
-            onClick={() => setElevationOpen(true)}
-            className="shrink-0 font-mono text-xs uppercase tracking-wider text-amber-500 transition-colors hover:text-amber-400"
-          >
-            Retry as admin
-          </button>
-        )}
+        <div className="flex min-w-0 flex-1 flex-col items-start">
+          {result ? (
+            <button
+              type="button"
+              onClick={() => setDetailsOpen((open) => !open)}
+              aria-expanded={detailsOpen}
+              aria-controls={detailsId}
+              aria-label={detailsLabel}
+              className="flex w-full min-w-0 items-center gap-3 text-left"
+            >
+              {content}
+            </button>
+          ) : (
+            <div className="flex w-full min-w-0 items-center gap-3">
+              {content}
+            </div>
+          )}
+          {showElevation && (
+            <button
+              type="button"
+              onClick={() => setElevationOpen(true)}
+              className="ml-7 font-mono text-xs uppercase tracking-wider text-amber-500 transition-colors hover:text-amber-400"
+            >
+              Retry as admin
+            </button>
+          )}
+        </div>
         {canRemove && (
           <button
             type="button"

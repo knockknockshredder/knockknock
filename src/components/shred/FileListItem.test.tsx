@@ -197,6 +197,21 @@ describe("FileListItem", () => {
     ).toBeInTheDocument();
   });
 
+  it("shows Stopped on the closed row of a partly processed item only", () => {
+    const { rerender } = render(<FileListItem file={resultFile("not_started")} />);
+    expect(screen.getByText("Stopped")).toBeInTheDocument();
+
+    rerender(
+      <FileListItem
+        file={resultFile("not_started", {
+          files_overwritten: 0,
+          bytes_overwritten: 0,
+        })}
+      />
+    );
+    expect(screen.queryByText("Stopped")).not.toBeInTheDocument();
+  });
+
   it("keeps failure details and technical text out of the main row until opened", async () => {
     const user = userEvent.setup();
     const failure: FileFailureDto = {
