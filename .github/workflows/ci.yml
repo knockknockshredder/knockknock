@@ -7,7 +7,7 @@ on:
       - 'src/**'
       - 'src-tauri/**'
       - 'crates/**'
-      - 'scripts/raw-disk/**'
+      - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '**/Cargo.toml'
@@ -26,7 +26,7 @@ on:
       - 'src/**'
       - 'src-tauri/**'
       - 'crates/**'
-      - 'scripts/raw-disk/**'
+      - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
       - '**/Cargo.toml'
@@ -341,11 +341,13 @@ jobs:
           "KNOCKKNOCK_RAW_MOUNT=${letter}:\" | Out-File -FilePath $env:GITHUB_ENV -Append -Encoding utf8
           Write-Output "Raw-disk VHDX will use drive ${letter}:"
 
-      - name: Run raw-disk self-check (${{ matrix.fs }})
+      - name: Scan the ${{ matrix.fs }} image for deleted data
         shell: bash
         run: |
           set -euo pipefail
-          cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine --test raw_disk -- --ignored --nocapture --test-threads=1
+          cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine --test raw_disk \
+            -- --ignored --nocapture --test-threads=1 2>&1 | tee "$RUNNER_TEMP/raw-disk.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/raw-disk.log"
 
       - name: Cleanup raw-disk resources
         if: always()
