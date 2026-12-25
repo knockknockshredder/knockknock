@@ -147,8 +147,8 @@ Supported filesystems and requirements:
   runs `scripts/raw-disk/windows.ps1`.
 
 The test checks the engine's result for each case against the scanned markers:
-a case reported overwritten must leave no content markers, and btrfs and APFS
-cases must be reported as may be recoverable. It also checks that a case
+a case reported overwritten must leave no content markers, nor may any FAT32 or
+exFAT case; btrfs and APFS cases must be reported as may be recoverable. It also checks that a case
 reported overwritten or may be recoverable no longer exists at its path.
 
 The engine's `on_prepared_images` tests write to mounted filesystems backed by
