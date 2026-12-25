@@ -4,6 +4,7 @@ use crate::erase::{self, FsSteps, ReplaceError};
 pub use crate::shredder::errors::JournalError;
 use serde::{Deserialize, Serialize};
 use serde_json::value::{to_raw_value, RawValue};
+use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::io::{self, Write};
 use std::path::{Component, Path, PathBuf};
@@ -15,7 +16,7 @@ const NAME_PREFIX: &str = ".knockknock-";
 /// read-modify-write cycles from losing each other's records.
 static JOURNAL_LOCK: Mutex<()> = Mutex::new(());
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum JournalOperation {
     RootFileRename,
@@ -23,7 +24,7 @@ pub enum JournalOperation {
     LegacyPathOnly,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum JournalNodeKind {
     RegularFile,
@@ -32,7 +33,7 @@ pub enum JournalNodeKind {
     Special,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JournalNodeIdentity {
     pub id: u128,
     pub mount_id: u64,
@@ -47,7 +48,7 @@ impl JournalNodeIdentity {
 /// Durable cleanup record. `renamed_path` is diagnostic only and is never used
 /// as an execution input. Recovery reconstructs an operational child name from
 /// `trusted_parent_path` and `generated_basename` after identity validation.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct JournalEntry {
     #[serde(default)]
     pub operation: JournalOperation,
@@ -239,7 +240,8 @@ impl JournalStore {
             })
     }
 
-    pub fn append(&self, entry: JournalEntry) -> Result<(), JournalError> {
+    #[cfg(test)]
+    pub(crate) fn append(&self, entry: JournalEntry) -> Result<(), JournalError> {
         self.append_all(std::slice::from_ref(&entry))
     }
 
@@ -262,7 +264,8 @@ impl JournalStore {
     }
 
     /// The records that can be decoded; any other one is an error.
-    pub fn read(&self) -> Result<Vec<JournalEntry>, JournalError> {
+    #[cfg(test)]
+    pub(crate) fn read(&self) -> Result<Vec<JournalEntry>, JournalError> {
         self.load()?
             .iter()
             .map(|record| serde_json::from_str(record.get()).map_err(|error| self.decode(error)))
@@ -276,7 +279,8 @@ impl JournalStore {
         self.load()
     }
 
-    pub fn clear(&self, entry: &JournalEntry) -> Result<(), JournalError> {
+    #[cfg(test)]
+    pub(crate) fn clear(&self, entry: &JournalEntry) -> Result<(), JournalError> {
         self.clear_all(std::slice::from_ref(entry))
     }
 
@@ -285,18 +289,22 @@ impl JournalStore {
     pub(crate) fn clear_all(&self, cleared: &[JournalEntry]) -> Result<(), JournalError> {
         let _lock = lock();
         let previous = self.load()?;
-        let mut pending: Vec<&JournalEntry> = cleared.iter().collect();
+        // Counted by value, so that a large folder is cleared in one pass.
+        let mut pending: HashMap<&JournalEntry, usize> = HashMap::new();
+        for entry in cleared {
+            *pending.entry(entry).or_default() += 1;
+        }
         let mut records = previous.clone();
         records.retain(|record| {
             let Ok(known) = serde_json::from_str::<JournalEntry>(record.get()) else {
                 return true;
             };
-            match pending.iter().position(|entry| **entry == known) {
-                Some(found) => {
-                    pending.swap_remove(found);
+            match pending.get_mut(&known) {
+                Some(count) if *count > 0 => {
+                    *count -= 1;
                     false
                 }
-                None => true,
+                _ => true,
             }
         });
         if records.len() == previous.len() {
@@ -647,6 +655,46 @@ mod tests {
 
         let error = store.append(entry()).expect_err("write fault must fail");
         assert!(matches!(error, JournalError::Io { .. }));
+    }
+
+    #[test]
+    fn clearing_removes_one_record_for_each_entry_and_keeps_what_it_cannot_decode() {
+        let state = Arc::new(Mutex::new(RecordingState::default()));
+        let first = entry();
+        let mut second = first.clone();
+        second.generated_basename = Some(".knockknock-other".to_string());
+        let mut unrecorded = first.clone();
+        unrecorded.generated_basename = Some(".knockknock-unrecorded".to_string());
+        state.lock().unwrap().current = Some(
+            serde_json::to_vec(&serde_json::json!([
+                &first, "damaged", &first, &second, &second
+            ]))
+            .expect("journal"),
+        );
+        let store = JournalStore::with_io(
+            "journal.json",
+            Arc::new(RecordingJournalIo {
+                state: Arc::clone(&state),
+            }),
+        );
+
+        store
+            .clear_all(&[second.clone(), first.clone(), second.clone(), unrecorded])
+            .expect("clear");
+
+        let kept: Vec<_> = store
+            .records()
+            .expect("records")
+            .iter()
+            .map(|record| serde_json::from_str::<serde_json::Value>(record.get()).unwrap())
+            .collect();
+        assert_eq!(
+            kept,
+            [
+                serde_json::json!("damaged"),
+                serde_json::to_value(&first).unwrap()
+            ]
+        );
     }
 
     #[test]

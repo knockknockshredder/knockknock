@@ -10,6 +10,7 @@ use crate::shredder::policy::Protection;
 use crate::shredder::root_execution::{DirHandle, NodeHandle, NodeKind, Removal, SecureTreeIo};
 use crate::shredder::types::FailureReason;
 use serde::Serialize;
+use std::collections::HashMap;
 use std::ffi::OsStr;
 use std::path::Component;
 
@@ -149,16 +150,24 @@ pub(crate) fn unfinished_with(
         Err(error) => return Err(error),
     };
     let mut listed = Vec::new();
-    for (index, record) in records.iter().enumerate() {
+    // How many records with the same text came before each one.
+    let mut seen: HashMap<&str, usize> = HashMap::new();
+    let failed: HashMap<&str, UnfinishedReason> = recovered
+        .failed
+        .iter()
+        .map(|(text, reason)| (text.as_str(), *reason))
+        .collect();
+    for record in &records {
         let text = record.get();
+        let count = seen.entry(text).or_default();
+        let occurrence = *count;
+        *count += 1;
         let entry = serde_json::from_str::<JournalEntry>(text).ok();
         let reason = match &entry {
             None => Some(UnfinishedReason::DamagedJournal),
-            Some(entry) => recovered
-                .failed
-                .iter()
-                .find(|(failed, _)| failed == text)
-                .map(|(_, reason)| *reason)
+            Some(entry) => failed
+                .get(text)
+                .copied()
                 // One that would succeed belongs to a deletion that is
                 // running, or finishes at the next start.
                 .or_else(|| match examine(entry, protection, io) {
@@ -172,10 +181,6 @@ pub(crate) fn unfinished_with(
         let Some(reason) = reason else {
             continue;
         };
-        let occurrence = records[..index]
-            .iter()
-            .filter(|earlier| earlier.get() == text)
-            .count();
         listed.push(UnfinishedRecord {
             id: format!("{occurrence}:{text}"),
             path: entry.and_then(|entry| shown_path(&entry)),
