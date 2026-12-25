@@ -99,12 +99,45 @@ fn get_lockout_path() -> PathBuf {
     path
 }
 
-pub fn save_pin_hash(hash: &str) -> Result<(), String> {
+/// A PIN change whose saved list may not be re-encrypted yet. The salt of the
+/// list under the previous PIN tells whether it has been.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PinChange {
+    /// The new hash, under the same key as without a change.
+    pub pin_hash: String,
+    pub previous_pin_hash: String,
+    pub previous_vault_salt: Vec<u8>,
+}
+
+fn write_pin_config(config: serde_json::Value) -> Result<(), String> {
     let path = get_config_path();
     set_owner_only_parent(&path)?;
-    let config = serde_json::json!({ "pin_hash": hash });
-    atomic_write(&path, &config.to_string())?;
-    Ok(())
+    atomic_write(&path, &config.to_string())
+}
+
+pub fn save_pin_hash(hash: &str) -> Result<(), String> {
+    write_pin_config(serde_json::json!({ "pin_hash": hash }))
+}
+
+pub fn save_pin_change(change: &PinChange) -> Result<(), String> {
+    write_pin_config(
+        serde_json::to_value(change)
+            .map_err(|e| format!("Failed to serialize PIN config: {}", e))?,
+    )
+}
+
+/// The unfinished PIN change, if one is recorded. A record that cannot be read
+/// in full is an error.
+pub fn load_pin_change() -> Result<Option<PinChange>, String> {
+    let Some(config) = read_pin_config(&get_config_path())? else {
+        return Ok(None);
+    };
+    if config.get("previous_pin_hash").is_none() {
+        return Ok(None);
+    }
+    serde_json::from_value(config)
+        .map(Some)
+        .map_err(|e| format!("Failed to parse PIN config: {}", e))
 }
 
 pub fn load_pin_hash() -> Result<Option<String>, String> {
@@ -112,6 +145,10 @@ pub fn load_pin_hash() -> Result<Option<String>, String> {
 }
 
 fn load_pin_hash_at(path: &Path) -> Result<Option<String>, String> {
+    Ok(read_pin_config(path)?.and_then(|config| config["pin_hash"].as_str().map(str::to_string)))
+}
+
+fn read_pin_config(path: &Path) -> Result<Option<serde_json::Value>, String> {
     if !path.exists() {
         return Ok(None);
     }
@@ -119,10 +156,9 @@ fn load_pin_hash_at(path: &Path) -> Result<Option<String>, String> {
     let content =
         fs::read_to_string(path).map_err(|e| format!("Failed to read PIN config: {}", e))?;
 
-    let config: serde_json::Value =
-        serde_json::from_str(&content).map_err(|e| format!("Failed to parse PIN config: {}", e))?;
-
-    Ok(config["pin_hash"].as_str().map(|s| s.to_string()))
+    serde_json::from_str(&content)
+        .map(Some)
+        .map_err(|e| format!("Failed to parse PIN config: {}", e))
 }
 
 pub fn remove_pin_hash() -> Result<(), String> {

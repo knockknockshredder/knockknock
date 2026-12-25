@@ -14,6 +14,7 @@ pub async fn save_vault(
     pin: String,
 ) -> Result<Option<EraseWarning>, String> {
     tokio::task::spawn_blocking(move || {
+        pin::settle_pin_change()?;
         let store = VaultStore::production().map_err(String::from)?;
         store.save_v2(&targets, &pin).map_err(String::from)
     })
