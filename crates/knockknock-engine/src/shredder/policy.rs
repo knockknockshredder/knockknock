@@ -321,9 +321,13 @@ impl ProtectedLocations {
                 Ok(())
             }
             // What does not exist cannot be reached by another name, and
-            // neither can what lies on a volume that cannot be read.
+            // neither can what lies on a volume that cannot be read or, on
+            // Unix, below a folder this user may not search. Windows has
+            // already tried the parent's listing.
             Err(error)
-                if error.kind() == io::ErrorKind::NotFound || is_unreadable_volume(&error) =>
+                if error.kind() == io::ErrorKind::NotFound
+                    || is_unreadable_volume(&error)
+                    || (cfg!(unix) && is_unopenable(&error)) =>
             {
                 Ok(())
             }
@@ -587,19 +591,12 @@ fn with_resolved(
     Ok(all)
 }
 
-#[cfg(not(windows))]
-fn resolve_system(path: &Path) -> io::Result<PathBuf> {
-    resolve(path)
-}
-
-/// Another account's profile, a paging file or a volume's system folder may
-/// not be openable by this account; its reported path stays protected.
-#[cfg(windows)]
+/// An account's folder, a paging file or a volume's system folder may not be
+/// openable by this account; its reported path stays protected.
 fn resolve_system(path: &Path) -> io::Result<PathBuf> {
     resolve_system_with(path, resolve)
 }
 
-#[cfg(windows)]
 fn resolve_system_with(
     path: &Path,
     resolve: impl FnOnce(&Path) -> io::Result<PathBuf>,
@@ -611,6 +608,11 @@ fn resolve_system_with(
         }
         Err(error) => Err(error),
     }
+}
+
+#[cfg(not(windows))]
+fn is_unopenable(error: &io::Error) -> bool {
+    error.kind() == io::ErrorKind::PermissionDenied
 }
 
 #[cfg(windows)]
@@ -1984,7 +1986,19 @@ mod tests {
             system: paths(&["/usr"]),
             ..ProtectedLocations::default()
         };
-        assert!(locations.record(Vec::new(), &[], &denied).is_err());
+        // On Unix a folder this user may not search hides the location, so no
+        // walk of theirs reaches it; Windows reads its identity another way.
+        assert_eq!(
+            locations.record(Vec::new(), &[], &denied).is_ok(),
+            cfg!(unix)
+        );
+        let broken =
+            |_: &Path| -> std::io::Result<Identity> { Err(std::io::ErrorKind::Other.into()) };
+        let locations = ProtectedLocations {
+            system: paths(&["/usr"]),
+            ..ProtectedLocations::default()
+        };
+        assert!(locations.record(Vec::new(), &[], &broken).is_err());
 
         // A volume that cannot be opened cannot be walked into either.
         let locations = ProtectedLocations {
@@ -1992,6 +2006,35 @@ mod tests {
             ..ProtectedLocations::default()
         };
         assert!(locations.record(Vec::new(), &[], &denied).is_ok());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_home_this_user_may_not_reach_keeps_detection_working() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().expect("temporary directory");
+        let root = resolve(directory.path()).expect("resolve");
+        let closed = root.join("closed");
+        std::fs::create_dir_all(closed.join("account")).expect("create folder");
+        std::fs::write(root.join("file"), b"x").expect("write file");
+        let detect = |account: PathBuf| {
+            ProtectedLocations::from_paths(vec![account], None, Vec::new(), Vec::new())?.record(
+                Vec::new(),
+                &[],
+                &identity_of,
+            )
+        };
+        let mode = |mode| {
+            std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode))
+                .expect("set permissions")
+        };
+        mode(0o000);
+        let hidden = detect(closed.join("account"));
+        mode(0o700);
+        let at = hidden.expect("the path is kept as written");
+        assert_eq!(classify_target(&closed.join("account"), &at), SYSTEM);
+        // Any other failure still refuses.
+        assert!(detect(root.join("file").join("account")).is_err());
     }
 
     fn mount(device: &str, root: &str, point: &str) -> Mount {
