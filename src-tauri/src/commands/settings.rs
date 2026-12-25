@@ -16,10 +16,6 @@ use std::sync::Mutex;
 /// saves can race on the shared `.tmp` path and corrupt the file.
 static SAVE_LOCK: Mutex<()> = Mutex::new(());
 
-fn protect_system_files_default() -> bool {
-    true
-}
-
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
 pub struct AppSettings {
@@ -27,7 +23,6 @@ pub struct AppSettings {
     pub log_obfuscation: String, // "none" | "numbered" | "partial_mask"
     pub left_sidebar_width: f64,
     pub right_sidebar_width: f64,
-    #[serde(default = "protect_system_files_default")]
     pub protect_system_files: bool,
 }
 
