@@ -1,12 +1,19 @@
-use super::unix::{list_entries, open_dir_at};
+use super::unix::{list_entries, map_errno, open_dir_at, open_dir_with};
 use super::{Listing, TrashBin, TrashReason};
 use rustix::fd::OwnedFd;
-use rustix::fs::CWD;
+use rustix::fs::{fstat, OFlags, CWD};
 #[cfg(target_os = "macos")]
 use std::ffi::OsStr;
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
+
+/// Holds a folder to open names below it, without needing to list it. The
+/// tests also run on Linux, where this is `O_PATH`.
+#[cfg(target_os = "macos")]
+const SEARCH_ONLY: libc::c_int = libc::O_SEARCH;
+#[cfg(not(target_os = "macos"))]
+const SEARCH_ONLY: libc::c_int = libc::O_PATH;
 
 #[cfg(target_os = "macos")]
 pub(super) fn scan_local_trash() -> Result<Vec<TrashBin>, TrashReason> {
@@ -31,6 +38,16 @@ fn list(directory: Result<Option<OwnedFd>, TrashReason>, drive: &str) -> Listing
     }
 }
 
+fn open_own_dir(trashes: &OwnedFd, uid: u32) -> Result<Option<OwnedFd>, TrashReason> {
+    let Some(own) = open_dir_at(trashes, uid.to_string())? else {
+        return Ok(None);
+    };
+    if fstat(&own).map_err(map_errno)?.st_uid != uid {
+        return Err(TrashReason::Io);
+    }
+    Ok(Some(own))
+}
+
 pub(super) fn scan_home_trash(home: &Path) -> TrashBin {
     let listing = list(open_dir_at(CWD, home.join(".Trash")), "Home");
     TrashBin::new("Home".to_string(), listing)
@@ -38,8 +55,10 @@ pub(super) fn scan_home_trash(home: &Path) -> TrashBin {
 
 pub(super) fn scan_volume_trash(mount: &Path, uid: u32) -> Option<TrashBin> {
     let drive = mount.to_string_lossy().into_owned();
-    let listing = match open_dir_at(CWD, mount.join(".Trashes")) {
-        Ok(Some(trashes)) => list(open_dir_at(&trashes, uid.to_string()), &drive),
+    // `.Trashes` can be entered but not listed (mode 1333).
+    let search = OFlags::from_bits_retain(SEARCH_ONLY as u32);
+    let listing = match open_dir_with(CWD, mount.join(".Trashes"), search) {
+        Ok(Some(trashes)) => list(open_own_dir(&trashes, uid), &drive),
         Ok(None) => return None,
         Err(reason) => Err(reason),
     };
@@ -84,6 +103,7 @@ fn local_mounts() -> Result<Vec<PathBuf>, TrashReason> {
 mod tests {
     use super::*;
     use crate::trash::item_id;
+    use crate::trash::unix::current_uid;
     use std::ffi::OsString;
     use std::fs;
     #[cfg(target_os = "linux")]
@@ -201,44 +221,75 @@ mod tests {
         assert!(bin.items.is_empty());
     }
 
-    #[test]
-    fn another_users_volume_trash_is_ignored() {
-        let temp = tempdir();
-        let volume = temp.path().join("volume");
-        fs::create_dir_all(volume.join(".Trashes/502")).unwrap();
-        fs::write(volume.join(".Trashes/502/other-user.txt"), b"other").unwrap();
+    /// A volume with `.Trashes` as macOS makes it: enter, but not list.
+    fn make_volume(root: &Path) -> (PathBuf, RestoreMode) {
+        let trashes = root.join(".Trashes");
+        fs::create_dir_all(&trashes).unwrap();
+        fs::set_permissions(&trashes, fs::Permissions::from_mode(0o1333)).unwrap();
+        let restore = RestoreMode {
+            path: trashes,
+            mode: 0o755,
+        };
+        (root.to_path_buf(), restore)
+    }
 
-        let bin = scan_volume_trash(&volume, 501).expect("volume has a trash directory");
+    #[test]
+    fn own_folder_is_read_in_a_trashes_that_cannot_be_listed() {
+        let temp = tempdir();
+        let (volume, _restore) = make_volume(&temp.path().join("volume"));
+        let uid = current_uid();
+        let other = volume.join(".Trashes").join((uid + 1).to_string());
+        fs::create_dir(&other).unwrap();
+        fs::write(other.join("other-user.txt"), b"other").unwrap();
+        assert!(fs::read_dir(volume.join(".Trashes")).is_err());
+
+        let bin = scan_volume_trash(&volume, uid).expect("volume has a trash directory");
         assert_eq!(bin.error, None);
         assert!(bin.items.is_empty());
 
-        fs::create_dir_all(volume.join(".Trashes/501")).unwrap();
-        fs::write(volume.join(".Trashes/501/mine.txt"), b"mine").unwrap();
-        let bin = scan_volume_trash(&volume, 501).unwrap();
+        let own = volume.join(".Trashes").join(uid.to_string());
+        fs::create_dir(&own).unwrap();
+        fs::write(own.join("mine.txt"), b"mine").unwrap();
+        let bin = scan_volume_trash(&volume, uid).unwrap();
+        assert_eq!(bin.error, None);
         assert_eq!(bin.items, [item_id(&volume.to_string_lossy(), b"mine.txt")]);
         assert_eq!(bin.bytes, 4);
     }
 
     #[test]
+    fn a_user_folder_owned_by_someone_else_is_unreadable() {
+        let temp = tempdir();
+        let (volume, _restore) = make_volume(&temp.path().join("volume"));
+        // Named for another user, but owned by the one running the test.
+        let uid = current_uid() + 1;
+        fs::create_dir(volume.join(".Trashes").join(uid.to_string())).unwrap();
+
+        let bin = scan_volume_trash(&volume, uid).unwrap();
+        assert_eq!(bin.error, Some(TrashReason::Io));
+    }
+
+    #[test]
     fn volume_trash_missing_or_linked_is_handled_safely() {
         let temp = tempdir();
+        let uid = current_uid();
+        let name = uid.to_string();
         let volume = temp.path().join("empty-volume");
         fs::create_dir(&volume).unwrap();
-        assert!(scan_volume_trash(&volume, 501).is_none());
+        assert!(scan_volume_trash(&volume, uid).is_none());
 
         let outside = temp.path().join("outside");
-        fs::create_dir_all(outside.join("501")).unwrap();
-        fs::write(outside.join("501/outside.txt"), b"outside").unwrap();
+        fs::create_dir_all(outside.join(&name)).unwrap();
+        fs::write(outside.join(&name).join("outside.txt"), b"outside").unwrap();
         symlink(&outside, volume.join(".Trashes")).unwrap();
-        let bin = scan_volume_trash(&volume, 501).unwrap();
+        let bin = scan_volume_trash(&volume, uid).unwrap();
         assert_eq!(bin.error, Some(TrashReason::Link));
         assert!(bin.items.is_empty());
 
-        let linked = temp.path().join("linked-volume");
-        fs::create_dir_all(linked.join(".Trashes")).unwrap();
-        symlink(&outside, linked.join(".Trashes/501")).unwrap();
-        let bin = scan_volume_trash(&linked, 501).unwrap();
+        let (linked, _restore) = make_volume(&temp.path().join("linked-volume"));
+        symlink(&outside, linked.join(".Trashes").join(&name)).unwrap();
+        let bin = scan_volume_trash(&linked, uid).unwrap();
         assert_eq!(bin.error, Some(TrashReason::Link));
+        assert!(bin.items.is_empty());
     }
 
     #[test]

@@ -68,6 +68,15 @@ pub(super) fn open_dir_at(
     parent: impl AsFd,
     name: impl AsRef<Path>,
 ) -> Result<Option<OwnedFd>, TrashReason> {
+    open_dir_with(parent, name, OFlags::RDONLY)
+}
+
+/// `open_dir_at` with another access mode than reading.
+pub(super) fn open_dir_with(
+    parent: impl AsFd,
+    name: impl AsRef<Path>,
+    access: OFlags,
+) -> Result<Option<OwnedFd>, TrashReason> {
     let (parent, name) = (parent.as_fd(), name.as_ref());
     let stat = match statat(parent, name, AtFlags::SYMLINK_NOFOLLOW) {
         Ok(stat) => stat,
@@ -79,7 +88,7 @@ pub(super) fn open_dir_at(
         FileType::Directory => {}
         _ => return Err(TrashReason::NotADirectory),
     }
-    let flags = OFlags::RDONLY | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
+    let flags = access | OFlags::DIRECTORY | OFlags::NOFOLLOW | OFlags::CLOEXEC;
     match openat(parent, name, flags, Mode::empty()) {
         Ok(fd) => Ok(Some(fd)),
         Err(error) if error == Errno::NOENT => Ok(None),
