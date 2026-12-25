@@ -1095,17 +1095,33 @@ fn identity_from_parent(path: &Path) -> io::Result<Identity> {
 /// Every mount point, and whether it is a network filesystem.
 #[cfg(target_os = "linux")]
 fn mount_points() -> io::Result<Vec<(PathBuf, bool)>> {
-    Ok(mount_table()?
-        .into_iter()
-        .map(|mount| {
-            let kind = mount.filesystem.as_str();
-            let network = matches!(
-                kind,
-                "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "9p" | "afs" | "ncpfs"
-            ) || kind.starts_with("fuse");
-            (mount.point, network)
-        })
-        .collect())
+    mount_points_from(&std::fs::read("/proc/self/mountinfo")?)
+        .ok_or_else(|| io::Error::other("unreadable mount table"))
+}
+
+/// Every mount point in a `/proc/self/mountinfo` table and whether it is a
+/// network filesystem.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+fn mount_points_from(table: &[u8]) -> Option<Vec<(PathBuf, bool)>> {
+    Some(
+        parse_mountinfo(table)?
+            .into_iter()
+            .map(|mount| {
+                let network = is_network_filesystem(&mount.filesystem);
+                (mount.point, network)
+            })
+            .collect(),
+    )
+}
+
+/// Whether a mounted filesystem type is reached over the network. FUSE on a
+/// local block device (`fuseblk`) is local; every other FUSE type is refused.
+#[cfg(all(unix, any(target_os = "linux", test)))]
+pub(crate) fn is_network_filesystem(kind: &str) -> bool {
+    matches!(
+        kind,
+        "nfs" | "nfs4" | "cifs" | "smb3" | "smbfs" | "ceph" | "9p" | "afs" | "ncpfs"
+    ) || (kind.starts_with("fuse") && kind != "fuseblk")
 }
 
 #[cfg(target_os = "linux")]
@@ -2154,6 +2170,28 @@ mod tests {
                 other.display()
             );
             assert_eq!(at.check_requested(&other, false), Ok(()));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn fuseblk_is_local_and_other_fuse_filesystems_are_network() {
+        let table = b"36 35 98:0 / /mnt/ntfs rw - fuseblk /dev/sdb1 rw\n\
+37 35 98:1 / /mnt/ssh rw - fuse.sshfs sshfs rw\n\
+38 35 0:45 / /mnt/nfs rw - nfs4 server:/ rw\n\
+39 35 98:2 / /mnt/disk rw - ext4 /dev/sdc rw\n";
+        let points = mount_points_from(table).expect("mount table");
+        for (point, network) in [
+            ("/mnt/ntfs", false),
+            ("/mnt/ssh", true),
+            ("/mnt/nfs", true),
+            ("/mnt/disk", false),
+        ] {
+            let found = points
+                .iter()
+                .find(|(path, _)| path == Path::new(point))
+                .unwrap_or_else(|| panic!("{point} is in the table"));
+            assert_eq!(found.1, network, "{point}");
         }
     }
 
