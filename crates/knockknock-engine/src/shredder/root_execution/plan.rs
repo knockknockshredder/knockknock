@@ -1339,7 +1339,10 @@ impl Run<'_> {
                     let cleared = file.held.as_ref().filter(|_| file.read_only);
                     let error = self.restored_error(cleared, failure.error);
                     self.fail_file(tally, &failure.path, &error, file.overwritten);
-                    presence = Presence::Left;
+                    // As in `child`, a vanished file does not keep its folder.
+                    if file.held.is_some() || error.failure_reason() != FailureReason::NotFound {
+                        presence = Presence::Left;
+                    }
                 }
             }
         }

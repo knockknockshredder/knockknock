@@ -110,6 +110,8 @@ struct FakeIo {
     written_while_waiting: HashSet<u64>,
     /// The state of these files cannot be read once they wait for removal.
     unreadable_while_waiting: HashSet<u64>,
+    /// These files are gone when they are looked for again.
+    vanishing_while_waiting: HashSet<u64>,
     fail_rename_of: HashSet<u64>,
     fail_unlink_of: HashSet<u64>,
     /// The sync that fails, counted from 1.
@@ -163,6 +165,7 @@ impl FakeIo {
             content: Mutex::new(HashMap::new()),
             written_while_waiting: HashSet::new(),
             unreadable_while_waiting: HashSet::new(),
+            vanishing_while_waiting: HashSet::new(),
             fail_rename_of: HashSet::new(),
             fail_unlink_of: HashSet::new(),
             fail_sync_at: None,
@@ -202,6 +205,11 @@ impl FakeIo {
 
     fn unreadable_while_waiting(mut self, handle: u64) -> Self {
         self.unreadable_while_waiting.insert(handle);
+        self
+    }
+
+    fn vanishing_while_waiting(mut self, handle: u64) -> Self {
+        self.vanishing_while_waiting.insert(handle);
         self
     }
 
@@ -508,6 +516,9 @@ impl SecureTreeIo for FakeIo {
         }
         .map(|handle| {
             let again = !self.looked_at.lock().unwrap().insert(handle);
+            if again && self.vanishing_while_waiting.contains(&handle) {
+                self.removed.lock().unwrap().insert(handle);
+            }
             match self.replaced_by.get(&handle) {
                 Some(&by) if again => by,
                 _ => handle,
@@ -3911,6 +3922,24 @@ fn the_files_before_a_subfolder_are_removed_before_it_is_entered() {
         .0;
     let first_unlink = calls.iter().position(|call| call == "unlink").unwrap();
     assert!(first_unlink < inner_opened, "{calls:?}");
+}
+
+#[test]
+fn a_queued_file_that_vanished_is_reported_and_does_not_keep_its_folder() {
+    let root = home_child("vanished-while-waiting");
+    let io = folder_of(&root, 2).vanishing_while_waiting(2);
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    let outcome = &result.roots[0];
+    assert!(outcome.root_removed, "{:?}", outcome.failures);
+    assert_eq!(outcome.files_failed, 1);
+    assert_eq!(outcome.failures.len(), 1);
+    assert_eq!(outcome.failures[0].reason, FailureReason::NotFound);
 }
 
 #[test]
