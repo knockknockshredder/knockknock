@@ -824,12 +824,15 @@ fn is_unsupported_noreplace(error: Errno) -> bool {
 
 #[cfg(test)]
 mod tests {
+    #[cfg(any(feature = "disposable-tests", target_os = "linux"))]
     use super::UnixSecureTreeIo;
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::root_execution::NodeKind;
+    #[cfg(any(feature = "disposable-tests", target_os = "linux"))]
     use crate::shredder::root_execution::SecureTreeIo;
     #[cfg(feature = "disposable-tests")]
     use std::ffi::OsStr;
+    #[cfg(any(feature = "disposable-tests", target_os = "linux"))]
     use std::fs;
     #[cfg(feature = "disposable-tests")]
     use std::os::unix::fs::symlink;
@@ -1439,6 +1442,7 @@ mod tests {
         fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).expect("writable");
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn fat_magic_numbers_have_no_stable_ids() {
         assert!(super::unstable_filesystem_magic(0x4d44), "FAT");
