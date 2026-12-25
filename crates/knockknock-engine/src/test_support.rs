@@ -17,6 +17,18 @@ pub(crate) fn require_disposable() {
     }
 }
 
+/// What a file of a few bytes can honestly get on the CI machines: ext4 keeps
+/// it in a block of its own, NTFS in the file record, and APFS copies on write.
+#[cfg(all(test, feature = "disposable-tests"))]
+pub(crate) fn tiny_file_status() -> crate::shredder::root_execution::types::RootStatus {
+    use crate::shredder::root_execution::types::RootStatus;
+    if cfg!(target_os = "linux") {
+        RootStatus::Overwritten
+    } else {
+        RootStatus::MayBeRecoverable
+    }
+}
+
 /// Puts a reparse point that is no link on `path`, as deduplication and cloud
 /// providers do. Another vendor's tag needs no privilege.
 #[cfg(all(test, windows))]

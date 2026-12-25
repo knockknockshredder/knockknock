@@ -60,11 +60,11 @@ pub(crate) trait SecureTreeIo: Send + Sync {
     ) -> Result<NodeHandle, crate::shredder::ShredError> {
         self.inspect(parent, name)
     }
-    /// Clear the read-only mode or attribute of a file or folder owned by this
-    /// user, on its verified handle. Returns whether it was changed and must be
-    /// restored if the entry stays. A read-only entry owned by someone else,
-    /// an immutable entry or one whose access is denied fails with
-    /// `PermissionDenied` and stays unchanged.
+    /// Clear the read-only mode or attribute of a file or folder, on its
+    /// verified handle. Returns whether it was changed and must be restored if
+    /// the entry stays. Unix changes only an entry this user owns; Windows does
+    /// not check the owner, only the access rights. A refused change fails with
+    /// `PermissionDenied` and leaves the entry unchanged.
     fn clear_read_only(&self, node: &NodeHandle) -> Result<bool, crate::shredder::ShredError>;
     /// Put back the mode or attribute `clear_read_only` changed when the entry
     /// stays in place.

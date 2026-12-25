@@ -10,6 +10,7 @@ use crate::shredder::root_execution::types::{
 };
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::{DeletionMethod, DeletionPolicy, FailureReason, WriteCheck};
+use crate::test_support::tiny_file_status;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -86,18 +87,22 @@ fn run_with_progress(
     )
 }
 
-/// Every file is gone. Until storage facts are wired in, none may be reported
-/// as overwritten.
+/// Every file is gone, and reported as the storage allows.
 fn assert_deleted(root: &RootResultDto, files: u64) {
     assert_eq!(
         root.status,
-        RootStatus::MayBeRecoverable,
+        tiny_file_status(),
         "failures: {:?}",
         root.failures
     );
     assert!(root.root_removed);
-    assert_eq!(root.files_overwritten, 0);
-    assert_eq!(root.files_may_be_recoverable, files);
+    let (overwritten, may_be_recoverable) = if root.status == RootStatus::Overwritten {
+        (files, 0)
+    } else {
+        (0, files)
+    };
+    assert_eq!(root.files_overwritten, overwritten);
+    assert_eq!(root.files_may_be_recoverable, may_be_recoverable);
 }
 
 fn failure_of(root: &RootResultDto, path: &std::path::Path) -> FailureReason {
@@ -549,6 +554,77 @@ fn read_only_files_and_folders_are_deleted() {
     assert!(!dir_root.exists());
 }
 
+/// Whether `folder` was read-only as each file inside it got its result.
+struct ReadOnlyAtResult {
+    folder: PathBuf,
+    read_only: std::sync::Mutex<Vec<bool>>,
+}
+
+impl ProgressReporter for ReadOnlyAtResult {
+    fn on_file_start(&self, _path: &std::path::Path, _size: u64) {}
+    fn on_pass_start(&self, _pass: u32, _total_passes: u32) {}
+    fn on_progress(&self, _bytes_written: u64, _total: u64) {}
+    fn on_pass_complete(&self, _pass: u32, _total_passes: u32) {}
+    fn on_file_complete(
+        &self,
+        _path: &std::path::Path,
+        _result: &crate::shredder::types::ShredResult,
+        _total_passes: u32,
+    ) {
+    }
+    fn on_error(&self, _path: &std::path::Path, _error: &crate::shredder::errors::ShredError) {}
+    fn on_warning(&self, _path: &std::path::Path, _message: &str) {}
+    fn on_file_result(
+        &self,
+        _path: &std::path::Path,
+        _outcome: crate::shredder::types::FileOutcome,
+        _recoverable: Option<crate::shredder::types::RecoverableReason>,
+        _failure: Option<FailureReason>,
+    ) {
+        let read_only = std::fs::metadata(&self.folder)
+            .expect("metadata")
+            .permissions()
+            .readonly();
+        self.read_only.lock().unwrap().push(read_only);
+    }
+}
+
+/// Reads the change time of a file, after setting it first if one is given.
+/// Windows advances it when an attribute changes.
+#[cfg(windows)]
+fn change_time(path: &std::path::Path, set: Option<i64>) -> i64 {
+    use std::os::windows::fs::OpenOptionsExt;
+    use std::os::windows::io::AsRawHandle;
+    use windows_sys::Win32::Foundation::HANDLE;
+    use windows_sys::Win32::Storage::FileSystem::{
+        FileBasicInfo, GetFileInformationByHandleEx, SetFileInformationByHandle, FILE_BASIC_INFO,
+        FILE_READ_ATTRIBUTES, FILE_WRITE_ATTRIBUTES,
+    };
+    let file = std::fs::OpenOptions::new()
+        .access_mode(FILE_READ_ATTRIBUTES | FILE_WRITE_ATTRIBUTES)
+        .open(path)
+        .expect("open for attributes");
+    let handle = file.as_raw_handle() as HANDLE;
+    let size = std::mem::size_of::<FILE_BASIC_INFO>() as u32;
+    // SAFETY: all-zero is a valid FILE_BASIC_INFO, and zero fields are left
+    // unchanged when it is set.
+    let mut info = unsafe { std::mem::zeroed::<FILE_BASIC_INFO>() };
+    if let Some(time) = set {
+        info.ChangeTime = time;
+        // SAFETY: `info` is readable for its size and the handle is open.
+        let ok = unsafe {
+            SetFileInformationByHandle(handle, FileBasicInfo, (&raw const info).cast(), size)
+        };
+        assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    }
+    // SAFETY: `info` is writable for its size and the handle is open.
+    let ok = unsafe {
+        GetFileInformationByHandleEx(handle, FileBasicInfo, (&raw mut info).cast(), size)
+    };
+    assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
+    info.ChangeTime
+}
+
 /// A read-only folder that keeps a leftover child puts its mode back.
 #[test]
 fn a_read_only_folder_that_stays_keeps_its_read_only_state() {
@@ -561,11 +637,21 @@ fn a_read_only_folder_that_stays_keeps_its_read_only_state() {
     std::fs::create_dir_all(&locked_dir).expect("nested dir");
     let linked = locked_dir.join("linked");
     std::fs::hard_link(&outside, &linked).expect("hard link");
+    std::fs::write(locked_dir.join("removable"), b"goes").expect("removable");
     set_read_only(&locked_dir, true);
 
-    let result = run(ExecuteRootsRequest {
-        roots: vec![root_request("dir", &root, TargetKind::Directory)],
+    // The mode is put back afterwards, so look while the folder is walked.
+    let seen = Arc::new(ReadOnlyAtResult {
+        folder: locked_dir.clone(),
+        read_only: Default::default(),
     });
+    let result = run_with_progress(
+        ExecuteRootsRequest {
+            roots: vec![root_request("dir", &root, TargetKind::Directory)],
+        },
+        seen.clone(),
+    );
+    assert_eq!(*seen.read_only.lock().unwrap(), [false, false]);
 
     assert_eq!(result.roots[0].status, RootStatus::Failed);
     assert!(!result.roots[0].root_removed);
@@ -593,11 +679,17 @@ fn a_read_only_file_that_cannot_be_removed_keeps_its_read_only_state() {
     let file = home.inner().join("locked.txt");
     std::fs::write(&file, b"keep locked").expect("locked file");
     set_read_only(&file, true);
+    // An old value, so that any later attribute change shows.
+    let before = change_time(&file, Some(1));
     let _held = hold_without_sharing_delete(&file);
 
     let result = run(ExecuteRootsRequest {
         roots: vec![root_request("file", &file, TargetKind::File)],
     });
+    assert!(
+        change_time(&file, None) > before,
+        "the attribute was never cleared and restored"
+    );
 
     let root = &result.roots[0];
     assert_eq!(root.status, RootStatus::Failed);

@@ -25,9 +25,9 @@ use windows_sys::Win32::Storage::FileSystem::{
     FileAttributeTagInfo, FileBasicInfo, FileDispositionInfo, FileDispositionInfoEx,
     FlushFileBuffers, GetDriveTypeW, GetFileInformationByHandle, GetFileInformationByHandleEx,
     GetFinalPathNameByHandleW, GetVolumeInformationByHandleW, SetFileInformationByHandle,
-    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_READONLY,
-    FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO, FILE_BASIC_INFO, FILE_DISPOSITION_INFO,
-    FILE_INFO_BY_HANDLE_CLASS,
+    BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_NORMAL,
+    FILE_ATTRIBUTE_READONLY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_ATTRIBUTE_TAG_INFO,
+    FILE_BASIC_INFO, FILE_DISPOSITION_INFO, FILE_INFO_BY_HANDLE_CLASS,
 };
 use windows_sys::Win32::System::Kernel::{OBJ_CASE_INSENSITIVE, OBJ_DONT_REPARSE};
 use windows_sys::Win32::System::Threading::GetCurrentProcess;
@@ -1121,7 +1121,11 @@ fn set_read_only(handle: RawHandle, attributes: u32, read_only: bool) -> Result<
         LastAccessTime: 0,
         LastWriteTime: 0,
         ChangeTime: 0,
-        FileAttributes: file_attributes,
+        // Zero would mean "leave the attributes as they are".
+        FileAttributes: match file_attributes {
+            0 => FILE_ATTRIBUTE_NORMAL,
+            attributes => attributes,
+        },
     };
     // SAFETY: `info` is valid for the call and the handle has
     // FILE_WRITE_ATTRIBUTES.
@@ -1373,6 +1377,43 @@ mod tests {
             );
             assert_eq!(io.is_reparse_file(&node).expect("query"), reparse, "{name}");
         }
+    }
+
+    /// Without another attribute to keep, clearing must still take effect:
+    /// Windows reads an attribute value of zero as "leave as it is". Only
+    /// attributes change.
+    #[test]
+    fn a_file_whose_only_attribute_is_read_only_is_made_writable() {
+        use std::os::windows::fs::MetadataExt;
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let path = fixture.path().join("only-read-only");
+        std::fs::write(&path, b"content").expect("write file");
+        // A new file carries Archive, which this has to drop.
+        let status = std::process::Command::new("attrib")
+            .args(["+R", "-A"])
+            .arg(&path)
+            .status()
+            .expect("run attrib");
+        assert!(status.success());
+        let attributes = || {
+            std::fs::metadata(&path)
+                .expect("metadata")
+                .file_attributes()
+        };
+        assert_eq!(attributes(), FILE_ATTRIBUTE_READONLY);
+        let io = WindowsSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open folder");
+        let node = io
+            .inspect(&parent, std::ffi::OsStr::new("only-read-only"))
+            .expect("inspect");
+
+        assert!(io.clear_read_only(&node).expect("clear"));
+        assert_eq!(attributes() & FILE_ATTRIBUTE_READONLY, 0);
+        io.restore_read_only(&node).expect("restore");
+        assert_ne!(attributes() & FILE_ATTRIBUTE_READONLY, 0);
+
+        io.clear_read_only(&node)
+            .expect("leave the fixture removable");
     }
 
     #[cfg(feature = "disposable-tests")]

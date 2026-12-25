@@ -541,6 +541,8 @@ mod tests {
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::progress::NoopProgressReporter;
     use crate::shredder::types::{DeletionMethod, WriteCheck};
+    #[cfg(feature = "disposable-tests")]
+    use crate::test_support::tiny_file_status;
     use std::path::Path;
 
     /// Collects the given data types from `profile_path` into a sorted list.
@@ -916,7 +918,7 @@ mod tests {
         assert!(result
             .roots
             .iter()
-            .all(|root| root.status == RootStatus::MayBeRecoverable));
+            .all(|root| root.status == tiny_file_status()));
         assert!(
             !profile.join("top.txt").exists(),
             "top file must be removed"
@@ -939,7 +941,7 @@ mod tests {
             run(request(&profile, vec![BrowserDataType::Cookies])).expect("cleanup must succeed");
 
         assert_eq!(result.roots.len(), 1);
-        assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
+        assert_eq!(result.roots[0].status, tiny_file_status());
         assert!(!profile.join("Cookies").exists(), "Cookies must be removed");
         assert_eq!(
             std::fs::read(profile.join("neighbor.txt")).expect("neighbor readable"),
@@ -966,7 +968,7 @@ mod tests {
             run(request(&profile, vec![BrowserDataType::Profile])).expect("cleanup must succeed");
 
         assert_eq!(result.roots.len(), 1, "the link must not be collected");
-        assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
+        assert_eq!(result.roots[0].status, tiny_file_status());
         assert!(
             !profile.join("real.txt").exists(),
             "real file must be removed"
@@ -1092,7 +1094,7 @@ mod tests {
         let result = run(request(&profile, vec![BrowserDataType::Cookies]))
             .expect("cleanup must succeed for a closed browser");
         assert_eq!(result.roots.len(), 1);
-        assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
+        assert_eq!(result.roots[0].status, tiny_file_status());
         assert!(!profile.join("Cookies").exists(), "Cookies must be removed");
     }
 
@@ -1145,7 +1147,7 @@ mod tests {
         {
             let path = Path::new(&root.requested_path);
             if index < done {
-                assert_eq!(root.status, RootStatus::MayBeRecoverable);
+                assert_eq!(root.status, tiny_file_status());
                 assert!(!path.exists(), "a file done before the change stays done");
             } else {
                 assert_eq!(root.status, RootStatus::Failed);

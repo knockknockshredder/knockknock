@@ -859,6 +859,9 @@ impl Run<'_> {
         }
         let read_only = match self.io.clear_read_only(&item.node) {
             Ok(cleared) => cleared,
+            // The refusal concerns the folder's own mode, which the removals
+            // inside it may not need; each of them decides.
+            Err(error) if error.failure_reason() == FailureReason::PermissionDenied => false,
             Err(error) => {
                 tally.fail(item.path, &error, false);
                 return Presence::Left;

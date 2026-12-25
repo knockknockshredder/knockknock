@@ -6,7 +6,7 @@
 
 use crate::shredder::errors::ShredError;
 use crate::shredder::root_execution::{
-    ChildName, DirHandle, NodeHandle, NodeIdentity, NodeKind, Removal, RenamedNode, SecureTreeIo,
+    ChildName, DirHandle, NodeHandle, NodeIdentity, Removal, RenamedNode, SecureTreeIo,
 };
 use crate::shredder::types::{DeletionPolicy, FailureReason, RecoverableReason};
 use std::ffi::OsStr;
@@ -53,11 +53,8 @@ impl SecureTreeIo for ClosedIo<'_> {
     fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
         self.io.open_dir_nofollow(path)
     }
-    // For a file `check_removable` has just asked; a folder has no such call.
+    // Browser roots are files, and `check_removable` has just asked for each.
     fn clear_read_only(&self, node: &NodeHandle) -> Result<bool, ShredError> {
-        if self.io.identity(node)?.kind() == NodeKind::Directory {
-            self.require_closed()?;
-        }
         self.io.clear_read_only(node)
     }
     // Putting a mode back must happen even when the browser runs again.
@@ -79,6 +76,10 @@ impl SecureTreeIo for ClosedIo<'_> {
     fn inspect(&self, parent: &DirHandle, name: &OsStr) -> Result<NodeHandle, ShredError> {
         self.io.inspect(parent, name)
     }
+    // Unix overrides the trait's default, which would refuse a mount point.
+    fn inspect_root(&self, parent: &DirHandle, name: &OsStr) -> Result<NodeHandle, ShredError> {
+        self.io.inspect_root(parent, name)
+    }
     fn open_directory(&self, node: &NodeHandle) -> Result<DirHandle, ShredError> {
         self.io.open_directory(node)
     }
@@ -94,13 +95,11 @@ impl SecureTreeIo for ClosedIo<'_> {
     fn volume_expectation(&self, dir: &DirHandle) -> Option<RecoverableReason> {
         self.io.volume_expectation(dir)
     }
-    // Writing a folder's streams is a write like any other.
     fn overwrite_folder_streams(
         &self,
         dir: &DirHandle,
         policy: DeletionPolicy,
     ) -> Result<Option<RecoverableReason>, ShredError> {
-        self.require_closed()?;
         self.io.overwrite_folder_streams(dir, policy)
     }
     fn read_only(&self, node: &NodeHandle) -> Result<std::fs::File, ShredError> {
@@ -142,6 +141,24 @@ impl SecureTreeIo for ClosedIo<'_> {
 mod tests {
     use super::*;
     use std::sync::atomic::AtomicUsize;
+
+    /// `/dev` is a mount point: only a selected entry may be one. Nothing is
+    /// written.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_selected_mount_point_is_inspected_as_such() {
+        let adapter = crate::shredder::platform_adapter();
+        let closed = || true;
+        let io = ClosedIo::new(adapter.as_ref(), &closed);
+        let root = io.open_dir_nofollow(Path::new("/")).expect("open root");
+
+        assert!(io.inspect(&root, OsStr::new("dev")).is_err());
+        let node = io
+            .inspect_root(&root, OsStr::new("dev"))
+            .expect("inspect the mount point");
+        io.close(&node);
+        io.close(&root.as_node());
+    }
 
     /// Only opens and inspects; nothing is written.
     #[test]

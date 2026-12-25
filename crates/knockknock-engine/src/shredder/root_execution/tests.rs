@@ -60,6 +60,7 @@ struct FakeIo {
     blocked_removal: HashSet<u64>,
     read_only: HashSet<u64>,
     refuse_read_only: HashSet<u64>,
+    changed_before_clearing: HashSet<u64>,
     cleared_read_only: Mutex<HashSet<u64>>,
     vanished: HashSet<u64>,
     fail_rename: bool,
@@ -108,6 +109,7 @@ impl FakeIo {
             blocked_removal: HashSet::new(),
             read_only: HashSet::new(),
             refuse_read_only: HashSet::new(),
+            changed_before_clearing: HashSet::new(),
             cleared_read_only: Mutex::new(HashSet::new()),
             vanished: HashSet::new(),
             fail_rename: false,
@@ -229,6 +231,11 @@ impl FakeIo {
 
     /// An entry whose read-only state cannot be changed (foreign owner,
     /// immutable flag or denied access).
+    fn changed_before_clearing(mut self, handle: u64) -> Self {
+        self.changed_before_clearing.insert(handle);
+        self
+    }
+
     fn refuse_read_only(mut self, handle: u64) -> Self {
         self.refuse_read_only.insert(handle);
         self
@@ -465,6 +472,9 @@ impl SecureTreeIo for FakeIo {
 
     fn clear_read_only(&self, node: &NodeHandle) -> Result<bool, ShredError> {
         self.record("clear_read_only");
+        if self.changed_before_clearing.contains(&node.id()) {
+            return Err(ShredError::refused(FailureReason::Changed, "injected swap"));
+        }
         if self.refuse_read_only.contains(&node.id()) {
             return Err(ShredError::refused(
                 FailureReason::PermissionDenied,
@@ -3612,9 +3622,11 @@ fn a_file_whose_read_only_state_cannot_be_cleared_is_not_opened() {
     assert_eq!(io.count("restore_read_only"), 0);
 }
 
+/// The refusal concerns only the folder's own mode, which the removals inside
+/// it may not need, so each of them decides.
 #[test]
-fn a_folder_whose_read_only_state_cannot_be_cleared_is_not_entered() {
-    let root = home_child("immutable-folder");
+fn a_folder_that_may_not_be_made_writable_still_has_its_contents_deleted() {
+    let root = home_child("foreign-folder");
     let io = FakeIo::new()
         .root(root.clone(), 1, directory(1, vec![(2, "inside")]))
         .add_node(2, regular(2))
@@ -3626,15 +3638,34 @@ fn a_folder_whose_read_only_state_cannot_be_cleared_is_not_entered() {
         &FakeShredder::new(),
     );
 
+    assert_eq!(failed(&result.roots[0]), vec![]);
+    assert!(result.roots[0].root_removed);
+    assert_eq!(io.count("unlink"), 1);
+    assert_eq!(io.count("remove_dir"), 1);
+    assert_eq!(io.count("restore_read_only"), 0);
+}
+
+#[test]
+fn a_folder_that_changed_before_it_was_made_writable_is_not_entered() {
+    let root = home_child("swapped-folder");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "inside")]))
+        .add_node(2, regular(2))
+        .changed_before_clearing(1);
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
     assert_eq!(
         failed(&result.roots[0]),
-        vec![(root.clone(), FailureReason::PermissionDenied, false)]
+        vec![(root.clone(), FailureReason::Changed, false)]
     );
-    assert_eq!(io.count("clear_read_only"), 1);
     assert_eq!(io.count("enumerate"), 0);
     assert_eq!(io.count("unlink"), 0);
     assert_eq!(io.count("remove_dir"), 0);
-    assert_eq!(io.count("restore_read_only"), 0);
 }
 
 #[test]
