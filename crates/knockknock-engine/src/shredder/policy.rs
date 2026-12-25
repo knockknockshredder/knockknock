@@ -90,20 +90,6 @@ pub struct Protection {
     pub protect_system_files: bool,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum ProtectedKind {
-    System,
-    MountRoot,
-    Home,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum TargetDecision {
-    Allowed,
-    Protected(ProtectedKind),
-    Refused(FailureReason),
-}
-
 /// A mounted filesystem, as the Linux mount table lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mount {
@@ -179,15 +165,6 @@ enum Rule {
 }
 
 impl Rule {
-    fn decision(self) -> TargetDecision {
-        match self {
-            Rule::App => TargetDecision::Refused(FailureReason::AppFolder),
-            Rule::MountRoot => TargetDecision::Protected(ProtectedKind::MountRoot),
-            Rule::Home => TargetDecision::Protected(ProtectedKind::Home),
-            Rule::System => TargetDecision::Protected(ProtectedKind::System),
-        }
-    }
-
     fn reason(self) -> FailureReason {
         match self {
             Rule::App => FailureReason::AppFolder,
@@ -662,10 +639,9 @@ fn detection_error(error: io::Error) -> ShredError {
     )
 }
 
-/// Decide from the text of `path` alone.
-pub fn classify_target(path: &Path, at: &ProtectedLocations) -> TargetDecision {
-    at.rule(path, IGNORES_CASE)
-        .map_or(TargetDecision::Allowed, Rule::decision)
+/// Why the text of `path` alone would refuse it.
+pub fn classify_target(path: &Path, at: &ProtectedLocations) -> Option<FailureReason> {
+    at.rule(path, IGNORES_CASE).map(Rule::reason)
 }
 
 /// Decide for a target that is being added: the check deletion applies, on
@@ -1451,14 +1427,20 @@ mod tests {
         }
     }
 
-    fn classify(path: &str, at: &ProtectedLocations) -> TargetDecision {
+    fn classify(path: &str, at: &ProtectedLocations) -> Option<FailureReason> {
         classify_target(Path::new(path), at)
     }
 
-    const SYSTEM: TargetDecision = TargetDecision::Protected(ProtectedKind::System);
-    const MOUNT_ROOT: TargetDecision = TargetDecision::Protected(ProtectedKind::MountRoot);
-    const HOME: TargetDecision = TargetDecision::Protected(ProtectedKind::Home);
-    const APP: TargetDecision = TargetDecision::Refused(FailureReason::AppFolder);
+    const SYSTEM: Option<FailureReason> = Some(FailureReason::ProtectedSystem);
+    const MOUNT_ROOT: Option<FailureReason> = Some(FailureReason::ProtectedMountRoot);
+    const HOME: Option<FailureReason> = Some(FailureReason::ProtectedHome);
+    const APP: Option<FailureReason> = Some(FailureReason::AppFolder);
+
+    /// A protected location, which the setting can lift; not the app folder.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    fn is_protected(decision: Option<FailureReason>) -> bool {
+        [SYSTEM, MOUNT_ROOT, HOME].contains(&decision)
+    }
 
     #[test]
     fn protects_system_mount_roots_and_home_by_component() {
@@ -1472,10 +1454,10 @@ mod tests {
             ("/mnt/disk", MOUNT_ROOT),
             ("/home", HOME),
             ("/home/u", HOME),
-            ("/usrlocal", TargetDecision::Allowed),
-            ("/library-notes", TargetDecision::Allowed),
-            ("/home/u/x", TargetDecision::Allowed),
-            ("/mnt/disk/x", TargetDecision::Allowed),
+            ("/usrlocal", None),
+            ("/library-notes", None),
+            ("/home/u/x", None),
+            ("/mnt/disk/x", None),
         ] {
             assert_eq!(classify(path, &at), expected, "{path}");
         }
@@ -1484,7 +1466,7 @@ mod tests {
     #[test]
     fn a_home_under_a_system_prefix_stays_usable() {
         let at = locations("/var/home/u");
-        assert_eq!(classify("/var/home/u/x", &at), TargetDecision::Allowed);
+        assert_eq!(classify("/var/home/u/x", &at), None);
         assert_eq!(classify("/var/log", &at), SYSTEM);
         assert_eq!(classify("/var/home/other", &at), SYSTEM);
         assert_eq!(classify("/var/home/u", &at), HOME);
@@ -1517,11 +1499,8 @@ mod tests {
         assert_eq!(classify("/home/u/tools/knockknock", &at), APP);
         assert_eq!(classify("/home/u/tools/KnockKnock-data", &at), APP);
         assert_eq!(classify("/home/u/tools/KnockKnock-data/a/b", &at), APP);
-        assert_eq!(
-            classify("/home/u/tools/notes.txt", &at),
-            TargetDecision::Allowed
-        );
-        assert_eq!(classify("/home/u/tools", &at), TargetDecision::Allowed);
+        assert_eq!(classify("/home/u/tools/notes.txt", &at), None);
+        assert_eq!(classify("/home/u/tools", &at), None);
     }
 
     #[test]
@@ -1530,7 +1509,7 @@ mod tests {
         let expected = if cfg!(any(windows, target_os = "macos")) {
             SYSTEM
         } else {
-            TargetDecision::Allowed
+            None
         };
         assert_eq!(classify("/USR/bin", &at), expected);
     }
@@ -1555,18 +1534,15 @@ mod tests {
         assert_eq!(classify(r"C:\Users", &at), HOME);
         assert_eq!(classify(r"C:\Windows.old", &at), SYSTEM);
         assert_eq!(classify(r"C:\Windows.old\Old", &at), SYSTEM);
-        assert_eq!(classify(r"C:\Windows-notes", &at), TargetDecision::Allowed);
-        assert_eq!(classify(r"D:\Windows", &at), TargetDecision::Allowed);
-        assert_eq!(classify(r"D:\Windows-notes", &at), TargetDecision::Allowed);
+        assert_eq!(classify(r"C:\Windows-notes", &at), None);
+        assert_eq!(classify(r"D:\Windows", &at), None);
+        assert_eq!(classify(r"D:\Windows-notes", &at), None);
         assert_eq!(classify(r"C:\Boot\x", &at), SYSTEM);
-        assert_eq!(classify(r"C:\Bootleg", &at), TargetDecision::Allowed);
+        assert_eq!(classify(r"C:\Bootleg", &at), None);
         assert_eq!(classify(r"C:\Users\other", &at), SYSTEM);
-        assert_eq!(
-            classify(r"C:\Users\u\Windows", &at),
-            TargetDecision::Allowed
-        );
+        assert_eq!(classify(r"C:\Users\u\Windows", &at), None);
         // Windows.old is fixed on the system drive only.
-        assert_eq!(classify(r"D:\Windows.old", &at), TargetDecision::Allowed);
+        assert_eq!(classify(r"D:\Windows.old", &at), None);
         assert_eq!(
             at.check_requested(Path::new(r"C:\Windows.old"), true),
             Err(FailureReason::ProtectedSystem)
@@ -1601,7 +1577,7 @@ mod tests {
         }
         // Apps installed on the system drive are under Program Files.
         for path in [r"C:\WindowsApps", r"C:\WpSystem", r"D:\WindowsApps-notes"] {
-            assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
+            assert_eq!(classify(path, &at), None, "{path}");
         }
     }
 
@@ -1644,12 +1620,7 @@ mod tests {
                 );
             }
             let notes = drive.join("Windows-notes");
-            assert_eq!(
-                classify_target(&notes, &at),
-                TargetDecision::Allowed,
-                "{}",
-                notes.display()
-            );
+            assert_eq!(classify_target(&notes, &at), None, "{}", notes.display());
             assert_eq!(at.check_requested(&notes, true), Ok(()));
         }
         for drive in &drives {
@@ -1671,7 +1642,7 @@ mod tests {
             assert_eq!(at.check_requested(&path, false), Ok(()));
         }
         let notes = system_drive.join("Windows-notes");
-        assert_eq!(classify_target(&notes, &at), TargetDecision::Allowed);
+        assert_eq!(classify_target(&notes, &at), None);
         assert_eq!(at.check_requested(&notes, true), Ok(()));
         // A folder named Windows on a drive without the running system.
         if key(&system_drive, IGNORES_CASE) == key(Path::new(r"C:\"), IGNORES_CASE) {
@@ -1679,23 +1650,18 @@ mod tests {
                 PathBuf::from(r"D:\Windows"),
                 PathBuf::from(r"D:\Windows-notes"),
             ] {
-                assert_eq!(
-                    classify_target(&path, &at),
-                    TargetDecision::Allowed,
-                    "{}",
-                    path.display()
-                );
+                assert_eq!(classify_target(&path, &at), None, "{}", path.display());
                 assert_eq!(at.check_requested(&path, true), Ok(()));
             }
         }
         let home = account_home().expect("home");
         let mine = home.join("my-file");
-        assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
+        assert_eq!(classify_target(&mine, &at), None);
         assert_eq!(at.check_requested(&mine, true), Ok(()));
         assert_eq!(at.check_requested(&mine, false), Ok(()));
         let public =
             known_folder(&windows::Win32::UI::Shell::FOLDERID_Public).expect("Public folder");
-        assert_eq!(classify_target(&public, &at), TargetDecision::Allowed);
+        assert_eq!(classify_target(&public, &at), None);
         assert_eq!(at.check_requested(&public.join("shared"), true), Ok(()));
         let profiles = known_folder(&windows::Win32::UI::Shell::FOLDERID_UserProfiles)
             .expect("user profiles folder");
@@ -1795,10 +1761,7 @@ mod tests {
             }
             .record(Vec::new(), &[], &unreadable)
             .expect("an unreadable volume has no identity to record");
-            for (candidate, expected) in [
-                (r"Z:\Boot\x", SYSTEM),
-                (r"Z:\Bootleg", TargetDecision::Allowed),
-            ] {
+            for (candidate, expected) in [(r"Z:\Boot\x", SYSTEM), (r"Z:\Bootleg", None)] {
                 assert_eq!(classify(candidate, &at), expected, "{candidate}");
             }
             assert_eq!(
@@ -2012,7 +1975,7 @@ mod tests {
             assert_eq!(classify(path, &at), HOME, "{path}");
         }
         for path in ["/users/u/x", "/data/u/x", "/users/other"] {
-            assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
+            assert_eq!(classify(path, &at), None, "{path}");
         }
         // The parents and both names of the home are refused by identity as
         // well as by text.
@@ -2389,11 +2352,11 @@ mod tests {
             "/home/third",
             "/home/user",
         ] {
-            assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
+            assert_eq!(classify(path, &at), None, "{path}");
             assert_eq!(at.check_requested(Path::new(path), true), Ok(()), "{path}");
         }
         let mine = home.join("my-file");
-        assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
+        assert_eq!(classify_target(&mine, &at), None);
         assert_eq!(at.check_requested(&mine, true), Ok(()));
     }
 
@@ -2580,7 +2543,7 @@ mod tests {
         for path in LINUX_SYSTEM_PATHS {
             let path = Path::new(path);
             assert!(
-                matches!(classify_target(path, &at), TargetDecision::Protected(_)),
+                is_protected(classify_target(path, &at)),
                 "{}",
                 path.display()
             );
@@ -2596,12 +2559,7 @@ mod tests {
                 path.display()
             );
             let near = PathBuf::from(format!("{}-notes", path.display()));
-            assert_eq!(
-                classify_target(&near, &at),
-                TargetDecision::Allowed,
-                "{}",
-                near.display()
-            );
+            assert_eq!(classify_target(&near, &at), None, "{}", near.display());
             assert_eq!(at.check_requested(&near, true), Ok(()));
         }
         let inside_run = Path::new("/run/knockknock-probe");
@@ -2611,7 +2569,7 @@ mod tests {
             Err(FailureReason::ProtectedSystem)
         );
         let mine = home.join("my-file");
-        assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
+        assert_eq!(classify_target(&mine, &at), None);
         assert_eq!(at.check_requested(&mine, true), Ok(()));
 
         for entry in std::fs::read_dir("/home").expect("list /home") {
@@ -2631,7 +2589,7 @@ mod tests {
         );
         for other in others {
             assert!(
-                matches!(classify_target(&other, &at), TargetDecision::Protected(_)),
+                is_protected(classify_target(&other, &at)),
                 "{}",
                 other.display()
             );
@@ -2655,10 +2613,7 @@ mod tests {
         let at = ProtectedLocations::detect().expect("detect protected locations");
         let home = account_home().expect("home");
         for path in MACOS_SYSTEM_PATHS {
-            assert!(
-                matches!(classify(path, &at), TargetDecision::Protected(_)),
-                "{path}"
-            );
+            assert!(is_protected(classify(path, &at)), "{path}");
             assert!(
                 at.check_requested(Path::new(path), true).is_err(),
                 "{path} with protection on"
@@ -2669,19 +2624,14 @@ mod tests {
                 "{path} with protection off"
             );
             let near = PathBuf::from(format!("{path}-notes"));
-            assert_eq!(
-                classify_target(&near, &at),
-                TargetDecision::Allowed,
-                "{}",
-                near.display()
-            );
+            assert_eq!(classify_target(&near, &at), None, "{}", near.display());
             assert_eq!(at.check_requested(&near, true), Ok(()));
         }
         let mine = home.join("my-file");
-        assert_eq!(classify_target(&mine, &at), TargetDecision::Allowed);
+        assert_eq!(classify_target(&mine, &at), None);
         assert_eq!(at.check_requested(&mine, true), Ok(()));
         let shared = Path::new("/Users/Shared/shared-file");
-        assert_eq!(classify_target(shared, &at), TargetDecision::Allowed);
+        assert_eq!(classify_target(shared, &at), None);
         assert_eq!(at.check_requested(shared, true), Ok(()));
         let others = account_folders(Path::new("/Users"), &home, Path::new("/Users/Shared"))
             .expect("other account folders");
@@ -2831,7 +2781,7 @@ mod tests {
                 "{path} with protection off"
             );
             let near = format!("{path}-notes");
-            assert_eq!(classify(&near, &at), TargetDecision::Allowed, "{near}");
+            assert_eq!(classify(&near, &at), None, "{near}");
             assert_eq!(at.check_requested(Path::new(&near), true), Ok(()));
         }
         let other_file = other.join("file");
@@ -2843,7 +2793,7 @@ mod tests {
         assert_eq!(at.check_requested(&other_file, false), Ok(()));
         // This account's home and the shared folder stay deletable.
         for allowed in [home.join("file"), shared.join("shared-file")] {
-            assert_eq!(classify_target(&allowed, &at), TargetDecision::Allowed);
+            assert_eq!(classify_target(&allowed, &at), None);
             assert_eq!(at.check_requested(&allowed, true), Ok(()));
         }
     }
@@ -2890,7 +2840,7 @@ mod tests {
             assert_eq!(at.check_requested(Path::new(path), false), Ok(()));
         }
         for path in ["/run/media/u/usb/movie", "/Volumes/USB/movie"] {
-            assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
+            assert_eq!(classify(path, &at), None, "{path}");
             assert_eq!(
                 at.check_requested(Path::new(path), true),
                 Ok(()),
@@ -2912,7 +2862,7 @@ mod tests {
             );
         }
         for near in ["/run-notes", "/Volumes-notes"] {
-            assert_eq!(classify(near, &at), TargetDecision::Allowed, "{near}");
+            assert_eq!(classify(near, &at), None, "{near}");
             assert_eq!(at.check_requested(Path::new(near), true), Ok(()));
         }
 

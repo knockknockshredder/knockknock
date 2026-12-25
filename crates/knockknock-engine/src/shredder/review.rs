@@ -3,9 +3,7 @@
 use crate::browser::paths::{browser_by_id, is_link_metadata};
 use crate::cleanup::{cleanup_offer, CleanupOffer, RunId, RunRecord};
 use crate::shredder::errors::ShredError;
-use crate::shredder::policy::{
-    check_target, classify_target, ProtectedKind, Protection, TargetDecision,
-};
+use crate::shredder::policy::{check_target, classify_target, Protection};
 use crate::shredder::storage;
 use crate::shredder::types::{FailureReason, RecoverableReason};
 use crate::shredder::validation::{classify_path, is_network_drive, PathClassification};
@@ -127,14 +125,6 @@ fn is_protected_reason(reason: FailureReason) -> bool {
     )
 }
 
-fn protected_reason(kind: ProtectedKind) -> FailureReason {
-    match kind {
-        ProtectedKind::System => FailureReason::ProtectedSystem,
-        ProtectedKind::MountRoot => FailureReason::ProtectedMountRoot,
-        ProtectedKind::Home => FailureReason::ProtectedHome,
-    }
-}
-
 fn review_target(
     path_str: &str,
     protection: &Protection,
@@ -204,12 +194,14 @@ fn review_target(
         }
         Ok(()) => {}
     }
-    if let TargetDecision::Protected(kind) = classify_target(path, &protection.locations) {
+    if let Some(reason) =
+        classify_target(path, &protection.locations).filter(|&reason| is_protected_reason(reason))
+    {
         // Protection is off, so the location will be deleted; the confirmation
         // still has to name it.
         review.protected.push(ProtectedItem {
             path: path_str.to_string(),
-            reason: protected_reason(kind),
+            reason,
         });
     }
 
