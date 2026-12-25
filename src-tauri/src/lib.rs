@@ -49,6 +49,17 @@ pub fn run() {
     #[cfg_attr(not(target_os = "linux"), allow(unused_variables))]
     let webview_dir_clone = webview_dir.clone();
 
+    #[cfg_attr(not(target_os = "linux"), allow(unused_mut))]
+    let mut context = tauri::generate_context!();
+
+    // Linux: only the window builder accepts the portable data directory, so
+    // Tauri must not create the configured window itself. Closing it and reusing
+    // its label fails: the label stays taken until the event loop handles the close.
+    #[cfg(target_os = "linux")]
+    for window in &mut context.config_mut().app.windows {
+        window.create = false;
+    }
+
     tauri::Builder::default()
         .plugin(tauri_plugin_opener::init())
         .plugin(tauri_plugin_dialog::init())
@@ -63,8 +74,8 @@ pub fn run() {
                 eprintln!("[KnockKnock] Tray setup failed (non-fatal): {e}");
             }
 
-            // Linux: close the auto-created window from tauri.conf.json
-            // and recreate it with the portable webview data dir.
+            // Linux: create the window from tauri.conf.json with the portable
+            // webview data dir.
             #[cfg(target_os = "linux")]
             {
                 create_main_window_linux(app.handle(), &webview_dir_clone)?;
@@ -117,7 +128,7 @@ pub fn run() {
             commands::settings::get_settings,
             commands::settings::save_settings,
         ])
-        .run(tauri::generate_context!())
+        .run(context)
         .expect("error while running tauri application");
 }
 
@@ -146,26 +157,17 @@ fn startup_fatal(msg: &str) -> ! {
     std::process::exit(1);
 }
 
-/// Close the auto-created main window from tauri.conf.json and
-/// recreate it with a custom data directory for portable WebView.
+/// Create the windows declared in tauri.conf.json with a custom data directory
+/// for portable WebView.
 #[cfg(target_os = "linux")]
 fn create_main_window_linux(
     app: &tauri::AppHandle,
     webview_dir: &std::path::Path,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    use tauri::Manager;
-    use tauri::WebviewUrl;
-    use tauri::WebviewWindowBuilder;
-
-    if let Some(w) = app.get_webview_window("main") {
-        let _ = w.close();
+    for config in &app.config().app.windows {
+        tauri::WebviewWindowBuilder::from_config(app, config)?
+            .data_directory(webview_dir.to_path_buf())
+            .build()?;
     }
-    WebviewWindowBuilder::new(app, "main", WebviewUrl::App("index.html".into()))
-        .title("KnockKnock")
-        .inner_size(1200.0, 800.0)
-        .min_inner_size(900.0, 600.0)
-        .decorations(false)
-        .data_directory(webview_dir.to_path_buf())
-        .build()?;
     Ok(())
 }
