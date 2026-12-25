@@ -13,7 +13,7 @@ use crate::shredder::root_execution::types::{
 };
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::DeletionPolicy;
-use std::path::PathBuf;
+use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,6 +25,15 @@ const QUIT_WAIT: Duration = Duration::from_secs(10);
 
 fn still_running(browser_name: &str) -> String {
     format!("Browser {browser_name} is currently running. Close it before deleting browser data.")
+}
+
+/// Only a profile in the named browser's own data folders is cleaned: the close
+/// and lock checks say nothing about any other folder.
+fn is_below(profile: &Path, bases: &[PathBuf]) -> bool {
+    !profile
+        .components()
+        .any(|part| part == Component::ParentDir)
+        && bases.iter().any(|base| profile.starts_with(base))
 }
 
 /// Cleanup core without the Tauri `AppHandle` (testable without a Tauri runtime).
@@ -45,11 +54,23 @@ pub fn shred_browser_core(
 ) -> Result<BatchRootResult, String> {
     let profiles = [PathBuf::from(&request.profile_path)];
     let closed = closed_check(&request.browser_id, &profiles);
-    shred_while_closed(request, protection, progress, cancel, journal, &closed)
+    let bases = browser::paths::browser_by_id(&request.browser_id)
+        .map(browser::paths::get_browser_base_paths);
+    shred_while_closed(
+        request,
+        bases.as_deref(),
+        protection,
+        progress,
+        cancel,
+        journal,
+        &closed,
+    )
 }
 
 fn shred_while_closed(
     request: BrowserShredRequest,
+    // `None` for an unknown browser, which is never confirmed closed.
+    bases: Option<&[PathBuf]>,
     protection: &Protection,
     progress: Arc<dyn ProgressReporter>,
     cancel: &CancellationToken,
@@ -74,6 +95,20 @@ fn shred_while_closed(
         return Err(format!(
             "Profile path is not a directory: {}",
             request.profile_path
+        ));
+    }
+
+    if bases.is_some_and(|bases| !is_below(&profile_path, bases)) {
+        let failure = FileFailureDto {
+            path: request.profile_path.clone(),
+            reason: crate::shredder::types::FailureReason::InvalidPath,
+            content_overwritten: false,
+            detail: format!("not in a data folder of {}", request.browser_id),
+        };
+        return Ok(browser_profile_result(
+            &request,
+            RootStatus::Failed,
+            vec![failure],
         ));
     }
 
@@ -541,6 +576,54 @@ mod tests {
         drop(tmp);
     }
 
+    /// No data type is selected, so nothing could be deleted even without the
+    /// refusal.
+    #[test]
+    fn a_profile_outside_the_browsers_data_folders_is_refused() {
+        let (_tmp, profile, _outside) = profile_fixture();
+        let journal_directory = tempfile::tempdir().expect("temporary journal directory");
+        let result = shred_browser_core(
+            request(&profile, Vec::new()),
+            &Protection {
+                locations: crate::shredder::policy::ProtectedLocations::detect()
+                    .expect("protected locations"),
+                protect_system_files: true,
+            },
+            Arc::new(crate::shredder::progress::NoopProgressReporter),
+            &crate::shredder::cancel::CancellationToken::new(),
+            &crate::shredder::journal::JournalStore::at(
+                journal_directory.path().join("journal.json"),
+            ),
+        )
+        .expect("a structured refusal");
+
+        assert_eq!(result.roots[0].status, RootStatus::Failed);
+        assert_eq!(
+            result.roots[0].failures[0].reason,
+            crate::shredder::types::FailureReason::InvalidPath
+        );
+    }
+
+    #[test]
+    fn every_detected_profile_is_below_its_base_folder() {
+        for browser in browser::paths::BROWSER_PATHS {
+            let tmp = tempfile::tempdir().expect("temporary directory");
+            let base = tmp.path().join("base");
+            for name in ["Default", "Profile 1", "Profiles/abc.default"] {
+                std::fs::create_dir_all(base.join(name)).expect("create profile");
+            }
+            let bases = [base.clone()];
+            let found = browser::paths::find_browser_profiles(&base, browser);
+            assert!(!found.is_empty(), "{}", browser.id);
+            for profile in found {
+                assert!(is_below(&profile, &bases), "{}: {profile:?}", browser.id);
+            }
+            assert!(!is_below(tmp.path(), &bases));
+            assert!(!is_below(&base.join("../elsewhere"), &bases));
+            assert!(!is_below(&tmp.path().join("base-2"), &bases));
+        }
+    }
+
     #[test]
     fn fixed_candidate_missing_is_absent() {
         let (tmp, profile, _outside) = profile_fixture();
@@ -761,12 +844,17 @@ mod tests {
             locations: ProtectedLocations::detect().expect("protected locations"),
             protect_system_files: true,
         };
-        shred_browser_core(
+        let profiles = [PathBuf::from(&request.profile_path)];
+        let closed = closed_check(&request.browser_id, &profiles);
+        let bases = [profiles[0].parent().expect("profile parent").to_path_buf()];
+        shred_while_closed(
             request,
+            Some(&bases),
             &protection,
             Arc::new(NoopProgressReporter),
             &CancellationToken::new(),
             &journal,
+            &closed,
         )
     }
 
@@ -993,6 +1081,7 @@ mod tests {
                 &profile,
                 vec![BrowserDataType::Cookies, BrowserDataType::History],
             ),
+            Some(std::slice::from_ref(&home.0)),
             &Protection {
                 locations: ProtectedLocations::detect().expect("protected locations"),
                 protect_system_files: true,
