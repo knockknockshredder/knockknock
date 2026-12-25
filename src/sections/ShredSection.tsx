@@ -667,12 +667,17 @@ export function ShredSection() {
         };
         if (stopRequestedRef.current) {
           show("warning", "Free-space cleanup skipped");
-        } else if (runIds.length > 0) {
+        } else {
           try {
             const steps =
-              (await invoke<CleanupStepDto[]>("run_cleanup", {
-                request: { run_ids: runIds, free_space: true },
-              })) ?? [];
+              runIds.length === 0
+                ? []
+                : ((await invoke<CleanupStepDto[]>("run_cleanup", {
+                    request: { run_ids: runIds, free_space: true },
+                  })) ?? []);
+            if (steps.length === 0) {
+              show("warning", "Free-space cleanup: nothing to do");
+            }
             for (const step of steps) {
               show(cleanupLogLevel(step.status), cleanupStepLine(step, windows));
             }

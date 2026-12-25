@@ -2735,6 +2735,23 @@ describe("ShredSection deletes only what was reviewed", () => {
     );
   });
 
+  it.each([
+    ["no run was recorded", { roots: [] }],
+    ["no drive qualifies", { run_id: "run-1", roots: [] }],
+  ])("says so when %s for the ticked cleanup", async (_, report) => {
+    answer(
+      {
+        execute_roots: () => Promise.resolve(report),
+        run_cleanup: () => Promise.resolve([]),
+      },
+      { cleanup: true }
+    );
+    await confirmWithCleanup();
+    await waitFor(() => expect(latest.isShredding).toBe(false));
+
+    expect(cleanupLine()).toBe("Free-space cleanup: nothing to do");
+  });
+
 });
 
 describe("computeProgressPercent", () => {
