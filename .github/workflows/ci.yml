@@ -122,7 +122,7 @@ jobs:
           case "${{ matrix.platform }}" in
             ubuntu-22.04) minimum=473 ;;
             windows-latest) minimum=490 ;;
-            macos-15) minimum=402 ;;
+            macos-15) minimum=435 ;;
             *) echo "::error::no recorded test count for ${{ matrix.platform }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/rust-tests.log"
