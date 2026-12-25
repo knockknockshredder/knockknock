@@ -205,16 +205,6 @@ fn enforce(rule: Option<Rule>, protect_system_files: bool) -> Result<(), Failure
     }
 }
 
-/// What an item is to the selection.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum Role {
-    /// A selected root; `mount_crossing` marks a target on another volume than
-    /// its containing directory.
-    Root { mount_crossing: bool },
-    /// An entry met inside the selection.
-    Child,
-}
-
 /// Windows and macOS filesystems usually ignore case.
 const IGNORES_CASE: bool = cfg!(any(windows, target_os = "macos"));
 
@@ -469,52 +459,6 @@ impl ProtectedLocations {
         protect_system_files: bool,
         mount_crossing: bool,
     ) -> Result<(Place, bool), FailureReason> {
-        self.check_item_with(
-            place,
-            identity,
-            reported,
-            fold_case,
-            protect_system_files,
-            Role::Root { mount_crossing },
-        )
-    }
-
-    /// A child met inside the selection. A mount point there is refused
-    /// whatever the setting: only a selected root may be a mount root.
-    pub(crate) fn check_child(
-        &self,
-        place: Place,
-        identity: Identity,
-        reported: &Path,
-        fold_case: bool,
-        protect_system_files: bool,
-    ) -> Result<Place, FailureReason> {
-        self.check_item_with(
-            place,
-            identity,
-            reported,
-            fold_case,
-            protect_system_files,
-            Role::Child,
-        )
-        .map(|(place, _)| place)
-    }
-
-    fn check_item_with(
-        &self,
-        place: Place,
-        identity: Identity,
-        reported: &Path,
-        fold_case: bool,
-        protect_system_files: bool,
-        role: Role,
-    ) -> Result<(Place, bool), FailureReason> {
-        let mount_crossing = matches!(
-            role,
-            Role::Root {
-                mount_crossing: true
-            }
-        );
         let marks = self.marks(identity);
         let by_identity = if marks.app {
             Some(Rule::App)
@@ -532,11 +476,32 @@ impl ProtectedLocations {
             .chain(by_path)
             .chain(mount_crossing.then_some(Rule::MountRoot))
             .min();
-        if role == Role::Child && rule == Some(Rule::MountRoot) {
-            return Err(Rule::MountRoot.reason());
-        }
         enforce(rule, protect_system_files)?;
         Ok((place.inside(marks), rule == Some(Rule::MountRoot)))
+    }
+
+    /// A child met inside the selection. A mount point there is refused
+    /// whatever the setting: only a selected root may be a mount root.
+    pub(crate) fn check_child(
+        &self,
+        place: Place,
+        identity: Identity,
+        reported: &Path,
+        fold_case: bool,
+        protect_system_files: bool,
+    ) -> Result<Place, FailureReason> {
+        let (place, mount_root) = self.check_root(
+            place,
+            identity,
+            reported,
+            fold_case,
+            protect_system_files,
+            false,
+        )?;
+        if mount_root {
+            return Err(Rule::MountRoot.reason());
+        }
+        Ok(place)
     }
 
     fn marks(&self, identity: Identity) -> Marks {
