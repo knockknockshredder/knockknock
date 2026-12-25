@@ -44,8 +44,8 @@ pub fn validate_path(path: &Path, allow_shortcut: bool) -> Result<(), ShredError
 /// - Windows directory junction (`mklink /J`)
 /// - Windows `.lnk` shell shortcut
 ///
-/// Broken or malformed `.lnk` files are classified as `Normal` with a warning
-/// logged to stderr — the user's intent (shred this file) is preserved.
+/// Broken or malformed `.lnk` files are classified as `Normal` — the user's
+/// intent (shred this file) is preserved.
 pub fn classify_path(path: &Path) -> Result<PathClassification, ShredError> {
     // 1. Check if symlink (Unix symlinks, Windows NTFS symlinks, junctions).
     let sym_meta = std::fs::symlink_metadata(path).map_err(|e| match e.kind() {
@@ -64,18 +64,10 @@ pub fn classify_path(path: &Path) -> Result<PathClassification, ShredError> {
     #[cfg(windows)]
     {
         if is_windows_lnk(path) {
-            match lnks::Shortcut::load(path) {
-                Ok(shortcut) => {
-                    if let Some(target) = shortcut.target_path {
-                        return Ok(PathClassification::Shortcut { target });
-                    }
-                }
-                Err(e) => {
-                    eprintln!(
-                        "[KnockKnock] Warning: Failed to parse .lnk {:?}: {}",
-                        path, e
-                    );
-                    // Fall through — treat as normal file.
+            // A file that does not parse falls through as a normal file.
+            if let Ok(shortcut) = lnks::Shortcut::load(path) {
+                if let Some(target) = shortcut.target_path {
+                    return Ok(PathClassification::Shortcut { target });
                 }
             }
         }
