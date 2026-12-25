@@ -887,18 +887,20 @@ mod tests {
         assert_eq!(bin.items.len(), 2);
         let ids: HashSet<&str> = bin.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids.len(), 2);
+        let ff_id = format!(":{}", crate::trash::hex_encode(b"bad-\xff"));
+        let fe_id = format!(":{}", crate::trash::hex_encode(b"bad-\xfe"));
         assert!(bin
             .items
             .iter()
-            .any(|item| item.id.ends_with(":bad-ff") && item.size == 1));
+            .any(|item| item.id.ends_with(&ff_id) && item.size == 1));
         assert!(bin
             .items
             .iter()
-            .any(|item| item.id.ends_with(":bad-fe") && item.size == 2));
+            .any(|item| item.id.ends_with(&fe_id) && item.size == 2));
         let non_utf8 = bin
             .items
             .iter()
-            .find(|item| item.id.ends_with(":bad-ff"))
+            .find(|item| item.id.ends_with(&ff_id))
             .unwrap();
         assert_eq!(non_utf8.original_path.as_deref(), Some("/tmp/bad-\u{fffd}"));
         assert_eq!(bin.bytes, 3);

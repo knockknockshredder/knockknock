@@ -377,14 +377,16 @@ mod tests {
         let ids: std::collections::HashSet<&str> =
             bin.items.iter().map(|item| item.id.as_str()).collect();
         assert_eq!(ids.len(), 2);
+        let ff_id = crate::trash::hex_encode(b"bad-\xff");
+        let fe_id = crate::trash::hex_encode(b"bad-\xfe");
         assert!(bin
             .items
             .iter()
-            .any(|item| item.id.ends_with("bad-ff") && item.size == 1));
+            .any(|item| item.id.ends_with(&ff_id) && item.size == 1));
         assert!(bin
             .items
             .iter()
-            .any(|item| item.id.ends_with("bad-fe") && item.size == 2));
+            .any(|item| item.id.ends_with(&fe_id) && item.size == 2));
         assert_eq!(bin.bytes, 3);
 
         let report = crate::trash::build_report(vec![bin]);
