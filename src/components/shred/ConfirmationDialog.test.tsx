@@ -375,9 +375,9 @@ describe("ConfirmationDialog forecast", () => {
     );
     const list = screen.getByRole("list", { name: "Forecast" });
     expect(list).toHaveTextContent("C:\\b.txtFile is compressed");
-    expect(list).toHaveTextContent("C:\\a.txtOverwrite in place expected");
+    expect(list).toHaveTextContent("C:\\a.txtMain content: overwrite in place expected");
     expect(list).toHaveTextContent(
-      "C:\\dirOverwrite in place expected (drive check only)"
+      "C:\\dirMain content: overwrite in place expected (drive check only)"
     );
     expect(
       screen.getByText("Windows shadow copies may keep older versions.")
@@ -393,7 +393,7 @@ describe("ConfirmationDialog forecast", () => {
 
     expect(
       screen.getByRole("button", {
-        name: "Forecast: overwrite in place expected for 1 file",
+        name: "Forecast for main content: overwrite in place expected for 1 file",
       })
     ).toBeInTheDocument();
     expect(screen.queryByText(/shadow copies/)).not.toBeInTheDocument();
@@ -409,7 +409,7 @@ describe("ConfirmationDialog forecast", () => {
 
     expect(
       screen.getByRole("button", { name: /Forecast/ })
-    ).toHaveTextContent(/^Forecast: overwrite in place expected for 1 file$/);
+    ).toHaveTextContent(/^Forecast for main content: overwrite in place expected for 1 file$/);
   });
 
   it("says that a folder was only checked by its drive", () => {
@@ -422,7 +422,7 @@ describe("ConfirmationDialog forecast", () => {
     expect(
       screen.getByRole("button", { name: /Forecast/ })
     ).toHaveTextContent(
-      /^Forecast: overwrite in place expected for 1 folder \(drive check only\)$/
+      /^Forecast for main content: overwrite in place expected for 1 folder \(drive check only\)$/
     );
   });
 
@@ -440,7 +440,7 @@ describe("ConfirmationDialog forecast", () => {
 
     expect(
       screen.getByRole("button", {
-        name: "Forecast: overwrite in place expected for 2 files and 2 folders (drive check only)",
+        name: "Forecast for main content: overwrite in place expected for 2 files and 2 folders (drive check only)",
       })
     ).toBeInTheDocument();
   });

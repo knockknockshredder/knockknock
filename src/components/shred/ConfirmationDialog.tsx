@@ -222,7 +222,7 @@ export function ConfirmationDialog({
                       ? `Forecast: ${atRisk} of ${forecast.length} item${
                           forecast.length === 1 ? "" : "s"
                         } may stay recoverable`
-                      : `Forecast: overwrite in place expected for ${checked}`
+                      : `Forecast for main content: overwrite in place expected for ${checked}`
                   }
                   listLabel="Forecast"
                   items={forecast.map((item, index) => (
@@ -234,7 +234,7 @@ export function ConfirmationDialog({
                       <span className="text-muted-foreground">
                         {item.reason
                           ? RECOVERABLE_REASON_COPY[item.reason]
-                          : "Overwrite in place expected"}
+                          : "Main content: overwrite in place expected"}
                         {item.folder && " (drive check only)"}
                       </span>
                     </li>
