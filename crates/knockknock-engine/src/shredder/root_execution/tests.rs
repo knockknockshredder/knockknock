@@ -321,6 +321,17 @@ fn not_found() -> ShredError {
 impl SecureTreeIo for FakeIo {
     fn open_dir_nofollow(&self, path: &Path) -> Result<DirHandle, ShredError> {
         self.record(&format!("open_dir:{}", path.display()));
+        // A filesystem root has no containing directory: opening it yields
+        // the fixture node itself.
+        if path.parent().is_none() {
+            if let Some(&handle) = self.roots.get(path) {
+                self.found
+                    .lock()
+                    .unwrap()
+                    .insert(handle, path.to_path_buf());
+                return Ok(DirHandle::new(handle));
+            }
+        }
         let mut parents = self.parents.lock().unwrap();
         parents.push(path.to_path_buf());
         Ok(DirHandle::new(
@@ -3192,6 +3203,132 @@ fn a_kept_file_mount_root_is_never_renamed_or_removed() {
     );
     assert!(!result.roots[0].root_removed);
     assert_eq!(result.roots[0].status, RootStatus::Failed);
+}
+
+fn volume_root() -> PathBuf {
+    PathBuf::from(if cfg!(windows) { r"Q:\" } else { "/" })
+}
+
+/// A volume holding a file, a folder with a file and a folder the system
+/// keeps closed.
+fn volume(root: &Path) -> FakeIo {
+    FakeIo::new()
+        .root(
+            root.to_path_buf(),
+            1,
+            directory(1, vec![(2, "closed"), (3, "folder"), (5, "mine")]),
+        )
+        .add_node(2, directory(2, Vec::new()))
+        .add_node(3, directory(3, vec![(4, "inner")]))
+        .add_node(4, regular(4))
+        .add_node(5, regular(5))
+}
+
+#[test]
+fn a_filesystem_root_with_protection_off_keeps_itself_and_loses_its_contents() {
+    let root = volume_root();
+    let io = volume(&root);
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        ProtectedLocations::default(),
+        false,
+    );
+
+    assert_eq!(refusals(&result), []);
+    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
+    assert!(!result.roots[0].root_removed);
+    assert_eq!(result.roots[0].files_overwritten, 2);
+    assert_eq!(io.count("unlink"), 2);
+    assert_eq!(io.count("remove_dir"), 2, "the folders, never the root");
+    assert!(!io.removed.lock().unwrap().contains(&1));
+}
+
+#[test]
+fn a_filesystem_root_is_kept_when_the_system_reports_another_folder_for_it() {
+    // A `subst` letter is a root by name while its handle names a folder.
+    let root = volume_root();
+    let mut io = volume(&root);
+    io.reported.insert(1, home_child("behind-the-letter"));
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        ProtectedLocations::default(),
+        false,
+    );
+
+    assert_eq!(refusals(&result), []);
+    assert!(!result.roots[0].root_removed);
+    assert!(!io.removed.lock().unwrap().contains(&1));
+}
+
+#[test]
+fn a_refused_item_on_a_volume_does_not_stop_the_others() {
+    let root = volume_root();
+    let io = volume(&root).fail_directory(2);
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        ProtectedLocations::default(),
+        false,
+    );
+
+    assert_eq!(
+        refusals(&result),
+        [(root.join("closed"), FailureReason::Io)]
+    );
+    assert_eq!(result.roots[0].status, RootStatus::Failed);
+    assert_eq!(result.roots[0].files_overwritten, 2);
+}
+
+#[test]
+fn a_filesystem_root_selected_as_a_file_is_refused_unchanged() {
+    let root = volume_root();
+    let io = volume(&root);
+
+    let result = run_protected(
+        &io,
+        request(&[(&root, TargetKind::File)]),
+        ProtectedLocations::default(),
+        false,
+    );
+
+    assert_eq!(
+        refusals(&result),
+        [(root.clone(), FailureReason::KindMismatch)]
+    );
+    assert_nothing_changed(&io);
+}
+
+#[test]
+fn a_cancelled_filesystem_root_counts_its_files_as_not_started() {
+    let root = volume_root();
+    let cancel = CancellationToken::new();
+    let io = volume(&root).cancel_on_nth("enumerate", 1, cancel.clone());
+    let directory = tempfile::tempdir().expect("temporary directory");
+
+    let result = execute_roots(
+        request(&[(&root, TargetKind::Directory)]),
+        DeletionPolicy::default(),
+        &Protection {
+            locations: ProtectedLocations::default(),
+            protect_system_files: false,
+        },
+        &io,
+        &FakeShredder::new(),
+        &JournalStore::at(directory.path().join("journal.json")),
+        &NoopProgressReporter,
+        &cancel,
+        &automatic_classifier(),
+    );
+
+    assert_eq!(refusals(&result), []);
+    assert_eq!(result.roots[0].status, RootStatus::NotStarted);
+    assert_eq!(result.roots[0].files_not_started, 2);
+    assert_nothing_changed(&io);
 }
 
 #[test]

@@ -660,12 +660,13 @@ pub fn check_target(
     protect_system_files: bool,
 ) -> Result<(), FailureReason> {
     at.check_requested(path, protect_system_files)?;
-    let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
-        return Ok(());
+    // A filesystem root has no containing directory: it is opened itself, as
+    // deletion does. Otherwise deletion refuses links on the way, while adding
+    // follows them to the folder that really holds the target.
+    let (parent, name) = match (path.parent(), path.file_name()) {
+        (Some(parent), Some(name)) => (resolve(parent).map_err(|_| FailureReason::Io)?, Some(name)),
+        _ => (path.to_path_buf(), None),
     };
-    // Deletion refuses links on the way; adding follows them to the folder
-    // that really holds the target.
-    let parent = resolve(parent).map_err(|_| FailureReason::Io)?;
     let io = crate::shredder::platform_adapter();
     let reason = |error: ShredError| error.failure_reason();
     let dir = io.open_dir_for_check(&parent).map_err(reason)?;
@@ -676,10 +677,13 @@ pub fn check_target(
         .map(|identity| (identity.mount_id(), identity.id()))
         .collect();
     let place = at.enter(&ancestors)?;
-    let node = io.inspect_root(&dir, name).map_err(reason)?;
+    let node = match name {
+        Some(name) => io.inspect_root(&dir, name).map_err(reason)?,
+        None => dir.as_node(),
+    };
     let identity = io.identity(&node).map_err(reason)?;
     let parent_mount = ancestors.last().map(|&(mount_id, _)| mount_id);
-    let mount_crossing = parent_mount != Some(identity.mount_id());
+    let mount_crossing = name.is_none() || parent_mount != Some(identity.mount_id());
     at.check_root(
         place,
         (identity.mount_id(), identity.id()),
@@ -1390,6 +1394,20 @@ fn mount_points() -> io::Result<Vec<(PathBuf, bool)>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[cfg(windows)]
+    #[test]
+    fn adding_a_drive_root_opens_it_as_deletion_does() {
+        // A letter no drive uses: protection off lets the name pass, and only
+        // opening the root can refuse it.
+        let root = (b'D'..=b'Z')
+            .rev()
+            .map(|letter| PathBuf::from(format!("{}:\\", letter as char)))
+            .find(|root| !root.exists())
+            .expect("an unused drive letter");
+        let checked = check_target(&root, &ProtectedLocations::default(), false);
+        assert!(checked.is_err(), "{checked:?}");
+    }
 
     fn paths(list: &[&str]) -> Vec<PathBuf> {
         list.iter().map(PathBuf::from).collect()

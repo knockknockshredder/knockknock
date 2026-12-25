@@ -87,6 +87,11 @@ impl HandleTable {
     /// an equal identity is the same object.
     fn reopen(&mut self, id: u64, flags: OFlags) -> Result<(), ShredError> {
         let entry = self.entry(id)?;
+        // A directory opened by path, such as a selected filesystem root, has
+        // no held parent and already holds a readable descriptor.
+        if entry.parent_id.is_none() && entry.identity.kind() == NodeKind::Directory {
+            return Ok(());
+        }
         let parent = entry.parent_id.ok_or_else(|| {
             ShredError::ValidationFailed("entry has no containing directory".to_string())
         })?;
@@ -819,13 +824,12 @@ fn is_unsupported_noreplace(error: Errno) -> bool {
 
 #[cfg(test)]
 mod tests {
-    #[cfg(feature = "disposable-tests")]
     use super::UnixSecureTreeIo;
     #[cfg(feature = "disposable-tests")]
-    use crate::shredder::root_execution::{NodeKind, SecureTreeIo};
+    use crate::shredder::root_execution::NodeKind;
+    use crate::shredder::root_execution::SecureTreeIo;
     #[cfg(feature = "disposable-tests")]
     use std::ffi::OsStr;
-    #[cfg(feature = "disposable-tests")]
     use std::fs;
     #[cfg(feature = "disposable-tests")]
     use std::os::unix::fs::symlink;
@@ -1402,6 +1406,39 @@ mod tests {
     }
 
     #[cfg(target_os = "linux")]
+    #[test]
+    fn a_folder_opened_by_path_is_listed_and_made_writable_without_a_parent() {
+        // A filesystem root has no containing directory to reopen it from;
+        // a folder opened by path stands for it.
+        use std::os::unix::fs::PermissionsExt;
+
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        // The adapter follows no link, and the macOS temporary path has one.
+        let folder = fs::canonicalize(fixture.path())
+            .expect("real temporary path")
+            .join("folder");
+        fs::create_dir(&folder).expect("folder");
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o500)).expect("read-only");
+        let io = UnixSecureTreeIo::new();
+        let dir = io.open_dir_nofollow(&folder).expect("open folder");
+
+        let listed = io
+            .open_directory(&dir.as_node())
+            .and_then(|dir| io.enumerate(&dir));
+        let cleared = io.clear_read_only(&dir.as_node());
+        let restored = io.restore_read_only(&dir.as_node());
+
+        assert!(listed.expect("list the folder").is_empty());
+        assert!(matches!(cleared, Ok(true)), "{cleared:?}");
+        restored.expect("restore the mode");
+        let mode = fs::metadata(&folder)
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o500);
+        fs::set_permissions(&folder, fs::Permissions::from_mode(0o700)).expect("writable");
+    }
+
     #[test]
     fn fat_magic_numbers_have_no_stable_ids() {
         assert!(super::unstable_filesystem_magic(0x4d44), "FAT");

@@ -640,21 +640,15 @@ impl Run<'_> {
     /// Open, check and delete one selected root.
     fn root(&mut self, request: &ExecuteRootRequest, tally: &mut Tally) -> RootOutcome {
         let path = PathBuf::from(&request.path);
-        let checked = validate_root_path(&path, self.protection).and_then(|()| {
-            match (path.parent(), path.file_name()) {
-                (Some(parent), Some(name)) => Ok((parent, name)),
-                _ => Err(ShredError::refused(
-                    FailureReason::InvalidPath,
-                    "execution target has no original basename",
-                )),
-            }
-        });
-        let (parent_path, name) = match checked {
-            Ok(parts) => parts,
-            Err(error) => {
-                self.fail_root(tally, request, &error);
-                return RootOutcome::not_walked();
-            }
+        if let Err(error) = validate_root_path(&path, self.protection) {
+            self.fail_root(tally, request, &error);
+            return RootOutcome::not_walked();
+        }
+        // A filesystem root has no containing directory: it is opened itself
+        // and, being a mount root, never renamed or removed.
+        let (parent_path, name) = match (path.parent(), path.file_name()) {
+            (Some(parent), Some(name)) => (parent, Some(name)),
+            _ => (path.as_path(), None),
         };
         let (parent, parent_identity, place) = match self.open_parent(parent_path) {
             Ok(parent) => parent,
@@ -667,21 +661,34 @@ impl Run<'_> {
                 return RootOutcome::not_walked();
             }
         };
-        if self.cancel.is_cancelled() {
+        // Walking a filesystem root counts what a cancellation leaves.
+        if let (true, Some(name)) = (self.cancel.is_cancelled(), name) {
             tally.stopped = true;
             tally.files_not_started +=
                 self.count(parent, parent_identity.mount_id(), name, &path, 0);
             return RootOutcome::not_walked();
         }
 
-        let node = match self.io.inspect_root(&parent, name) {
+        let inspected = match name {
+            Some(name) => self.io.inspect_root(&parent, name),
+            None => Ok(parent.as_node()),
+        };
+        let node = match inspected {
             Ok(node) => node,
             Err(error) => {
                 self.fail_root(tally, request, &error);
                 return RootOutcome::not_walked();
             }
         };
-        let checked = self.check_root(request, &path, &node, parent, parent_identity, place);
+        let checked = self.check_root(
+            request,
+            &path,
+            &node,
+            parent,
+            parent_identity,
+            place,
+            name.is_none(),
+        );
         let outcome = match checked {
             Ok((identity, on_ssd, stable_ids, place, mount_root)) => {
                 let volume = self.io.volume_expectation(&parent);
@@ -710,10 +717,14 @@ impl Run<'_> {
                 RootOutcome::not_walked()
             }
         };
-        self.io.close(&node);
+        // The handle of a filesystem root is the cached parent's.
+        if name.is_some() {
+            self.io.close(&node);
+        }
         outcome
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn check_root(
         &mut self,
         request: &ExecuteRootRequest,
@@ -722,10 +733,11 @@ impl Run<'_> {
         parent: DirHandle,
         parent_identity: NodeIdentity,
         place: Place,
+        filesystem_root: bool,
     ) -> Result<(NodeIdentity, bool, bool, Place, bool), ShredError> {
         let identity = self.io.identity(node)?;
         validate_root_kind(request.kind, identity.kind())?;
-        let mount_crossing = identity.mount_id() != parent_identity.mount_id();
+        let mount_crossing = filesystem_root || identity.mount_id() != parent_identity.mount_id();
         let stable_ids = self.io.has_stable_ids(&parent)?;
         let (place, mount_root) =
             self.check_root_protection(node, identity, place, stable_ids, mount_crossing)?;
@@ -1262,12 +1274,6 @@ fn validate_root_path(path: &Path, protection: &Protection) -> Result<(), ShredE
         return Err(ShredError::refused(
             FailureReason::InvalidPath,
             "relative paths are not safe execution roots",
-        ));
-    }
-    if path.parent().is_none() {
-        return Err(ShredError::refused(
-            FailureReason::ProtectedMountRoot,
-            "filesystem roots are not safe execution roots",
         ));
     }
     if path

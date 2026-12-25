@@ -34,7 +34,6 @@ use windows_sys::Win32::System::IO::{IO_STATUS_BLOCK, IO_STATUS_BLOCK_0};
 const DRIVE_FIXED: u32 = 3;
 const DRIVE_REMOTE: u32 = 4;
 const DRIVE_REMOVABLE: u32 = 2;
-const DRIVE_CDROM: u32 = 5;
 const DRIVE_RAMDISK: u32 = 6;
 const FILE_READ_DATA: u32 = 0x0001;
 const FILE_WRITE_DATA: u32 = 0x0002;
@@ -195,7 +194,14 @@ impl WindowsSecureTreeIo {
     fn walk(&self, path: &Path, last: OpenRole) -> Result<DirHandle, ShredError> {
         let (drive_letter, components) = validate_dir_path(path)?;
         let volume_root = format!("{}:\\", drive_letter as char);
-        let mut current = open_fixed_volume_root(&volume_root)?;
+        // A selected volume root hosts removals like any selected folder.
+        let selected = components.is_empty().then_some(last);
+        let mut current = open_fixed_volume_root(&volume_root, selected)?;
+        // `subst` points a local letter at any path; only the open handle
+        // shows that it is a share.
+        if is_share_path(&final_path(current.as_raw_handle())?) {
+            return Err(ShredError::NetworkDrive(path.to_path_buf()));
+        }
         let volume_identity = query_identity(current.as_raw_handle())?;
         let mut identity = volume_identity;
         let mut ancestors = vec![volume_identity];
@@ -428,9 +434,10 @@ impl SecureTreeIo for WindowsSecureTreeIo {
         if attributes & FILE_ATTRIBUTE_READONLY == 0 {
             return Ok(false);
         }
-        let parent_id = entry.parent_id.ok_or_else(|| {
-            ShredError::ValidationFailed("secure Windows handle has no parent".to_string())
-        })?;
+        // A volume root stays, and its attribute blocks nothing inside it.
+        let Some(parent_id) = entry.parent_id else {
+            return Ok(false);
+        };
         let opened = open_relative(
             table.directory(parent_id)?.handle.as_raw_handle(),
             &entry.name,
@@ -615,7 +622,28 @@ struct RawDispositionInfoEx {
     flags: u32,
 }
 
-fn open_fixed_volume_root(root: &str) -> Result<OwnedHandle, ShredError> {
+/// Open a drive root by its full path. `selected` is the role of a root that is
+/// itself the target's folder. Windows grants a user less on many drive roots,
+/// so each refusal asks for less, down to read access.
+fn open_fixed_volume_root(
+    root: &str,
+    selected: Option<OpenRole>,
+) -> Result<OwnedHandle, ShredError> {
+    let read = windows::Win32::Storage::FileSystem::FILE_GENERIC_READ.0;
+    let wanted = [
+        selected.map(access),
+        selected.and_then(access_without_delete_child),
+    ];
+    for rights in wanted.into_iter().flatten() {
+        match create_volume_root_handle(root, rights) {
+            Err(error) if error.failure_reason() == FailureReason::PermissionDenied => {}
+            opened => return opened,
+        }
+    }
+    create_volume_root_handle(root, read)
+}
+
+fn create_volume_root_handle(root: &str, rights: u32) -> Result<OwnedHandle, ShredError> {
     let wide = root
         .encode_utf16()
         .chain(std::iter::once(0))
@@ -626,7 +654,7 @@ fn open_fixed_volume_root(root: &str) -> Result<OwnedHandle, ShredError> {
     let handle = unsafe {
         windows::Win32::Storage::FileSystem::CreateFileW(
             windows::core::PCWSTR(wide.as_ptr()),
-            windows::Win32::Storage::FileSystem::FILE_GENERIC_READ.0,
+            rights,
             windows::Win32::Storage::FileSystem::FILE_SHARE_READ
                 | windows::Win32::Storage::FileSystem::FILE_SHARE_WRITE
                 | windows::Win32::Storage::FileSystem::FILE_SHARE_DELETE,
@@ -638,14 +666,15 @@ fn open_fixed_volume_root(root: &str) -> Result<OwnedHandle, ShredError> {
         )
     }
     .map_err(|error| {
+        // The HRESULT of a Win32 error keeps its code in the low word.
         io_error(
-            "open fixed volume root",
-            std::io::Error::from_raw_os_error(error.code().0),
+            "open volume root",
+            std::io::Error::from_raw_os_error(error.code().0 & 0xFFFF),
         )
     })?;
     if handle.0 == INVALID_HANDLE_VALUE || handle.0.is_null() {
         return Err(io_error(
-            "open fixed volume root",
+            "open volume root",
             std::io::Error::last_os_error(),
         ));
     }
@@ -1136,6 +1165,28 @@ fn duplicate_raw_handle(handle: RawHandle) -> Result<HANDLE, ShredError> {
     Ok(duplicate)
 }
 
+fn is_share_path(path: &Path) -> bool {
+    matches!(
+        path.components().next(),
+        Some(Component::Prefix(prefix))
+            if matches!(
+                prefix.kind(),
+                std::path::Prefix::UNC(..) | std::path::Prefix::VerbatimUNC(..)
+            )
+    )
+}
+
+/// Local drives only: a network, optical or unrecognised drive is refused.
+fn check_drive_type(drive_type: u32, path: &Path) -> Result<(), ShredError> {
+    match drive_type {
+        DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK => Ok(()),
+        DRIVE_REMOTE => Err(ShredError::NetworkDrive(path.to_path_buf())),
+        _ => Err(ShredError::ValidationFailed(
+            "only local Windows drives are safe execution roots".to_string(),
+        )),
+    }
+}
+
 fn validate_dir_path(path: &Path) -> Result<(u8, Vec<OsString>), ShredError> {
     let mut components = path.components();
     let drive = match components.next() {
@@ -1147,13 +1198,13 @@ fn validate_dir_path(path: &Path) -> Result<(u8, Vec<OsString>), ShredError> {
         },
         _ => {
             return Err(ShredError::ValidationFailed(
-                "secure Windows root must be an absolute fixed-drive path".to_string(),
+                "secure Windows root must be an absolute local-drive path".to_string(),
             ));
         }
     };
     if !matches!(components.next(), Some(Component::RootDir)) {
         return Err(ShredError::ValidationFailed(
-            "secure Windows root must be an absolute fixed-drive path".to_string(),
+            "secure Windows root must be an absolute local-drive path".to_string(),
         ));
     }
     let components = components
@@ -1171,18 +1222,7 @@ fn validate_dir_path(path: &Path) -> Result<(u8, Vec<OsString>), ShredError> {
         .collect::<Vec<_>>();
     // SAFETY: `wide` is NUL-terminated and points to the fixed drive root only.
     let drive_type = unsafe { GetDriveTypeW(wide.as_ptr()) };
-    if drive_type == DRIVE_REMOTE {
-        return Err(ShredError::NetworkDrive(path.to_path_buf()));
-    }
-    if drive_type == DRIVE_REMOVABLE
-        || drive_type == DRIVE_CDROM
-        || drive_type == DRIVE_RAMDISK
-        || drive_type != DRIVE_FIXED
-    {
-        return Err(ShredError::ValidationFailed(
-            "only fixed local Windows volumes are safe execution roots".to_string(),
-        ));
-    }
+    check_drive_type(drive_type, path)?;
     Ok((drive, components))
 }
 
@@ -1242,7 +1282,8 @@ pub fn file_picker_options() -> u32 {
 mod tests {
     use super::*;
     #[cfg(feature = "disposable-tests")]
-    use crate::shredder::root_execution::{Removal, SecureTreeIo};
+    use crate::shredder::root_execution::Removal;
+    use crate::shredder::root_execution::SecureTreeIo;
     #[cfg(feature = "disposable-tests")]
     use std::ffi::OsStr;
     #[cfg(feature = "disposable-tests")]
@@ -1269,6 +1310,59 @@ mod tests {
     #[cfg(feature = "disposable-tests")]
     fn skip_if_symlink_privilege_error(error: &std::io::Error) -> bool {
         matches!(error.raw_os_error(), Some(5 | 1314))
+    }
+
+    #[test]
+    fn local_drives_are_accepted_and_all_others_refused() {
+        let path = Path::new(r"E:\");
+        for drive_type in [DRIVE_FIXED, DRIVE_REMOVABLE, DRIVE_RAMDISK] {
+            assert!(check_drive_type(drive_type, path).is_ok(), "{drive_type}");
+        }
+        let reason = |drive_type| check_drive_type(drive_type, path).expect_err("refused");
+        assert_eq!(
+            reason(DRIVE_REMOTE).failure_reason(),
+            FailureReason::Network
+        );
+        // Unknown, no root directory and CD-ROM.
+        for drive_type in [0, 1, 5] {
+            assert_ne!(reason(drive_type).failure_reason(), FailureReason::Network);
+        }
+    }
+
+    #[test]
+    fn a_handle_on_a_share_is_recognised_by_its_path() {
+        assert!(is_share_path(Path::new(r"\\server\share\folder")));
+        assert!(is_share_path(Path::new(r"\\?\UNC\server\share")));
+        assert!(!is_share_path(Path::new(r"C:\Windows")));
+        assert!(!is_share_path(Path::new(
+            r"\\?\Volume{00000000-0000-0000-0000-000000000000}\"
+        )));
+    }
+
+    #[test]
+    fn a_read_only_volume_root_is_listed_without_changing_it() {
+        // The folder opened by path stands for a volume root: it has no
+        // held parent.
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        let folder = fixture.path().join("folder");
+        std::fs::create_dir(&folder).expect("folder");
+        let set_read_only = |read_only| {
+            let mut permissions = std::fs::metadata(&folder).expect("metadata").permissions();
+            permissions.set_readonly(read_only);
+            std::fs::set_permissions(&folder, permissions).expect("set attribute");
+        };
+        set_read_only(true);
+        let io = WindowsSecureTreeIo::new();
+        let dir = io.open_dir_nofollow(&folder).expect("open folder");
+
+        let cleared = io.clear_read_only(&dir.as_node());
+        let listed = io
+            .open_directory(&dir.as_node())
+            .and_then(|dir| io.enumerate(&dir));
+        set_read_only(false);
+
+        assert!(matches!(cleared, Ok(false)), "{cleared:?}");
+        assert!(listed.expect("list the folder").is_empty());
     }
 
     #[test]
