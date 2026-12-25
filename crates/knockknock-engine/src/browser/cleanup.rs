@@ -149,6 +149,7 @@ fn shred_while_closed(
     if files_to_shred.is_empty() {
         return Err("No browser data files found to shred".to_string());
     }
+    lock_file_last(&mut files_to_shred);
 
     eprintln!(
         "[shred_browser_data] found {} files to shred",
@@ -181,6 +182,12 @@ fn shred_while_closed(
         cancel,
         journal,
     ))
+}
+
+/// Firefox's lock state can be unreadable once `.parentlock` is gone, which
+/// would stop the run, so it goes after everything else.
+fn lock_file_last(files: &mut [PathBuf]) {
+    files.sort_by_key(|file| file.file_name() == Some(std::ffi::OsStr::new(".parentlock")));
 }
 
 /// Collect files for a specific browser data type into `files`.
@@ -622,6 +629,16 @@ mod tests {
             assert!(!is_below(&base.join("../elsewhere"), &bases));
             assert!(!is_below(&tmp.path().join("base-2"), &bases));
         }
+    }
+
+    #[test]
+    fn the_firefox_lock_file_goes_last() {
+        let mut files: Vec<PathBuf> = ["p/.parentlock", "p/a", "p/sub/b", "p/z"]
+            .map(PathBuf::from)
+            .to_vec();
+        lock_file_last(&mut files);
+        let expected = ["p/a", "p/sub/b", "p/z", "p/.parentlock"].map(PathBuf::from);
+        assert_eq!(files, expected);
     }
 
     #[test]
