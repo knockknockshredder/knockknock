@@ -96,6 +96,15 @@ jobs:
             exit 1
           fi
 
+      # An incomplete signature makes macOS call a downloaded app damaged.
+      - name: Verify the app signature (macOS)
+        if: matrix.platform == 'macos-15'
+        run: |
+          MOUNT="$RUNNER_TEMP/knockknock-dmg"
+          hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" ${{ matrix.artifact_path }}
+          trap 'hdiutil detach "$MOUNT"' EXIT
+          codesign --verify --deep --strict --verbose=2 "$MOUNT/KnockKnock.app"
+
       - name: Upload artifact
         uses: actions/upload-artifact@v5
         with:

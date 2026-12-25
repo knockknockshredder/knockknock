@@ -109,6 +109,7 @@ function AppGate() {
           open
           onOpenChange={() => {}}
           requireOldPin={false}
+          required
           onPinSet={handleOnboardingPinSet}
         />
       </div>

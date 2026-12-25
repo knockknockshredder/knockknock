@@ -565,14 +565,16 @@ export function ShredSection() {
             `${binName()}: ${failure.path}: ${FAILURE_REASON_COPY[failure.reason]}`
           );
         }
-        for (const { reason, count } of root.recoverable_reasons) {
-          reasons.set(reason, (reasons.get(reason) ?? 0) + count);
+        // The counts include each item's record and the files in a folder, so
+        // items are counted instead, as in the summary.
+        for (const { reason } of root.recoverable_reasons) {
+          reasons.set(reason, (reasons.get(reason) ?? 0) + 1);
         }
       }
       for (const [reason, items] of reasons) {
         addLogEntry(
           "warning",
-          `${binName()}: ${RECOVERABLE_REASON_COPY[reason]} (${items})`,
+          `${binName()}: ${RECOVERABLE_REASON_COPY[reason]} (${items} item${items === 1 ? "" : "s"})`,
           { retain: true }
         );
       }
@@ -663,13 +665,16 @@ export function ShredSection() {
       const folders = request.roots.filter(
         (root) => root.kind === "directory"
       ).length;
-      addLogEntry(
-        "command",
-        `Processing ${request.roots.length - folders} file(s), ${folders} folder(s), and ${selectedProfiles.length} browser profile(s)...`
-      );
-      let canStartNextPhase = !stopRequestedRef.current;
       // What was confirmed: the box can untick itself while the dialog is open.
       const bin = reviewed.bin;
+      // A run of the bin alone has its own line.
+      if (request.roots.length > 0 || selectedProfiles.length > 0 || !bin) {
+        addLogEntry(
+          "command",
+          `Processing ${request.roots.length - folders} file(s), ${folders} folder(s), and ${selectedProfiles.length} browser profile(s)...`
+        );
+      }
+      let canStartNextPhase = !stopRequestedRef.current;
 
       if (request.roots.length > 0 && canStartNextPhase) {
         markFilesRunning(request.roots.map((root) => root.target_id));

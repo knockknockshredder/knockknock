@@ -25,4 +25,23 @@ describe("PinSetup", () => {
 
     expect(onOpenChange).not.toHaveBeenCalled();
   });
+
+  it("offers no way out while a PIN is required", () => {
+    render(<PinSetup open required onOpenChange={vi.fn()} onPinSet={vi.fn()} />);
+
+    expect(screen.getByRole("button", { name: "Save PIN" })).toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Cancel" })).not.toBeInTheDocument();
+    expect(screen.queryByRole("button", { name: "Close" })).not.toBeInTheDocument();
+  });
+
+  it("does not promise a PIN prompt before every deletion", () => {
+    render(<PinSetup open onOpenChange={vi.fn()} onPinSet={vi.fn()} />);
+
+    expect(
+      screen.getByText(
+        "Choose a 6 to 32 digit PIN to open the app. Settings can also require it before each deletion."
+      )
+    ).toBeInTheDocument();
+    expect(screen.getByRole("button", { name: "Cancel" })).toBeInTheDocument();
+  });
 });

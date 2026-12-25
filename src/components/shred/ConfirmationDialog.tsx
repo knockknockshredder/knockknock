@@ -172,6 +172,7 @@ export function ConfirmationDialog({
   // profiles, and a folder's files were not looked at.
   const checkedFolders = forecast.filter((item) => item.folder).length;
   const checkedFiles = forecast.length - checkedFolders;
+  const mayBeMore = forecast.some((item) => item.folder && item.reason === null);
   const checked = [
     checkedFiles > 0 && `${checkedFiles} file${checkedFiles === 1 ? "" : "s"}`,
     checkedFolders > 0 &&
@@ -235,7 +236,7 @@ export function ConfirmationDialog({
                 <ReviewDetails
                   summary={
                     atRisk > 0
-                      ? `Forecast: ${atRisk} of ${forecast.length} item${
+                      ? `Forecast: ${mayBeMore ? "at least " : ""}${atRisk} of ${forecast.length} item${
                           forecast.length === 1 ? "" : "s"
                         } may stay recoverable`
                       : `Forecast for main content: overwrite in place expected for ${checked}`

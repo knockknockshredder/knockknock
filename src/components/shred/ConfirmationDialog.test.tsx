@@ -370,7 +370,7 @@ describe("ConfirmationDialog forecast", () => {
 
     await userEvent.click(
       screen.getByRole("button", {
-        name: "Forecast: 1 of 3 items may stay recoverable",
+        name: "Forecast: at least 1 of 3 items may stay recoverable",
       })
     );
     const list = screen.getByRole("list", { name: "Forecast" });
@@ -381,6 +381,23 @@ describe("ConfirmationDialog forecast", () => {
     );
     expect(
       screen.getByText("Windows shadow copies may keep older versions.")
+    ).toBeInTheDocument();
+  });
+
+  it("gives an exact number when every item was looked at", () => {
+    renderDialog({
+      review: emptyReview({
+        forecast: [
+          { path: "/a", folder: false, reason: null },
+          { path: "/dir", folder: true, reason: "filesystem_unknown" },
+        ],
+      }),
+    });
+
+    expect(
+      screen.getByRole("button", {
+        name: "Forecast: 1 of 2 items may stay recoverable",
+      })
     ).toBeInTheDocument();
   });
 
