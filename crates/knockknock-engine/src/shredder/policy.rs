@@ -337,9 +337,15 @@ impl ProtectedLocations {
             )),
         };
         for path in &self.system {
-            mark(path, |marks| marks.system = true)?;
+            let marked = mark(path, |marks| marks.system = true);
+            if !is_drive_place(path) {
+                marked?;
+            }
             for above in path.ancestors().skip(1) {
-                mark(above, |marks| marks.above_system = true)?;
+                let marked = mark(above, |marks| marks.above_system = true);
+                if !is_drive_place(above) {
+                    marked?;
+                }
             }
         }
         for home in &self.home {
@@ -603,11 +609,37 @@ fn resolve_system_with(
 ) -> io::Result<PathBuf> {
     match resolve(path) {
         Ok(resolved) => Ok(resolved),
-        Err(error) if is_unopenable(&error) || is_unreadable_volume(&error) => {
+        Err(error)
+            if is_unopenable(&error) || is_unreadable_volume(&error) || is_drive_place(path) =>
+        {
             Ok(path.to_path_buf())
         }
         Err(error) => Err(error),
     }
+}
+
+/// A drive root, or one of the system names at a drive's root. Its path
+/// protects it, by name and as an open handle reports it, so a locked or
+/// unsupported drive that cannot answer for it must not stop all deletion.
+#[cfg(windows)]
+fn is_drive_place(path: &Path) -> bool {
+    match path.parent() {
+        None => true,
+        Some(drive) => {
+            drive.parent().is_none()
+                && path.file_name().is_some_and(|name| {
+                    ROOT_SYSTEM_NAMES
+                        .iter()
+                        .chain(OTHER_DRIVE_APP_NAMES)
+                        .any(|system| name.eq_ignore_ascii_case(system))
+                })
+        }
+    }
+}
+
+#[cfg(not(windows))]
+fn is_drive_place(_path: &Path) -> bool {
+    false
 }
 
 #[cfg(not(windows))]
@@ -1709,6 +1741,45 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn a_drive_that_cannot_answer_does_not_stop_detection() {
+        // A locked or unsupported data drive answers with any error code.
+        let fails = |path: &Path| -> io::Result<Identity> {
+            if path.starts_with(r"Z:\") {
+                Err(io::Error::other("unsupported"))
+            } else {
+                Err(io::ErrorKind::NotFound.into())
+            }
+        };
+        let at = ProtectedLocations {
+            system: paths(&[r"Z:\System Volume Information", r"Z:\pagefile.sys"]),
+            ..ProtectedLocations::default()
+        }
+        .record(Vec::new(), &[], &fails)
+        .expect("the drive's places are kept by name");
+        assert_eq!(classify(r"Z:\System Volume Information\x", &at), SYSTEM);
+        assert_eq!(classify(r"Z:\pagefile.sys", &at), SYSTEM);
+        let place = Path::new(r"Z:\System Volume Information");
+        assert_eq!(
+            resolve_system_with(place, |_| Err(io::Error::other("unsupported")))
+                .expect("the reported path is kept"),
+            place
+        );
+
+        // Any other system location that cannot be read still fails.
+        for location in [r"Z:\Windows", r"Z:\Users\Boot"] {
+            let locations = ProtectedLocations {
+                system: paths(&[location]),
+                ..ProtectedLocations::default()
+            };
+            assert!(locations.record(Vec::new(), &[], &fails).is_err());
+            assert!(
+                resolve_system_with(Path::new(location), |_| Err(io::Error::other("no"))).is_err()
+            );
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn a_volume_that_cannot_be_read_keeps_its_reported_paths_protected() {
         use windows_sys::Win32::Foundation::{ERROR_NOT_READY, ERROR_UNRECOGNIZED_VOLUME};
 
@@ -1742,11 +1813,12 @@ mod tests {
         }
 
         // Any other failure still fails the detection.
-        let path = Path::new(r"Z:\Boot");
+        // Below the drive's own system names, any other error still fails.
+        let path = Path::new(r"Z:\Data\Boot");
         assert!(resolve_system_with(path, |_| Err(io::Error::from_raw_os_error(1))).is_err());
         let broken = |_: &Path| -> io::Result<Identity> { Err(io::Error::from_raw_os_error(1)) };
         assert!(ProtectedLocations {
-            system: paths(&[r"Z:\Boot"]),
+            system: paths(&[r"Z:\Data\Boot"]),
             ..ProtectedLocations::default()
         }
         .record(Vec::new(), &[], &broken)

@@ -22,6 +22,10 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 - **Confirmation scope** — Only targets and browser profiles shown when the confirmation opens are processed; items added later stay in the list.
 - **Legacy 3-pass validation** — Each target's volume is checked before that target is changed. A volume not confirmed as a magnetic HDD fails that target while other targets continue.
 
+### Fixed
+
+- **FAT32 and exFAT on Windows** — A mounted FAT32 volume no longer stops deletion, and a drive that cannot answer for its system folders no longer stops deletion on other drives.
+
 ## [0.6.0] — 2026-08-16
 
 ### "Secure Shredding Engine V2 & Browser Cleanup Safety"

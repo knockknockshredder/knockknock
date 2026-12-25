@@ -934,3 +934,44 @@ fn on_a_disposable_volume_letter_for_a_share_is_refused_as_network() {
     assert_eq!(failure_of(&result, &letter.0), FailureReason::Network);
     assert!(folder.path().join("keep.txt").exists());
 }
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs FAT32 and exFAT volumes in KNOCKKNOCK_FAT_DIRS"]
+fn deletion_works_while_fat_volumes_are_mounted() {
+    crate::test_support::require_disposable();
+    let volumes = std::env::var("KNOCKKNOCK_FAT_DIRS").expect("KNOCKKNOCK_FAT_DIRS");
+
+    let temporary = tempfile::tempdir().expect("folder on the system drive");
+    let file = temporary.path().join("on-the-system-drive.txt");
+    std::fs::write(&file, b"delete me").expect("write fixture");
+    let result = run(ExecuteRootsRequest {
+        roots: vec![root_request("system", &file, TargetKind::File)],
+    });
+    assert!(result.roots[0].failures.is_empty(), "{result:?}");
+    assert!(!file.exists());
+
+    for volume in volumes.split(';').map(PathBuf::from) {
+        let file = volume.join("file.txt");
+        let folder = volume.join("folder");
+        let neighbour = volume.join("neighbour.txt");
+        std::fs::create_dir(&folder).expect("folder");
+        for path in [&file, &folder.join("inner.txt"), &neighbour] {
+            std::fs::write(path, b"content").expect("write fixture");
+        }
+
+        let result = run(ExecuteRootsRequest {
+            roots: vec![
+                root_request("file", &file, TargetKind::File),
+                root_request("folder", &folder, TargetKind::Directory),
+            ],
+        });
+
+        assert!(
+            result.roots.iter().all(|root| root.failures.is_empty()),
+            "{result:?}"
+        );
+        assert!(!file.exists() && !folder.exists(), "{}", volume.display());
+        assert_eq!(std::fs::read(&neighbour).expect("neighbour"), b"content");
+    }
+}

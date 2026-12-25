@@ -180,11 +180,12 @@ jobs:
           $env:KNOCKKNOCK_FAT_DIRS = 'K:\;L:\'
           $log = "$env:RUNNER_TEMP\fat.log"
           cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine `
-            --features disposable-tests --lib a_volume_without_streams `
-            -- --ignored --test-threads=1 --nocapture 2>&1 | Tee-Object $log
+            --features disposable-tests --lib `
+            -- a_volume_without_streams deletion_works_while_fat `
+            --ignored --test-threads=1 --nocapture 2>&1 | Tee-Object $log
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-          if (-not (Select-String -Path $log -Pattern '^test result: ok\. 1 passed' -Quiet)) {
-            throw 'the FAT test did not run'
+          if (-not (Select-String -Path $log -Pattern '^test result: ok\. 2 passed' -Quiet)) {
+            throw 'the FAT tests did not run'
           }
 
       - name: Run whole-volume tests on virtual disks (Windows)

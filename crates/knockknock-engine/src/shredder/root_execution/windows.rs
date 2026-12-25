@@ -929,6 +929,30 @@ pub(crate) fn query_identity(handle: RawHandle) -> Result<NodeIdentity, ShredErr
     // SAFETY: GetFileInformationByHandle returned success and initialized the
     // complete BY_HANDLE_FILE_INFORMATION structure.
     let information = unsafe { information.assume_init() };
+    let attributes = information.dwFileAttributes;
+    let kind = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        // Asked only of a reparse point: FAT32 has none and answers the query
+        // with an error.
+        if query_reparse_tag(handle)? == 0 {
+            return Err(ShredError::ValidationFailed(
+                "reparse node has no verifiable reparse tag".to_string(),
+            ));
+        }
+        NodeKind::Link
+    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
+        NodeKind::Directory
+    } else {
+        NodeKind::RegularFile
+    };
+    let id = ((information.nFileIndexHigh as u128) << 32) | information.nFileIndexLow as u128;
+    Ok(NodeIdentity::new(
+        id,
+        information.dwVolumeSerialNumber as u64,
+        kind,
+    ))
+}
+
+fn query_reparse_tag(handle: RawHandle) -> Result<u32, ShredError> {
     let mut tag = FILE_ATTRIBUTE_TAG_INFO {
         FileAttributes: 0,
         ReparseTag: 0,
@@ -948,25 +972,7 @@ pub(crate) fn query_identity(handle: RawHandle) -> Result<NodeIdentity, ShredErr
             std::io::Error::last_os_error(),
         ));
     }
-    let attributes = information.dwFileAttributes;
-    let kind = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        if tag.ReparseTag == 0 {
-            return Err(ShredError::ValidationFailed(
-                "reparse node has no verifiable reparse tag".to_string(),
-            ));
-        }
-        NodeKind::Link
-    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        NodeKind::Directory
-    } else {
-        NodeKind::RegularFile
-    };
-    let id = ((information.nFileIndexHigh as u128) << 32) | information.nFileIndexLow as u128;
-    Ok(NodeIdentity::new(
-        id,
-        information.dwVolumeSerialNumber as u64,
-        kind,
-    ))
+    Ok(tag.ReparseTag)
 }
 
 fn verify_entry_identity(
