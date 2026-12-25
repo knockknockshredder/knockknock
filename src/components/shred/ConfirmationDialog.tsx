@@ -1,5 +1,5 @@
 // src/components/shred/ConfirmationDialog.tsx
-import { useId, useState, type ReactNode } from "react";
+import { Fragment, useId, useState, type ReactNode } from "react";
 import {
   FAILURE_REASON_COPY,
   RECOVERABLE_REASON_COPY,
@@ -65,6 +65,8 @@ interface ConfirmationDialogProps {
   fileCount: number;
   folderCount: number;
   profileCount: number;
+  /** The ticked bin as it was listed for this confirmation. */
+  bin?: { name: string; count: number; skipped: string[] };
   reviewState: ConfirmationReviewState;
   /** Selected browsers whose running state the backend reports as unknown. */
   unknownSelectedBrowsers: string[];
@@ -79,6 +81,7 @@ export function ConfirmationDialog({
   fileCount,
   folderCount,
   profileCount,
+  bin,
   reviewState,
   unknownSelectedBrowsers,
   cleanupSelected,
@@ -111,20 +114,24 @@ export function ConfirmationDialog({
     </>
   ) : null;
 
-  const hasShredTargets = hasFiles || hasFolders;
-
-  let shredPhrase: ReactNode;
-  if (hasFiles && hasFolders) {
-    shredPhrase = (
+  const binPart =
+    bin && bin.count > 0 ? (
       <>
-        {filePart} and {folderPart}
+        the{" "}
+        <strong>
+          {bin.name} ({bin.count} item{bin.count !== 1 ? "s" : ""})
+        </strong>
       </>
-    );
-  } else if (hasFiles) {
-    shredPhrase = filePart;
-  } else {
-    shredPhrase = folderPart;
-  }
+    ) : null;
+
+  const shredParts = [filePart, folderPart, binPart].filter(Boolean);
+  const hasShredTargets = shredParts.length > 0;
+  const shredPhrase = shredParts.map((part, index) => (
+    <Fragment key={index}>
+      {index > 0 && (index === shredParts.length - 1 ? " and " : ", ")}
+      {part}
+    </Fragment>
+  ));
 
   let description: ReactNode;
 
@@ -179,6 +186,11 @@ export function ConfirmationDialog({
             Confirm Deletion
           </AlertDialogTitle>
           <AlertDialogDescription>{description}</AlertDialogDescription>
+          {bin?.skipped.map((line) => (
+            <p key={line} className="mt-2 font-mono text-xs text-foreground">
+              {line}
+            </p>
+          ))}
           {hasProfiles && (
             <p className="mt-2 font-mono text-xs text-muted-foreground">
               {BROWSER_CLOSE_COPY}

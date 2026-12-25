@@ -197,7 +197,13 @@ export interface DriveInfo {
   free_bytes: number;
 }
 
-export type TargetKind = "file" | "directory" | "link" | "unknown_legacy";
+export type TargetKind =
+  | "file"
+  | "directory"
+  | "link"
+  /** A link that is itself a bin item; only the backend sends it. */
+  | "bin_link"
+  | "unknown_legacy";
 
 export type TargetAvailability = "ready" | "missing" | "blocked";
 
@@ -385,4 +391,10 @@ export interface TrashBin {
 /** Mirrors backend `TrashReport` in `crates/knockknock-engine/src/trash/mod.rs`. */
 export interface TrashReport {
   bins: TrashBin[];
+}
+
+/** What was confirmed for deletion: ids only, never paths. */
+export interface BinSelection {
+  drive: string;
+  items: string[];
 }

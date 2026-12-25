@@ -6,6 +6,8 @@ interface ShredButtonProps {
   fileCount: number;
   folderCount: number;
   profileCount: number;
+  /** Set when the bin is ticked. */
+  bin?: string;
   isShredding: boolean;
   onClick: () => void;
   onCancel?: () => void;
@@ -16,6 +18,7 @@ export function ShredButton({
   fileCount,
   folderCount,
   profileCount,
+  bin,
   isShredding,
   onClick,
   onCancel,
@@ -24,8 +27,8 @@ export function ShredButton({
   const hasFiles = fileCount > 0;
   const hasFolders = folderCount > 0;
   const hasProfiles = profileCount > 0;
-  const disabled =
-    (!hasFiles && !hasFolders && !hasProfiles) || isShredding;
+  const hasTargets = hasFiles || hasFolders || bin !== undefined;
+  const disabled = (!hasTargets && !hasProfiles) || isShredding;
 
   if (isShredding) {
     return (
@@ -68,9 +71,13 @@ export function ShredButton({
     countParts.push(`${profileCount} profile${profileCount !== 1 ? "s" : ""}`);
   }
 
+  if (bin) {
+    countParts.push(bin);
+  }
+
   let label: string;
   if (countParts.length > 0) {
-    const action = hasFiles || hasFolders ? "Delete Selected" : "Clean Selected Browser Data";
+    const action = hasTargets ? "Delete Selected" : "Clean Selected Browser Data";
     label = `${action} (${countParts.join(" + ")})`;
   } else {
     label = "Nothing to shred";
@@ -91,7 +98,7 @@ export function ShredButton({
       >
         {label}
       </button>
-      {(hasFiles || hasFolders || hasProfiles) && !isShredding && (
+      {(hasTargets || hasProfiles) && !isShredding && (
         <p className="font-mono text-xs text-muted-foreground">
           KnockKnock has no Undo
         </p>

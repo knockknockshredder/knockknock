@@ -3,45 +3,37 @@ import { useEffect, useId, useState } from "react";
 import { invoke } from "@tauri-apps/api/core";
 import { CaretDown, CaretUp } from "@phosphor-icons/react";
 import { Checkbox } from "@/components/ui/checkbox";
-import { cn, formatBytes, isMacOS, isWindows } from "@/lib/utils";
-import type { TrashBin, TrashReason, TrashReport } from "@/types";
+import { binName, binReasonCopy } from "@/lib/trash-copy";
+import { cn, formatBytes } from "@/lib/utils";
+import type { TrashBin, TrashReport } from "@/types";
 
 interface TrashCheckboxProps {
-  onCheckedChange?: (checked: boolean) => void;
+  checked: boolean;
+  onCheckedChange: (checked: boolean) => void;
+  /** A run is going on: the box is locked, and the bin is read again after. */
+  busy?: boolean;
 }
 
 type LoadState = "loading" | "ready" | "error";
-
-function reasonCopy(reason: TrashReason, onMac: boolean): string {
-  switch (reason) {
-    case "permission_denied":
-      return onMac
-        ? "Access denied — allow Full Disk Access in System Settings"
-        : "Access denied";
-    case "link":
-      return "Location is a link";
-    case "not_a_directory":
-      return "Location is not a folder";
-    case "io":
-      return "Could not read location";
-  }
-}
 
 function contentsLabel(count: number, bytes: number): string {
   return `${count} item${count === 1 ? "" : "s"} · ${formatBytes(bytes)}`;
 }
 
-function driveLine(bin: TrashBin, onMac: boolean): string {
+function driveLine(bin: TrashBin): string {
   if (bin.error) {
-    return `Unreadable: ${reasonCopy(bin.error, onMac)}`;
+    return `Unreadable: ${binReasonCopy(bin.error)}`;
   }
   return bin.items.length === 0
     ? "Empty"
     : contentsLabel(bin.items.length, bin.bytes);
 }
 
-export function TrashCheckbox({ onCheckedChange }: TrashCheckboxProps) {
-  const [checked, setChecked] = useState(false);
+export function TrashCheckbox({
+  checked,
+  onCheckedChange,
+  busy = false,
+}: TrashCheckboxProps) {
   const [loadState, setLoadState] = useState<LoadState>("loading");
   const [report, setReport] = useState<TrashReport | null>(null);
   const [expanded, setExpanded] = useState(false);
@@ -49,24 +41,36 @@ export function TrashCheckbox({ onCheckedChange }: TrashCheckboxProps) {
   const summaryId = useId();
   const detailsId = useId();
 
-  const onMac = isMacOS();
-  const label = isWindows() ? "Recycle Bin" : "Trash";
+  const label = binName();
 
+  // The bin changes outside the app, so it is read again when the window gets
+  // the focus back and after a run.
   useEffect(() => {
+    if (busy) return;
+    let latest = 0;
     let cancelled = false;
-    invoke<TrashReport>("get_trash_report")
-      .then((result) => {
-        if (cancelled) return;
-        setReport(result);
-        setLoadState("ready");
-      })
-      .catch(() => {
-        if (!cancelled) setLoadState("error");
-      });
+    const load = () => {
+      const request = ++latest;
+      const isCurrent = () => !cancelled && request === latest;
+      invoke<TrashReport>("get_trash_report")
+        .then((result) => {
+          if (!isCurrent()) return;
+          setReport(result);
+          setLoadState("ready");
+        })
+        .catch(() => {
+          if (!isCurrent()) return;
+          setReport(null);
+          setLoadState("error");
+        });
+    };
+    load();
+    window.addEventListener("focus", load);
     return () => {
       cancelled = true;
+      window.removeEventListener("focus", load);
     };
-  }, []);
+  }, [busy]);
 
   const bins = report?.bins ?? [];
   // An unreadable bin lists no items, so it never counts towards these.
@@ -76,11 +80,10 @@ export function TrashCheckbox({ onCheckedChange }: TrashCheckboxProps) {
   const selectable = count > 0;
 
   useEffect(() => {
-    if (!selectable && checked) {
-      setChecked(false);
-      onCheckedChange?.(false);
+    if (loadState !== "loading" && !selectable && checked) {
+      onCheckedChange(false);
     }
-  }, [selectable, checked, onCheckedChange]);
+  }, [loadState, selectable, checked, onCheckedChange]);
 
   const skippedDrives = `${skipped.map((bin) => bin.drive).join(", ")} skipped`;
   let summary: string;
@@ -92,7 +95,7 @@ export function TrashCheckbox({ onCheckedChange }: TrashCheckboxProps) {
     summary = contentsLabel(count, bytes);
     if (skipped.length > 0) summary += ` · ${skippedDrives}`;
   } else if (skipped[0]?.error) {
-    summary = `${skippedDrives}: ${reasonCopy(skipped[0].error, onMac)}`;
+    summary = `${skippedDrives}: ${binReasonCopy(skipped[0].error)}`;
   } else {
     summary = "Empty";
   }
@@ -107,12 +110,8 @@ export function TrashCheckbox({ onCheckedChange }: TrashCheckboxProps) {
           aria-label={label}
           aria-describedby={summaryId}
           checked={selectable && checked}
-          disabled={!selectable}
-          onCheckedChange={(next) => {
-            const value = next === true;
-            setChecked(value);
-            onCheckedChange?.(value);
-          }}
+          disabled={!selectable || busy}
+          onCheckedChange={(next) => onCheckedChange(next === true)}
         />
         <label
           htmlFor={checkboxId}
@@ -158,7 +157,7 @@ export function TrashCheckbox({ onCheckedChange }: TrashCheckboxProps) {
             >
               <span className="break-all text-foreground">{bin.drive}</span>
               <span className="text-muted-foreground">
-                {driveLine(bin, onMac)}
+                {driveLine(bin)}
               </span>
             </li>
           ))}

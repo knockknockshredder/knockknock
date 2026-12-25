@@ -1,6 +1,7 @@
 // src/components/shred/TrashCheckbox.test.tsx
 import { render, screen, waitFor } from "@testing-library/react";
 import userEvent from "@testing-library/user-event";
+import { useState } from "react";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import { TrashCheckbox } from "./TrashCheckbox";
 import type { TrashBin, TrashReason, TrashReport } from "@/types";
@@ -61,6 +62,23 @@ function deferred<T>() {
   return { promise, resolve, reject };
 }
 
+function Harness({
+  onCheckedChange,
+}: {
+  onCheckedChange?: (checked: boolean) => void;
+}) {
+  const [checked, setChecked] = useState(false);
+  return (
+    <TrashCheckbox
+      checked={checked}
+      onCheckedChange={(value) => {
+        setChecked(value);
+        onCheckedChange?.(value);
+      }}
+    />
+  );
+}
+
 describe("TrashCheckbox", () => {
   beforeEach(() => {
     invokeMock.mockReset();
@@ -70,21 +88,21 @@ describe("TrashCheckbox", () => {
   it("labels the control Recycle Bin on Windows and Trash elsewhere", async () => {
     mockReport(itemsReport());
     setPlatform(WINDOWS_UA);
-    const first = render(<TrashCheckbox />);
+    const first = render(<Harness />);
     await waitFor(() =>
       expect(screen.getByRole("checkbox", { name: "Recycle Bin" })).toBeEnabled()
     );
     first.unmount();
 
     setPlatform(MAC_UA);
-    const second = render(<TrashCheckbox />);
+    const second = render(<Harness />);
     await waitFor(() =>
       expect(screen.getByRole("checkbox", { name: "Trash" })).toBeEnabled()
     );
     second.unmount();
 
     setPlatform(LINUX_UA);
-    render(<TrashCheckbox />);
+    render(<Harness />);
     await waitFor(() =>
       expect(screen.getByRole("checkbox", { name: "Trash" })).toBeEnabled()
     );
@@ -94,7 +112,7 @@ describe("TrashCheckbox", () => {
     mockReport(itemsReport());
     const onCheckedChange = vi.fn();
     const user = userEvent.setup();
-    const first = render(<TrashCheckbox onCheckedChange={onCheckedChange} />);
+    const first = render(<Harness onCheckedChange={onCheckedChange} />);
     const checkbox = await waitFor(() =>
       screen.getByRole("checkbox", { name: "Trash" })
     );
@@ -106,7 +124,7 @@ describe("TrashCheckbox", () => {
     expect(onCheckedChange).toHaveBeenCalledWith(true);
     first.unmount();
 
-    render(<TrashCheckbox />);
+    render(<Harness />);
     const remounted = await waitFor(() =>
       screen.getByRole("checkbox", { name: "Trash" })
     );
@@ -118,7 +136,7 @@ describe("TrashCheckbox", () => {
     mockReport(itemsReport());
     const onCheckedChange = vi.fn();
     const user = userEvent.setup();
-    render(<TrashCheckbox onCheckedChange={onCheckedChange} />);
+    render(<Harness onCheckedChange={onCheckedChange} />);
     const checkbox = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(checkbox).toBeEnabled());
 
@@ -134,7 +152,7 @@ describe("TrashCheckbox", () => {
       report([bin({ items: ["a", "b"], bytes: 2048 }), bin({ drive: "D:" })])
     );
     const user = userEvent.setup();
-    render(<TrashCheckbox />);
+    render(<Harness />);
 
     const summary = await screen.findByRole("button", {
       name: "2 items · 2.00 KiB",
@@ -159,7 +177,7 @@ describe("TrashCheckbox", () => {
     mockReport(report([bin()]));
     const onCheckedChange = vi.fn();
     const user = userEvent.setup();
-    render(<TrashCheckbox onCheckedChange={onCheckedChange} />);
+    render(<Harness onCheckedChange={onCheckedChange} />);
 
     const checkbox = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(checkbox).toHaveAttribute("aria-disabled", "true"));
@@ -177,7 +195,7 @@ describe("TrashCheckbox", () => {
     mockReport(unreadableReport("link"));
     const onCheckedChange = vi.fn();
     const user = userEvent.setup();
-    render(<TrashCheckbox onCheckedChange={onCheckedChange} />);
+    render(<Harness onCheckedChange={onCheckedChange} />);
 
     const checkbox = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(checkbox).toHaveAttribute("aria-disabled", "true"));
@@ -194,7 +212,7 @@ describe("TrashCheckbox", () => {
   it("tells macOS users that access is allowed in System Settings", async () => {
     setPlatform(MAC_UA);
     mockReport(unreadableReport("permission_denied"));
-    const first = render(<TrashCheckbox />);
+    const first = render(<Harness />);
     const checkbox = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(checkbox).toHaveAttribute("aria-disabled", "true"));
     expect(
@@ -206,7 +224,7 @@ describe("TrashCheckbox", () => {
 
     setPlatform(LINUX_UA);
     mockReport(unreadableReport("permission_denied"));
-    render(<TrashCheckbox />);
+    render(<Harness />);
     const second = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(second).toHaveAttribute("aria-disabled", "true"));
     expect(screen.getByText("C: skipped: Access denied")).toBeInTheDocument();
@@ -222,7 +240,7 @@ describe("TrashCheckbox", () => {
     ];
     for (const [reason, copy] of reasonCases) {
       mockReport(unreadableReport(reason));
-      const view = render(<TrashCheckbox />);
+      const view = render(<Harness />);
       await waitFor(() => expect(screen.getByText(`C: skipped: ${copy}`)).toBeInTheDocument());
       view.unmount();
     }
@@ -231,14 +249,14 @@ describe("TrashCheckbox", () => {
   it("disables the checkbox while loading and after a failed check", async () => {
     const pending = deferred<TrashReport>();
     invokeMock.mockImplementation(() => pending.promise);
-    const first = render(<TrashCheckbox />);
+    const first = render(<Harness />);
     const checkbox = screen.getByRole("checkbox", { name: "Trash" });
     expect(checkbox).toHaveAttribute("aria-disabled", "true");
     expect(screen.getByText("Checking...")).toBeInTheDocument();
     first.unmount();
 
     invokeMock.mockRejectedValue(new Error("backend failed"));
-    render(<TrashCheckbox />);
+    render(<Harness />);
     const failed = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(failed).toHaveAttribute("aria-disabled", "true"));
     expect(screen.getByText("Trash could not be checked")).toBeInTheDocument();
@@ -253,7 +271,7 @@ describe("TrashCheckbox", () => {
     );
     const onCheckedChange = vi.fn();
     const user = userEvent.setup();
-    render(<TrashCheckbox onCheckedChange={onCheckedChange} />);
+    render(<Harness onCheckedChange={onCheckedChange} />);
     const checkbox = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(checkbox).toBeEnabled());
 
@@ -269,7 +287,7 @@ describe("TrashCheckbox", () => {
 
   it("does not say Empty when an unreadable drive sits beside empty ones", async () => {
     mockReport(report([bin(), bin({ drive: "D:", error: "io" })]));
-    render(<TrashCheckbox />);
+    render(<Harness />);
 
     expect(
       await screen.findByText("D: skipped: Could not read location")
@@ -281,11 +299,22 @@ describe("TrashCheckbox", () => {
     expect(screen.queryByText("Empty")).not.toBeInTheDocument();
   });
 
+  it("reads the bin again when the window gets the focus back", async () => {
+    mockReport(report([bin()]));
+    render(<Harness />);
+    await screen.findByText("Empty");
+
+    mockReport(itemsReport(1, 5));
+    window.dispatchEvent(new Event("focus"));
+
+    expect(await screen.findByText("1 item · 5.00 B")).toBeInTheDocument();
+  });
+
   it("toggles when its label is clicked", async () => {
     mockReport(itemsReport(1, 5));
     const onCheckedChange = vi.fn();
     const user = userEvent.setup();
-    render(<TrashCheckbox onCheckedChange={onCheckedChange} />);
+    render(<Harness onCheckedChange={onCheckedChange} />);
     const checkbox = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(checkbox).toBeEnabled());
 
