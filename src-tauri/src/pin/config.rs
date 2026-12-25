@@ -1,17 +1,38 @@
 // src-tauri/src/pin/config.rs
 
+use knockknock_engine::erase::{self, FsSteps, ReplaceError};
 use serde::{Deserialize, Serialize};
 use std::fs;
+use std::io::Write;
 use std::path::{Path, PathBuf};
 
-/// Atomic file write: write to `<path>.tmp`, then rename.
-/// Prevents partial writes from corrupting sensitive config.
+/// Atomic file write: write to `<path>.tmp`, sync it, rename it over `path`
+/// and sync the rename, so that a power cut leaves the old or the new content.
+/// The replaced content is overwritten, best effort.
 fn atomic_write(path: &Path, content: &str) -> Result<(), String> {
     let tmp = path.with_extension("tmp");
-    fs::write(&tmp, content).map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
-    fs::rename(&tmp, path).map_err(|e| format!("Failed to rename {}: {}", path.display(), e))?;
-    set_owner_only(path)?;
-    Ok(())
+    fs::File::create(&tmp)
+        .and_then(|mut file| {
+            file.write_all(content.as_bytes())?;
+            file.sync_all()
+        })
+        .map_err(|e| format!("Failed to write {}: {}", tmp.display(), e))?;
+    set_owner_only(&tmp)?;
+    match erase::replace_file(path, &FsSteps, || fs::rename(&tmp, path)) {
+        Ok(overwritten) => {
+            if !overwritten {
+                eprintln!(
+                    "[KnockKnock] the previous content of {} could not be overwritten",
+                    path.display()
+                );
+            }
+            Ok(())
+        }
+        Err(ReplaceError::Replace(e)) => Err(format!("Failed to rename {}: {}", path.display(), e)),
+        Err(ReplaceError::NotDurable(e)) => {
+            Err(format!("Failed to sync {}: {}", path.display(), e))
+        }
+    }
 }
 
 // --- Permission helpers ---
