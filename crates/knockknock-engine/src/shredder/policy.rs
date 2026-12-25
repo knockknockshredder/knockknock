@@ -24,7 +24,6 @@ const SYSTEM_PATHS: &[&str] = &[
 const SYSTEM_PATHS: &[&str] = &[
     // macOS
     "/System",
-    "/System/Library",
     "/Applications",
     "/Library",
     // Linux
@@ -106,6 +105,8 @@ pub enum TargetDecision {
 /// A mounted filesystem, as the Linux mount table lists it.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub(crate) struct Mount {
+    #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
+    id: u64,
     /// `major:minor` of the filesystem.
     device: String,
     /// The directory of the filesystem that is visible at `point`.
@@ -114,6 +115,10 @@ pub(crate) struct Mount {
     #[cfg_attr(not(target_os = "linux"), allow(dead_code))]
     filesystem: String,
 }
+
+/// Every mount point with whether it is a network filesystem and, on Linux,
+/// the mount table they come from.
+pub(crate) type Mounts = (Vec<(PathBuf, bool)>, Vec<Mount>);
 
 /// A device or volume with a file number on it.
 pub(crate) type Identity = (u64, u128);
@@ -429,34 +434,11 @@ impl ProtectedLocations {
         })
     }
 
-    /// One item about to be deleted or entered: the identity and the reported
-    /// path of its open handle. `fold_case` marks a volume without stable
-    /// identifiers. Returns the place inside it.
-    #[cfg(test)]
-    pub(crate) fn check_item(
-        &self,
-        place: Place,
-        identity: Identity,
-        reported: &Path,
-        fold_case: bool,
-        protect_system_files: bool,
-    ) -> Result<Place, FailureReason> {
-        self.check_item_with(
-            place,
-            identity,
-            reported,
-            fold_case,
-            protect_system_files,
-            Role::Root {
-                mount_crossing: false,
-            },
-        )
-        .map(|(place, _)| place)
-    }
-
-    /// A selected root. `mount_crossing` marks a target on another volume
-    /// than its containing directory. Ok says whether the root itself must
-    /// stay: a mount root the setting allows keeps its entry while its
+    /// A selected root, by the identity and the reported path of its open
+    /// handle. `fold_case` marks a volume without stable identifiers and
+    /// `mount_crossing` a target on another volume than its containing
+    /// directory. Ok holds the place inside it and whether the root itself
+    /// must stay: a mount root the setting allows keeps its entry while its
     /// contents are deleted.
     pub(crate) fn check_root(
         &self,
@@ -541,35 +523,33 @@ impl ProtectedLocations {
     }
 
     /// Add the identities and the mount table to a list of locations.
+    #[cfg(test)]
     pub(crate) fn recorded(self) -> Result<Self, ShredError> {
-        let network: Vec<PathBuf> = mount_points()
-            .map_err(detection_error)?
+        let mounts = mounts().map_err(detection_error)?;
+        self.recorded_on(mounts)
+    }
+
+    fn recorded_on(self, (points, table): Mounts) -> Result<Self, ShredError> {
+        let network: Vec<PathBuf> = points
             .into_iter()
             .filter_map(|(path, network)| network.then_some(path))
             .collect();
-        self.record(
-            mount_table().map_err(detection_error)?,
-            &network,
-            &identity_of,
-        )
-        .map_err(detection_error)
+        self.record(table, &network, &identity_of)
+            .map_err(detection_error)
     }
 
     /// The protected locations of this computer.
     pub fn detect() -> Result<Self, ShredError> {
         let home = account_home().map_err(detection_error)?;
+        let mounts = mounts().map_err(detection_error)?;
         Self::from_paths(
-            system_paths(&home).map_err(detection_error)?,
+            system_paths(&home, &mounts.0).map_err(detection_error)?,
             Some(home),
             app_locations().map_err(detection_error)?,
-            mount_points()
-                .map_err(detection_error)?
-                .into_iter()
-                .map(|(path, _)| path)
-                .collect(),
+            mounts.0.iter().map(|(path, _)| path.clone()).collect(),
         )
         .map_err(detection_error)?
-        .recorded()
+        .recorded_on(mounts)
     }
 
     /// The protected locations from the names the system reports. Each
@@ -756,19 +736,19 @@ fn app_locations() -> io::Result<Vec<PathBuf>> {
 }
 
 #[cfg(all(unix, not(any(target_os = "linux", target_os = "macos"))))]
-fn system_paths(_home: &Path) -> io::Result<Vec<PathBuf>> {
+fn system_paths(_home: &Path, _points: &[(PathBuf, bool)]) -> io::Result<Vec<PathBuf>> {
     Ok(SYSTEM_PATHS.iter().map(PathBuf::from).collect())
 }
 
 #[cfg(target_os = "linux")]
-fn system_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
+fn system_paths(home: &Path, _points: &[(PathBuf, bool)]) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
     paths.extend(linux_system_paths(account_database_homes()?, home));
     Ok(paths)
 }
 
 #[cfg(target_os = "macos")]
-fn system_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
+fn system_paths(home: &Path, _points: &[(PathBuf, bool)]) -> io::Result<Vec<PathBuf>> {
     let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
     paths.extend(macos_system_paths(Path::new("/Users"), home)?);
     Ok(paths)
@@ -863,7 +843,7 @@ const ROOT_SYSTEM_NAMES: &[&str] = &[
 ];
 
 #[cfg(windows)]
-fn system_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
+fn system_paths(home: &Path, points: &[(PathBuf, bool)]) -> io::Result<Vec<PathBuf>> {
     use windows::Win32::UI::Shell::{
         FOLDERID_ProgramData, FOLDERID_ProgramFiles, FOLDERID_ProgramFilesX86, FOLDERID_Public,
         FOLDERID_UserProfiles, FOLDERID_Windows,
@@ -884,7 +864,7 @@ fn system_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
     let profiles = known_folder(&FOLDERID_UserProfiles)?;
     let public = known_folder(&FOLDERID_Public)?;
     paths.extend(account_folders(&profiles, home, &public)?);
-    for drive in local_drive_roots()? {
+    for drive in local_drive_roots(points) {
         for name in ROOT_SYSTEM_NAMES {
             paths.push(drive.join(name));
         }
@@ -894,14 +874,14 @@ fn system_paths(home: &Path) -> io::Result<Vec<PathBuf>> {
 
 /// Drive-letter roots of the drives attached to this computer.
 #[cfg(windows)]
-fn local_drive_roots() -> io::Result<Vec<PathBuf>> {
+fn local_drive_roots(points: &[(PathBuf, bool)]) -> Vec<PathBuf> {
     use std::os::windows::ffi::OsStrExt;
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
     use windows_sys::Win32::System::WindowsProgramming::{
         DRIVE_FIXED, DRIVE_RAMDISK, DRIVE_REMOVABLE,
     };
     let mut roots = Vec::new();
-    for (point, _) in mount_points()? {
+    for (point, _) in points {
         if point.parent().is_some() {
             continue;
         }
@@ -909,10 +889,10 @@ fn local_drive_roots() -> io::Result<Vec<PathBuf>> {
         // SAFETY: `wide` is NUL-terminated and the call only reads the string.
         let kind = unsafe { GetDriveTypeW(wide.as_ptr()) };
         if matches!(kind, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK) {
-            roots.push(point);
+            roots.push(point.clone());
         }
     }
-    Ok(roots)
+    roots
 }
 
 /// Folders directly under `root` that belong to other accounts: this
@@ -1143,44 +1123,39 @@ fn identity_from_parent(path: &Path) -> io::Result<Identity> {
     ))
 }
 
-/// Every mount point, and whether it is a network filesystem.
 #[cfg(target_os = "linux")]
-fn mount_points() -> io::Result<Vec<(PathBuf, bool)>> {
-    mount_points_from(&std::fs::read("/proc/self/mountinfo")?)
-        .ok_or_else(|| io::Error::other("unreadable mount table"))
+pub(crate) fn mounts() -> io::Result<Mounts> {
+    let table = parse_mountinfo(&std::fs::read("/proc/self/mountinfo")?)
+        .ok_or_else(|| io::Error::other("unreadable mount table"))?;
+    Ok((mount_points_of(&table), table))
 }
 
-/// Every mount point in a `/proc/self/mountinfo` table and whether it is a
-/// network filesystem.
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn mounts() -> io::Result<Mounts> {
+    Ok((mount_points()?, Vec::new()))
+}
+
 #[cfg(all(unix, any(target_os = "linux", test)))]
-fn mount_points_from(table: &[u8]) -> Option<Vec<(PathBuf, bool)>> {
-    Some(
-        parse_mountinfo(table)?
-            .into_iter()
-            .map(|mount| {
-                let network = is_network_filesystem(&mount.filesystem);
-                (mount.point, network)
-            })
-            .collect(),
-    )
+fn mount_points_of(table: &[Mount]) -> Vec<(PathBuf, bool)> {
+    table
+        .iter()
+        .map(|mount| {
+            (
+                mount.point.clone(),
+                is_network_filesystem(&mount.filesystem),
+            )
+        })
+        .collect()
 }
 
 /// The filesystem type of the mount with this ID in a `/proc/self/mountinfo`
 /// table.
 #[cfg(all(unix, any(target_os = "linux", test)))]
 pub(crate) fn filesystem_of_mount(table: &[u8], mount_id: u64) -> Option<String> {
-    let text = std::str::from_utf8(table).ok()?;
-    for line in text.lines() {
-        let fields: Vec<&str> = line.split_ascii_whitespace().collect();
-        if fields.first().and_then(|field| field.parse::<u64>().ok()) != Some(mount_id) {
-            continue;
-        }
-        // Mount ID, parent ID, device, root, mount point, options, optional
-        // fields, "-", filesystem type.
-        let separator = fields.iter().skip(6).position(|&field| field == "-")? + 6;
-        return fields.get(separator + 1).map(|kind| (*kind).to_string());
-    }
-    None
+    parse_mountinfo(table)?
+        .into_iter()
+        .find(|mount| mount.id == mount_id)
+        .map(|mount| mount.filesystem)
 }
 
 /// Whether a mounted filesystem type is reached over the network. FUSE on a
@@ -1205,19 +1180,9 @@ pub(crate) fn is_network_filesystem(kind: &str) -> bool {
     ) || (kind.starts_with("fuse") && kind != "fuseblk")
 }
 
-#[cfg(target_os = "linux")]
-fn mount_table() -> io::Result<Vec<Mount>> {
-    let table = std::fs::read("/proc/self/mountinfo")?;
-    parse_mountinfo(&table).ok_or_else(|| io::Error::other("unreadable mount table"))
-}
-
-#[cfg(not(target_os = "linux"))]
-fn mount_table() -> io::Result<Vec<Mount>> {
-    Ok(Vec::new())
-}
-
-/// The format of `proc_pid_mountinfo(5)`: the device is the third field, the
-/// root the fourth, the mount point the fifth, and the filesystem follows `-`.
+/// The format of `proc_pid_mountinfo(5)`: the mount ID is the first field, the
+/// device the third, the root the fourth, the mount point the fifth, and the
+/// filesystem follows `-`.
 #[cfg(all(unix, any(target_os = "linux", test)))]
 fn parse_mountinfo(table: &[u8]) -> Option<Vec<Mount>> {
     use std::os::unix::ffi::OsStringExt;
@@ -1247,6 +1212,7 @@ fn parse_mountinfo(table: &[u8]) -> Option<Vec<Mount>> {
             let fields: Vec<&[u8]> = line.split(|&byte| byte == b' ').collect();
             let separator = fields.iter().position(|&field| field == b"-")?;
             Some(Mount {
+                id: text(fields.first()?)?.parse().ok()?,
                 device: text(fields.get(2)?)?,
                 root: path(fields.get(3)?)?,
                 point: path(fields.get(4)?)?,
@@ -1506,7 +1472,7 @@ mod tests {
         let windows =
             known_folder(&windows::Win32::UI::Shell::FOLDERID_Windows).expect("Windows folder");
         let system_drive = windows.parent().expect("system drive").to_path_buf();
-        let drives = local_drive_roots().expect("local drives");
+        let drives = local_drive_roots(&mount_points().expect("mount points"));
         assert!(!drives.is_empty(), "the system drive is a local drive");
         for drive in &drives {
             for name in [
@@ -1723,6 +1689,19 @@ mod tests {
         .expect("record fake locations")
     }
 
+    /// A selected root on the volume of its parent.
+    fn check_item(
+        at: &ProtectedLocations,
+        place: Place,
+        identity: Identity,
+        reported: &Path,
+        fold_case: bool,
+        protect: bool,
+    ) -> Result<Place, FailureReason> {
+        at.check_root(place, identity, reported, fold_case, protect, false)
+            .map(|(place, _)| place)
+    }
+
     /// Check an item whose reported path is harmless, so that only identities
     /// can refuse it.
     fn item(
@@ -1733,7 +1712,8 @@ mod tests {
     ) -> Result<Place, FailureReason> {
         let ancestors: Vec<Identity> = ancestors.iter().map(|&number| (1, number)).collect();
         let place = at.enter(&ancestors)?;
-        at.check_item(
+        check_item(
+            at,
             place,
             (1, number),
             Path::new("/tmp/another-name"),
@@ -1798,14 +1778,10 @@ mod tests {
     fn a_child_inherits_where_its_folder_is() {
         let at = recorded();
         let home = at.enter(&[(1, 1), (1, 2), (1, 3), (1, 4)]).unwrap();
-        let folder = at
-            .check_item(home, (1, 90), Path::new("/tmp/f"), false, true)
-            .unwrap();
-        assert!(at
-            .check_item(folder, (1, 91), Path::new("/tmp/f/x"), false, true)
-            .is_ok());
+        let folder = check_item(&at, home, (1, 90), Path::new("/tmp/f"), false, true).unwrap();
+        assert!(check_item(&at, folder, (1, 91), Path::new("/tmp/f/x"), false, true).is_ok());
         assert_eq!(
-            at.check_item(folder, (1, 5), Path::new("/tmp/f/usr"), false, true),
+            check_item(&at, folder, (1, 5), Path::new("/tmp/f/usr"), false, true),
             Err(FailureReason::ProtectedSystem)
         );
     }
@@ -1820,7 +1796,7 @@ mod tests {
             ("/srv/apps/KnockKnock-data/x", FailureReason::AppFolder),
         ] {
             assert_eq!(
-                at.check_item(ancestors, (1, 90), Path::new(path), false, true),
+                check_item(&at, ancestors, (1, 90), Path::new(path), false, true),
                 Err(expected),
                 "{path}"
             );
@@ -1860,7 +1836,8 @@ mod tests {
         }
         // The link's own path matches by text even when its identity differs.
         assert_eq!(
-            at.check_item(
+            check_item(
+                &at,
                 Place::default(),
                 (7, 90),
                 Path::new("/users/u"),
@@ -1876,7 +1853,7 @@ mod tests {
         let at = recorded();
         let start = Place::default();
         assert_eq!(
-            at.check_item(start, (7, 90), Path::new("/SRV/APPS/KK"), true, true),
+            check_item(&at, start, (7, 90), Path::new("/SRV/APPS/KK"), true, true),
             Err(FailureReason::AppFolder)
         );
     }
@@ -1995,6 +1972,7 @@ mod tests {
 
     fn mount(device: &str, root: &str, point: &str) -> Mount {
         Mount {
+            id: 0,
             device: device.to_string(),
             root: PathBuf::from(root),
             point: PathBuf::from(point),
@@ -2053,7 +2031,8 @@ mod tests {
         }
         // The same on the path the system reports for a handle.
         assert_eq!(
-            at.check_item(
+            check_item(
+                &at,
                 Place::default(),
                 (1, 1),
                 Path::new("/home/u/share/doc"),
@@ -2293,7 +2272,7 @@ mod tests {
 37 35 98:1 / /mnt/ssh rw - fuse.sshfs sshfs rw\n\
 38 35 0:45 / /mnt/nfs rw - nfs4 server:/ rw\n\
 39 35 98:2 / /mnt/disk rw - ext4 /dev/sdc rw\n";
-        let points = mount_points_from(table).expect("mount table");
+        let points = mount_points_of(&parse_mountinfo(table).expect("mount table"));
         for (point, network) in [
             ("/mnt/ntfs", false),
             ("/mnt/ssh", true),
@@ -2358,6 +2337,7 @@ mod tests {
         assert_eq!(
             parse_mountinfo(table),
             Some(vec![Mount {
+                id: 36,
                 device: "98:0".to_string(),
                 root: PathBuf::from("/sub dir"),
                 point: PathBuf::from("/mnt/a\tb\\c"),
@@ -2502,41 +2482,54 @@ mod tests {
             .enter(&[(1, 1), (1, 2), (1, 3), (1, 4), (1, 5)])
             .expect("enter the disk");
         assert!(!usb.in_system);
-        assert!(at
-            .check_item(
-                usb,
-                (1, 6),
-                Path::new("/run/media/u/usb/movie"),
-                false,
-                true
-            )
-            .is_ok());
+        assert!(check_item(
+            &at,
+            usb,
+            (1, 6),
+            Path::new("/run/media/u/usb/movie"),
+            false,
+            true
+        )
+        .is_ok());
         let volumes = at.enter(&[(1, 1), (1, 8), (1, 9)]).expect("enter the disk");
         assert!(!volumes.in_system);
-        assert!(at
-            .check_item(
-                volumes,
-                (1, 10),
-                Path::new("/Volumes/USB/movie"),
-                false,
-                true
-            )
-            .is_ok());
+        assert!(check_item(
+            &at,
+            volumes,
+            (1, 10),
+            Path::new("/Volumes/USB/movie"),
+            false,
+            true
+        )
+        .is_ok());
         let run = at.enter(&[(1, 1), (1, 2)]).expect("enter /run");
         assert!(run.in_system);
         assert_eq!(
-            at.check_item(run, (1, 7), Path::new("/run/systemd"), false, true),
+            check_item(&at, run, (1, 7), Path::new("/run/systemd"), false, true),
             Err(FailureReason::ProtectedSystem)
         );
         let parent = at
             .enter(&[(1, 1), (1, 2), (1, 3), (1, 4)])
             .expect("parent of the disk");
         assert_eq!(
-            at.check_item(parent, (1, 5), Path::new("/run/media/u/usb"), false, true),
+            check_item(
+                &at,
+                parent,
+                (1, 5),
+                Path::new("/run/media/u/usb"),
+                false,
+                true
+            ),
             Err(FailureReason::ProtectedMountRoot)
         );
-        assert!(at
-            .check_item(parent, (1, 5), Path::new("/run/media/u/usb"), false, false)
-            .is_ok());
+        assert!(check_item(
+            &at,
+            parent,
+            (1, 5),
+            Path::new("/run/media/u/usb"),
+            false,
+            false
+        )
+        .is_ok());
     }
 }
