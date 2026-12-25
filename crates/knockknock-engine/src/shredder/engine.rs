@@ -163,7 +163,8 @@ pub(crate) fn pass_plan(method: DeletionMethod) -> Vec<PatternType> {
 ///   cursor 0 with no completed pass → `Err`; anything else → `Ok(Partial)`.
 /// - `Ok(Partial)` with the issue preserved in `issues`: at least one byte
 ///   was written — the caller MUST run best-effort cleanup.
-/// - `Ok(Completed)` — every pass ran; `write_check` is `Passed`, `NotRun`
+/// - `Ok(Completed)` — every pass ran; `write_check` is `Passed`,
+///   `PassedCached`, `NotRun`
 ///   (Off or zero-length), or `Failed` (a `WriteCheckFailed` issue is
 ///   pushed; removal still continues).
 ///
@@ -367,6 +368,7 @@ mod tests {
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::progress::NoopProgressReporter;
     use crate::shredder::types::DeletionMethod;
+    #[cfg(feature = "disposable-tests")]
     use crate::shredder::types::ShredResult;
     #[cfg(feature = "disposable-tests")]
     use crate::shredder::types::{DeletionPolicy, WriteCheck};
@@ -382,6 +384,14 @@ mod tests {
     use std::sync::Mutex;
     #[cfg(feature = "disposable-tests")]
     use tempfile::NamedTempFile;
+
+    /// macOS offers no read that bypasses the cache.
+    #[cfg(feature = "disposable-tests")]
+    const PASSED: WriteCheckOutcome = if cfg!(target_os = "macos") {
+        WriteCheckOutcome::PassedCached
+    } else {
+        WriteCheckOutcome::Passed
+    };
 
     #[cfg(feature = "disposable-tests")]
     const KIB: u64 = 1024;
@@ -508,7 +518,7 @@ mod tests {
         assert_eq!(outcome.state, OverwriteState::Completed);
         assert_eq!(outcome.passes_completed, 1);
         assert_eq!(outcome.bytes_written, 256 * KIB);
-        assert_eq!(outcome.write_check, WriteCheckOutcome::Passed);
+        assert_eq!(outcome.write_check, PASSED);
         assert!(outcome.issues.is_empty());
 
         assert_eq!(read_all(&file), expected_stream(&seed, 256 * KIB as usize));
@@ -539,7 +549,7 @@ mod tests {
 
         assert_eq!(outcome.state, OverwriteState::Completed);
         assert_eq!(outcome.passes_completed, 1);
-        assert_eq!(outcome.write_check, WriteCheckOutcome::Passed);
+        assert_eq!(outcome.write_check, PASSED);
         assert!(outcome.issues.is_empty());
         assert_eq!(read_all(&file), expected_stream(&seed, 6188));
     }
@@ -571,7 +581,7 @@ mod tests {
         assert_eq!(outcome.state, OverwriteState::Completed);
         assert_eq!(outcome.passes_completed, 3);
         assert_eq!(outcome.bytes_written, 3 * 256 * KIB);
-        assert_eq!(outcome.write_check, WriteCheckOutcome::Passed);
+        assert_eq!(outcome.write_check, PASSED);
         assert!(outcome.issues.is_empty());
 
         // The final content must equal the pass-3 (seeded random) stream.
@@ -790,7 +800,7 @@ mod tests {
 
         assert_eq!(outcome.state, OverwriteState::Completed);
         assert_eq!(outcome.passes_completed, 3);
-        assert_eq!(outcome.write_check, WriteCheckOutcome::Passed);
+        assert_eq!(outcome.write_check, PASSED);
         assert!(outcome.issues.is_empty());
         assert!(
             crate::shredder::cancel::get_global_token()
