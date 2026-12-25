@@ -28,52 +28,20 @@ function setPlatform(ua: string) {
 }
 
 function bin(overrides: Partial<TrashBin> = {}): TrashBin {
-  return {
-    id: "windows:C:",
-    drive: "C:",
-    location: "C:\\$Recycle.Bin\\S-1-5-21-own",
-    state: "readable",
-    reason: null,
-    items: [],
-    bytes: 0,
-    ...overrides,
-  };
+  return { drive: "C:", error: null, items: [], bytes: 0, ...overrides };
 }
 
-function report(
-  bins: TrashBin[],
-  totals: { items: number; bytes: number } = { items: 0, bytes: 0 }
-): TrashReport {
-  return { bins, totals };
+function report(bins: TrashBin[]): TrashReport {
+  return { bins };
 }
 
 function itemsReport(count = 3, bytes = 2048): TrashReport {
-  return report(
-    [
-      bin({
-        items: Array.from({ length: count }, (_, index) => ({
-          id: `item-${index}`,
-          content_path: `C:\\$Recycle.Bin\\S-1-5-21-own\\$R${index}`,
-          info_path: null,
-          original_path: null,
-          size: 1,
-        })),
-        bytes,
-      }),
-    ],
-    { items: count, bytes }
-  );
+  const items = Array.from({ length: count }, (_, index) => `item-${index}`);
+  return report([bin({ items, bytes })]);
 }
 
-function unreadableReport(reason: TrashReason): TrashReport {
-  return report([
-    bin({
-      state: "unreadable",
-      reason,
-      items: [],
-      bytes: 0,
-    }),
-  ]);
+function unreadableReport(error: TrashReason): TrashReport {
+  return report([bin({ error })]);
 }
 
 function mockReport(result: TrashReport) {
@@ -163,39 +131,7 @@ describe("TrashCheckbox", () => {
 
   it("shows the item count and size in one line and expands drives on click", async () => {
     mockReport(
-      report(
-        [
-          bin({
-            id: "windows:C:",
-            drive: "C:",
-            items: [
-              {
-                id: "a",
-                content_path: "C:\\$Recycle.Bin\\S-1-5-21-own\\$Ra",
-                info_path: null,
-                original_path: null,
-                size: 1,
-              },
-              {
-                id: "b",
-                content_path: "C:\\$Recycle.Bin\\S-1-5-21-own\\$Rb",
-                info_path: null,
-                original_path: null,
-                size: 1,
-              },
-            ],
-            bytes: 2048,
-          }),
-          bin({
-            id: "windows:D:",
-            drive: "D:",
-            location: "D:\\$Recycle.Bin\\S-1-5-21-own",
-            items: [],
-            bytes: 0,
-          }),
-        ],
-        { items: 2, bytes: 2048 }
-      )
+      report([bin({ items: ["a", "b"], bytes: 2048 }), bin({ drive: "D:" })])
     );
     const user = userEvent.setup();
     render(<TrashCheckbox />);
@@ -245,11 +181,11 @@ describe("TrashCheckbox", () => {
 
     const checkbox = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(checkbox).toHaveAttribute("aria-disabled", "true"));
-    expect(screen.getByText("Location is a link")).toBeInTheDocument();
+    expect(screen.getByText("C: skipped: Location is a link")).toBeInTheDocument();
     await user.click(checkbox);
     expect(onCheckedChange).not.toHaveBeenCalled();
 
-    await user.click(screen.getByRole("button", { name: "Location is a link" }));
+    await user.click(screen.getByRole("button", { name: "C: skipped: Location is a link" }));
     expect(screen.getByRole("list", { name: "Trash by drive" })).toHaveTextContent(
       "Unreadable: Location is a link"
     );
@@ -263,7 +199,7 @@ describe("TrashCheckbox", () => {
     await waitFor(() => expect(checkbox).toHaveAttribute("aria-disabled", "true"));
     expect(
       screen.getByText(
-        "Access denied — allow Full Disk Access in System Settings"
+        "C: skipped: Access denied — allow Full Disk Access in System Settings"
       )
     ).toBeInTheDocument();
     first.unmount();
@@ -273,7 +209,7 @@ describe("TrashCheckbox", () => {
     render(<TrashCheckbox />);
     const second = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(second).toHaveAttribute("aria-disabled", "true"));
-    expect(screen.getByText("Access denied")).toBeInTheDocument();
+    expect(screen.getByText("C: skipped: Access denied")).toBeInTheDocument();
     expect(
       screen.queryByText(/System Settings/)
     ).not.toBeInTheDocument();
@@ -282,13 +218,12 @@ describe("TrashCheckbox", () => {
   it("shows the remaining unreadable reason codes as text", async () => {
     const reasonCases: Array<[TrashReason, string]> = [
       ["not_a_directory", "Location is not a folder"],
-      ["unsafe_trash", "Unsafe Trash permissions"],
       ["io", "Could not read location"],
     ];
     for (const [reason, copy] of reasonCases) {
       mockReport(unreadableReport(reason));
       const view = render(<TrashCheckbox />);
-      await waitFor(() => expect(screen.getByText(copy)).toBeInTheDocument());
+      await waitFor(() => expect(screen.getByText(`C: skipped: ${copy}`)).toBeInTheDocument());
       view.unmount();
     }
   });
@@ -307,6 +242,43 @@ describe("TrashCheckbox", () => {
     const failed = screen.getByRole("checkbox", { name: "Trash" });
     await waitFor(() => expect(failed).toHaveAttribute("aria-disabled", "true"));
     expect(screen.getByText("Trash could not be checked")).toBeInTheDocument();
+  });
+
+  it("keeps readable drives selectable and names the skipped one", async () => {
+    mockReport(
+      report([
+        bin({ items: ["a"], bytes: 5 }),
+        bin({ drive: "D:", error: "permission_denied" }),
+      ])
+    );
+    const onCheckedChange = vi.fn();
+    const user = userEvent.setup();
+    render(<TrashCheckbox onCheckedChange={onCheckedChange} />);
+    const checkbox = screen.getByRole("checkbox", { name: "Trash" });
+    await waitFor(() => expect(checkbox).toBeEnabled());
+
+    await user.click(checkbox);
+    expect(onCheckedChange).toHaveBeenCalledWith(true);
+    await user.click(
+      screen.getByRole("button", { name: "1 item · 5.00 B · D: skipped" })
+    );
+    expect(screen.getByRole("list", { name: "Trash by drive" })).toHaveTextContent(
+      "Unreadable: Access denied"
+    );
+  });
+
+  it("does not say Empty when an unreadable drive sits beside empty ones", async () => {
+    mockReport(report([bin(), bin({ drive: "D:", error: "io" })]));
+    render(<TrashCheckbox />);
+
+    expect(
+      await screen.findByText("D: skipped: Could not read location")
+    ).toBeInTheDocument();
+    expect(screen.getByRole("checkbox", { name: "Trash" })).toHaveAttribute(
+      "aria-disabled",
+      "true"
+    );
+    expect(screen.queryByText("Empty")).not.toBeInTheDocument();
   });
 
   it("toggles when its label is clicked", async () => {
