@@ -523,12 +523,19 @@ mod platform {
     /// synthetic kernel bus whose copies live elsewhere. `virtual` covers
     /// network block devices such as nbd, drbd and zvol; Ceph RBD devices are
     /// bus devices under `/sys/devices/rbd`; an iSCSI disk, from software or an
-    /// adapter, sits under its `session<digits>` device.
+    /// adapter, sits under its `session<digits>` device; a Fibre Channel or
+    /// FCoE disk under its `rport-` device; a USB over network disk under the
+    /// `vhci_hcd` controller.
     fn synthetic_bus(device: &Path) -> bool {
         device
             .components()
             .filter_map(|part| part.as_os_str().to_str())
-            .any(|part| matches!(part, "virtual" | "rbd") || iscsi_session(part))
+            .any(|part| {
+                matches!(part, "virtual" | "rbd")
+                    || part.starts_with("rport-")
+                    || part.starts_with("vhci_hcd")
+                    || iscsi_session(part)
+            })
     }
 
     fn iscsi_session(part: &str) -> bool {

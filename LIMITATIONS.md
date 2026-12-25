@@ -239,11 +239,13 @@ Unknown or unusual storage drivers may not always classify cleanly as ordinary l
 
 Virtual disks and disk images (such as VHD/VHDX files or VM disk files), storage pools, RAID systems, encrypted containers, filesystem overlays, and other layered storage systems may hide the behavior of the underlying physical media. A file inside a virtual disk is not a direct overwrite of the host drive.
 
-Virtual disks (VHD/VHDX and virtual machine disks) can report that data was overwritten in place while the host that stores them keeps older copies. KnockKnock cannot see through them.
+Virtual disks (VHD/VHDX, virtio, Xen and other virtual machine disks) can report that data was overwritten in place while the host that stores them may keep older copies. KnockKnock cannot see through them.
 
-On Windows, only drives on a locally attached bus count as overwritten in place; iSCSI, Fibre Channel, Storage Spaces and unknown buses do not. A RAID bus is accepted although the controller's own layout cannot be seen. A network-backed disk that a driver reports as SCSI, SAS or RAID is not recognized.
+On Windows, only drives on a locally attached bus count as overwritten in place; iSCSI, Fibre Channel, Storage Spaces and unknown buses do not. Hardware RAID behind a Windows RAID bus cannot be seen, so that bus is accepted. A network-backed disk that a driver reports as SCSI, SAS or RAID is not recognized.
 
-On Linux, iSCSI disks and network block devices that the kernel lists as virtual devices do not count as overwritten in place. Fibre Channel, FCoE, InfiniBand SRP and USB/IP disks are not recognized and can be reported as overwritten.
+On Linux, iSCSI, Fibre Channel, FCoE and USB/IP disks and network block devices that the kernel lists as virtual devices do not count as overwritten in place. InfiniBand SRP disks are not recognized and can be reported as overwritten.
+
+On Linux, NVMe drives that use native multipath appear as virtual devices and are reported as may be recoverable, even when they are local.
 
 Media-type detection describes what KnockKnock can determine from the operating system; it is not a hardware attestation.
 
