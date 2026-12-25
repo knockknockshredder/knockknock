@@ -858,10 +858,16 @@ const ROOT_SYSTEM_NAMES: &[&str] = &[
     "EFI",
     "bootmgr",
     "$WinREAgent",
+    "$WINDOWS.~BT",
+    "$Windows.~WS",
     "pagefile.sys",
     "hiberfil.sys",
     "swapfile.sys",
 ];
+
+/// Where Store apps installed on a drive other than the system one live.
+#[cfg(windows)]
+const OTHER_DRIVE_APP_NAMES: &[&str] = &["WindowsApps", "WpSystem"];
 
 #[cfg(windows)]
 fn system_paths(home: &Path, points: &[(PathBuf, bool)]) -> io::Result<Vec<PathBuf>> {
@@ -871,6 +877,8 @@ fn system_paths(home: &Path, points: &[(PathBuf, bool)]) -> io::Result<Vec<PathB
     };
     let mut paths: Vec<PathBuf> = SYSTEM_PATHS.iter().map(PathBuf::from).collect();
     let windows = known_folder(&FOLDERID_Windows)?;
+    // Unknown, every drive counts as another one, which protects more.
+    let system_drive = windows.parent().map(Path::to_path_buf).unwrap_or_default();
     if let Some(system_drive) = windows.parent() {
         paths.push(system_drive.join("Windows.old"));
     }
@@ -885,12 +893,27 @@ fn system_paths(home: &Path, points: &[(PathBuf, bool)]) -> io::Result<Vec<PathB
     let profiles = known_folder(&FOLDERID_UserProfiles)?;
     let public = known_folder(&FOLDERID_Public)?;
     paths.extend(account_folders(&profiles, home, &public)?);
-    for drive in local_drive_roots(points) {
-        for name in ROOT_SYSTEM_NAMES {
-            paths.push(drive.join(name));
-        }
-    }
+    paths.extend(drive_system_paths(local_drive_roots(points), &system_drive));
     Ok(paths)
+}
+
+/// The system folders and files at the roots of the local drives.
+#[cfg(windows)]
+fn drive_system_paths(drives: Vec<PathBuf>, system_drive: &Path) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    for drive in drives {
+        let apps = match key(&drive, true) == key(system_drive, true) {
+            true => &[][..],
+            false => OTHER_DRIVE_APP_NAMES,
+        };
+        paths.extend(
+            ROOT_SYSTEM_NAMES
+                .iter()
+                .chain(apps)
+                .map(|name| drive.join(name)),
+        );
+    }
+    paths
 }
 
 /// Drive-letter roots of the drives attached to this computer.
@@ -1493,6 +1516,30 @@ mod tests {
 
     #[cfg(windows)]
     #[test]
+    fn upgrade_folders_are_protected_everywhere_and_app_folders_on_other_drives() {
+        let drives = paths(&[r"C:\", r"D:\"]);
+        let at = ProtectedLocations {
+            system: drive_system_paths(drives, Path::new(r"c:\")),
+            ..ProtectedLocations::default()
+        };
+        for path in [
+            r"C:\$WINDOWS.~BT",
+            r"C:\$Windows.~WS\Sources",
+            r"D:\$WINDOWS.~BT",
+            r"D:\$Windows.~WS",
+            r"D:\WindowsApps",
+            r"D:\WpSystem\S-1-5-21",
+        ] {
+            assert_eq!(classify(path, &at), SYSTEM, "{path}");
+        }
+        // Apps installed on the system drive are under Program Files.
+        for path in [r"C:\WindowsApps", r"C:\WpSystem", r"D:\WindowsApps-notes"] {
+            assert_eq!(classify(path, &at), TargetDecision::Allowed, "{path}");
+        }
+    }
+
+    #[cfg(windows)]
+    #[test]
     fn windows_detects_root_system_entries_and_windows_old() {
         let at = ProtectedLocations::detect().expect("detect protected locations");
         let windows =
@@ -1508,6 +1555,8 @@ mod tests {
                 "EFI",
                 "bootmgr",
                 "$WinREAgent",
+                "$WINDOWS.~BT",
+                "$Windows.~WS",
                 "pagefile.sys",
                 "hiberfil.sys",
                 "swapfile.sys",
@@ -1535,6 +1584,13 @@ mod tests {
                 notes.display()
             );
             assert_eq!(at.check_requested(&notes, true), Ok(()));
+        }
+        for drive in &drives {
+            if key(drive, IGNORES_CASE) != key(&system_drive, IGNORES_CASE) {
+                for name in ["WindowsApps", "WpSystem"] {
+                    assert_eq!(classify_target(&drive.join(name), &at), SYSTEM, "{name}");
+                }
+            }
         }
         let old = system_drive.join("Windows.old");
         for path in [old.clone(), old.join("Old")] {
