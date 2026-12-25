@@ -14,6 +14,16 @@ pub enum OverwriteExpectation {
     NotInPlace(RecoverableReason),
 }
 
+impl OverwriteExpectation {
+    /// Why the data may stay recoverable, if it may.
+    pub(crate) fn reason(self) -> Option<RecoverableReason> {
+        match self {
+            Self::InPlace => None,
+            Self::NotInPlace(reason) => Some(reason),
+        }
+    }
+}
+
 /// The filesystem family, already mapped from the platform's type name.
 // Each platform builds only some of the variants in these two enums.
 #[allow(dead_code)]
@@ -88,10 +98,7 @@ pub(crate) fn forecast(node: &File, folder: bool) -> (Option<RecoverableReason>,
     let ntfs = facts.is_some_and(|facts| facts.filesystem == Filesystem::Ntfs);
     let volume = decide_volume(facts);
     let reason = if folder {
-        match volume {
-            OverwriteExpectation::InPlace => None,
-            OverwriteExpectation::NotInPlace(reason) => Some(reason),
-        }
+        volume.reason()
     } else {
         let backing = Backing(platform::external_backing(node));
         record(volume, backing, || platform::file_facts(node)).err()
@@ -1674,33 +1681,6 @@ mod platform {
             assert!(!backing_allows_in_place(None));
         }
 
-        /// Puts a reparse point that is no link on `path`, as deduplication
-        /// and cloud providers do. Another vendor's tag needs no privilege.
-        fn mark_as_reparse_point(path: &std::path::Path) {
-            use windows_sys::Win32::System::Ioctl::FSCTL_SET_REPARSE_POINT;
-            let file = File::options().write(true).open(path).unwrap();
-            // REPARSE_GUID_DATA_BUFFER without data: tag, two lengths, GUID.
-            let mut input = [0u8; 24];
-            input[0..4].copy_from_slice(&0x0000_0042u32.to_le_bytes());
-            input[8..].copy_from_slice(&[0x5A; 16]);
-            let mut returned = 0u32;
-            // SAFETY: the input is readable for its length, there is no output
-            // and the call is synchronous.
-            let ok = unsafe {
-                DeviceIoControl(
-                    file.as_raw_handle() as HANDLE,
-                    FSCTL_SET_REPARSE_POINT,
-                    input.as_ptr().cast(),
-                    input.len() as u32,
-                    null_mut(),
-                    0,
-                    &mut returned,
-                    null_mut(),
-                )
-            };
-            assert_ne!(ok, 0, "{}", std::io::Error::last_os_error());
-        }
-
         #[test]
         fn a_reparse_point_on_the_inspected_handle_is_not_in_place() {
             use std::os::windows::fs::OpenOptionsExt;
@@ -1716,7 +1696,7 @@ mod platform {
                     .unwrap()
             };
             assert_eq!(external_backing(&inspect()), None);
-            mark_as_reparse_point(&path);
+            crate::test_support::mark_as_reparse_point(&path);
             assert_eq!(
                 external_backing(&inspect()),
                 Some(RecoverableReason::AllocationUnknown)

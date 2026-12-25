@@ -22,7 +22,6 @@ pub mod verification;
 #[cfg(test)]
 mod tests;
 
-use std::fs::File;
 use std::path::Path;
 use std::sync::Arc;
 
@@ -31,26 +30,22 @@ use crate::shredder::engine::OverwriteState;
 use crate::shredder::journal::JournalStore;
 use crate::shredder::root_execution::types::{BatchRootResult, ExecuteRootsRequest};
 use crate::shredder::root_execution::{execute_roots as run_roots, SecureTreeIo};
+use crate::shredder::storage::{OpenedForWrite, OverwriteExpectation};
 use crate::shredder::types::{DeletionPolicy, RecoverableReason, WriteCheckOutcome};
+#[cfg(windows)]
+use std::os::windows::io::AsHandle;
 
 pub use errors::ShredError;
 pub use traits::ProgressReporter;
 pub use types::ShredResult;
-
-/// What the storage allows before anything is written: `None` means the data is
-/// overwritten in place, otherwise why it may stay recoverable. This is the one
-/// place that answers it. The storage checks are not wired in yet, so nothing
-/// is reported overwritten: every answer is `FilesystemUnknown`.
-pub(crate) fn overwrite_expectation(_file: Option<&File>) -> Option<RecoverableReason> {
-    Some(RecoverableReason::FilesystemUnknown)
-}
 
 /// v2 policy-driven open-file shredder (M2/M3/M4/M6).
 ///
 /// Owns the per-file destructive write lifecycle on top of the v2 engine:
 /// identity/kind checks, the execution-time hard-link recheck against the
 /// ALREADY-OPEN handle (never reopen by path — M6), the overwrite passes,
-/// and the final-state write check. No truncate (`set_len(0)`) exists in
+/// the final-state write check, the named streams and whether the storage kept
+/// the content in place. No truncate (`set_len(0)`) exists in
 /// this lifecycle (M4). Rename/unlink stay with the secure tree adapter.
 ///
 /// Result contract (M2): `Err` means no byte was written (NotStarted —
@@ -111,11 +106,13 @@ pub(crate) fn validate_open_handle_link_count(
 impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
     fn shred_open_file(
         &self,
-        mut file: File,
+        opened: OpenedForWrite,
         identity: crate::shredder::root_execution::NodeIdentity,
         request: &crate::shredder::root_execution::FileShredRequest,
     ) -> Result<crate::shredder::root_execution::FileShredResult, ShredError> {
         use crate::shredder::root_execution::{FileShredResult, NodeKind};
+
+        let (mut file, before) = opened.into_parts();
 
         // 1. Identity/kind checks: only already-open regular files.
         if identity.kind() != NodeKind::RegularFile {
@@ -158,13 +155,21 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
             )?;
         }
 
-        // 3. Overwrite lifecycle: passes → sync → final write check.
+        // 3. Overwrite lifecycle: named streams → passes → sync → final write
+        // check → the storage's answer.
         // Zero-length files get the vacuous Completed/NotRun outcome and
         // proceed straight to journal → rename → unlink (M4 lifecycle).
         let path = request.diagnostic_path();
-        let file_size = metadata.len();
-        let recoverable = overwrite_expectation(Some(&file));
+        // Recorded when the file was opened for writing, and compared again
+        // after the sync.
+        let file_size = before.len();
         self.progress.on_file_start(path, file_size);
+        #[cfg(windows)]
+        let streams = streams::overwrite_named_streams(file.as_handle(), self.policy);
+        #[cfg(windows)]
+        let stream_bytes = streams.as_ref().map_or(0, |streams| streams.bytes());
+        #[cfg(not(windows))]
+        let stream_bytes = 0;
         let outcome = match engine::overwrite_file(
             &mut file,
             file_size,
@@ -179,19 +184,44 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
                 let result = FileShredResult {
                     overwrite_state: OverwriteState::NotStarted,
                     write_check_status: WriteCheckOutcome::NotRun,
-                    bytes_shredded: 0,
+                    bytes_shredded: stream_bytes,
                     issues: vec![error],
-                    recoverable,
+                    recoverable: Some(RecoverableReason::OverwriteIncomplete),
                 };
-                self.report_completion(path, 0, 0);
+                self.report_completion(path, 0, stream_bytes);
                 return Ok(result);
             }
         };
+        // Asked only when every pass was written and synced. The write check
+        // reads after that sync and writes nothing.
+        let main = if outcome.state == OverwriteState::Completed {
+            before.after_sync(&file)
+        } else {
+            OverwriteExpectation::NotInPlace(RecoverableReason::OverwriteIncomplete)
+        };
+        #[cfg_attr(not(windows), allow(unused_mut))]
+        let mut issues = outcome.issues;
+        #[cfg(windows)]
+        let reason = match streams {
+            Ok(streams) => streams.confirm(file.as_handle(), main).reason(),
+            Err(error) => {
+                issues.push(error);
+                main.reason()
+                    .or(Some(RecoverableReason::StreamOverwriteFailed))
+            }
+        };
+        #[cfg(not(windows))]
+        let reason = main.reason();
+        // Compared again: the file can have grown while the storage was asked.
+        let recoverable = reason.or_else(|| {
+            let unchanged = file.metadata().is_ok_and(|now| now.len() == file_size);
+            (!unchanged).then_some(RecoverableReason::OverwriteIncomplete)
+        });
         let result = FileShredResult {
             overwrite_state: outcome.state,
             write_check_status: outcome.write_check,
-            bytes_shredded: outcome.bytes_written,
-            issues: outcome.issues,
+            bytes_shredded: outcome.bytes_written + stream_bytes,
+            issues,
             recoverable,
         };
         self.report_completion(path, outcome.passes_completed, result.bytes_shredded);

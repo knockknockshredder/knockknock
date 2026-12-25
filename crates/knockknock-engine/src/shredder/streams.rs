@@ -39,12 +39,18 @@ type Listed = (Vec<u16>, u64);
 pub struct OverwrittenStreams {
     listed: Vec<Listed>,
     expectation: OverwriteExpectation,
+    bytes: u64,
 }
 
 impl OverwrittenStreams {
     /// How many there were.
     pub fn count(&self) -> u64 {
         self.listed.len() as u64
+    }
+
+    /// How many bytes the passes wrote into them.
+    pub fn bytes(&self) -> u64 {
+        self.bytes
     }
 
     /// The answer for the node and its streams. Call it just before the node is
@@ -82,9 +88,13 @@ pub fn overwrite_named_streams(
     let listed = list_streams(node)?;
     let mut found = Vec::new();
     let mut failure = None;
+    let mut bytes = 0;
     for (name, _) in &listed {
         match overwrite_stream(node, name, policy) {
-            Ok(expectation) => found.push((name.as_slice(), expectation)),
+            Ok((expectation, written)) => {
+                bytes += written;
+                found.push((name.as_slice(), expectation));
+            }
             Err(error) => failure = failure.or(Some(error)),
         }
     }
@@ -94,6 +104,7 @@ pub fn overwrite_named_streams(
         None => Ok(OverwrittenStreams {
             listed,
             expectation,
+            bytes,
         }),
     }
 }
@@ -134,7 +145,7 @@ fn overwrite_stream(
     node: BorrowedHandle,
     name: &[u16],
     policy: DeletionPolicy,
-) -> Result<OverwriteExpectation, ShredError> {
+) -> Result<(OverwriteExpectation, u64), ShredError> {
     // Only for error messages; nothing is opened by this.
     let label = PathBuf::from(OsString::from_wide(name));
     let io_error = |error| ShredError::from_io_error(label.clone(), error);
@@ -155,7 +166,7 @@ fn overwrite_stream(
             .pop()
             .unwrap_or(ShredError::WriteCheckFailed { path: label }));
     }
-    Ok(before.after_sync(&stream))
+    Ok((before.after_sync(&stream), outcome.bytes_written))
 }
 
 /// The streams other than the main one.
@@ -371,6 +382,7 @@ mod tests {
         let overwritten = || OverwrittenStreams {
             listed: list_streams(node.as_handle()).unwrap(),
             expectation: OverwriteExpectation::InPlace,
+            bytes: 0,
         };
         let incomplete = not_in_place(RecoverableReason::OverwriteIncomplete);
         let confirm = |streams: OverwrittenStreams| {

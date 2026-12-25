@@ -13,6 +13,9 @@ use crate::shredder::journal::{JournalEntry, JournalNodeIdentity, JournalNodeKin
 use crate::shredder::journal::{JournalIo, JournalStore};
 use crate::shredder::policy::{ProtectedLocations, Protection};
 use crate::shredder::progress::NoopProgressReporter;
+#[cfg(feature = "disposable-tests")]
+use crate::shredder::storage::open_for_overwrite;
+use crate::shredder::storage::OpenedForWrite;
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::{
     BatchRootResult, DeletionMethod, DeletionPolicy, ExecuteRootRequest, ExecuteRootsRequest,
@@ -67,6 +70,12 @@ struct FakeIo {
     unconfirmed: bool,
     unconfirmed_present: bool,
     expectation: Option<RecoverableReason>,
+    /// Files that are reparse points but no links.
+    reparse: HashSet<u64>,
+    /// What overwriting a folder's streams leaves behind.
+    folder_streams: Option<RecoverableReason>,
+    /// The folders whose volume was asked for.
+    volume_asked: Mutex<Vec<u64>>,
     media_by_path: HashMap<PathBuf, MediaType>,
     classify_error: bool,
     classify_calls: Arc<AtomicUsize>,
@@ -108,6 +117,9 @@ impl FakeIo {
             unstable_ids: false,
             unconfirmed: false,
             expectation: None,
+            reparse: HashSet::new(),
+            folder_streams: None,
+            volume_asked: Mutex::new(Vec::new()),
             media_by_path: HashMap::new(),
             classify_error: false,
             classify_calls: Arc::new(AtomicUsize::new(0)),
@@ -270,6 +282,16 @@ impl FakeIo {
 
     fn expectation(mut self, reason: RecoverableReason) -> Self {
         self.expectation = Some(reason);
+        self
+    }
+
+    fn reparse_file(mut self, handle: u64) -> Self {
+        self.reparse.insert(handle);
+        self
+    }
+
+    fn folder_streams(mut self, reason: RecoverableReason) -> Self {
+        self.folder_streams = Some(reason);
         self
     }
 
@@ -465,8 +487,28 @@ impl SecureTreeIo for FakeIo {
         Ok(!self.unstable_ids)
     }
 
-    fn volume_expectation(&self, _dir: &DirHandle) -> Option<RecoverableReason> {
+    fn volume_expectation(&self, dir: &DirHandle) -> Option<RecoverableReason> {
+        self.volume_asked.lock().unwrap().push(dir.id());
         self.expectation
+    }
+
+    fn overwrite_folder_streams(
+        &self,
+        _dir: &DirHandle,
+        _policy: DeletionPolicy,
+    ) -> Result<Option<RecoverableReason>, ShredError> {
+        self.record("folder_streams");
+        Ok(self.folder_streams)
+    }
+
+    fn read_only(&self, _node: &NodeHandle) -> Result<File, ShredError> {
+        self.record("read_only");
+        tempfile::tempfile()
+            .map_err(|error| ShredError::from_io_error(PathBuf::from("fake"), error))
+    }
+
+    fn is_reparse_file(&self, node: &NodeHandle) -> Result<bool, ShredError> {
+        Ok(self.reparse.contains(&node.id()))
     }
 
     fn open_regular_for_shred(&self, node: &NodeHandle) -> Result<File, ShredError> {
@@ -635,7 +677,7 @@ impl FakeShredder {
 impl OpenFileShredder for FakeShredder {
     fn shred_open_file(
         &self,
-        _file: File,
+        _opened: OpenedForWrite,
         _identity: NodeIdentity,
         request: &FileShredRequest,
     ) -> Result<FileShredResult, ShredError> {
@@ -686,6 +728,14 @@ impl OpenFileShredder for FakeShredder {
             }),
         }
     }
+}
+
+/// An already open file, as the planner hands it to the shredder.
+#[cfg(feature = "disposable-tests")]
+fn opened(file: File) -> OpenedForWrite {
+    let inspected = file.try_clone().expect("second handle");
+    open_for_overwrite(&inspected, || Ok::<_, std::io::Error>(file), |error| error)
+        .expect("record before write")
 }
 
 fn home_child(name: &str) -> PathBuf {
@@ -2108,6 +2158,86 @@ fn storage_that_is_not_in_place_counts_files_folders_and_links() {
 }
 
 #[test]
+fn the_read_only_handle_is_taken_before_the_open_for_writing() {
+    let root = home_child("walk-order");
+    let io = FakeIo::new().root(root.clone(), 1, regular(1));
+
+    run(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    let events = io.events();
+    let calls = &events.lock().unwrap().calls;
+    let at = |event: &str| calls.iter().position(|call| call == event);
+    assert!(at("read_only").is_some(), "{calls:?}");
+    assert!(at("read_only") < at("open_regular"), "{calls:?}");
+}
+
+#[test]
+fn a_reparse_file_that_is_no_link_is_unlinked_without_being_opened() {
+    let root = home_child("walk-reparse");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "stub")]))
+        .add_node(2, regular(2))
+        .reparse_file(2);
+    let shredder = FakeShredder::new();
+
+    let (result, progress, _) = run_recorded(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &shredder,
+        &CancellationToken::new(),
+    );
+
+    assert_eq!(io.count("open_regular"), 0);
+    assert_eq!(io.count("rename"), 0);
+    assert_eq!(io.count("unlink"), 1);
+    assert!(shredder.calls.lock().unwrap().is_empty());
+    assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
+    assert_eq!(
+        reasons(&result.roots[0]),
+        vec![(RecoverableReason::AllocationUnknown, 1)]
+    );
+    assert_eq!(
+        *progress.results.lock().unwrap(),
+        vec![(
+            root.join("stub"),
+            FileOutcome::MayBeRecoverable,
+            Some(RecoverableReason::AllocationUnknown),
+            None,
+        )]
+    );
+}
+
+#[test]
+fn folder_streams_are_overwritten_after_the_contents_and_their_answer_is_reported() {
+    let root = home_child("walk-streams");
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory(1, vec![(2, "inside")]))
+        .add_node(2, regular(2))
+        .folder_streams(RecoverableReason::StreamOverwriteFailed);
+
+    let result = run(
+        request(&[(&root, TargetKind::Directory)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    let events = io.events();
+    let calls = &events.lock().unwrap().calls;
+    let at = |event: &str| calls.iter().position(|call| call == event);
+    assert!(at("unlink") < at("folder_streams"), "{calls:?}");
+    assert!(at("folder_streams") < at("remove_dir"), "{calls:?}");
+    assert_eq!(result.roots[0].status, RootStatus::MayBeRecoverable);
+    assert_eq!(
+        reasons(&result.roots[0]),
+        vec![(RecoverableReason::StreamOverwriteFailed, 1)]
+    );
+}
+
+#[test]
 fn the_overwrite_result_decides_the_reason_and_the_write_check() {
     let root = home_child("walk-reasons");
     let io = FakeIo::new()
@@ -2410,7 +2540,7 @@ fn policy_file_shredder_rejects_directory_identity() {
     let request = FileShredRequest::new(home_child("task7-directory-handle"));
     let error = adapter
         .shred_open_file(
-            tempfile::tempfile().unwrap(),
+            opened(tempfile::tempfile().unwrap()),
             NodeIdentity::directory(1, 1),
             &request,
         )
@@ -2441,7 +2571,7 @@ fn policy_file_shredder_rechecks_hard_links_on_open_handle() {
         PolicyFileShredder::new(DeletionPolicy::default(), Arc::new(NoopProgressReporter));
     let request = FileShredRequest::new(target.clone());
     let error = adapter
-        .shred_open_file(file, NodeIdentity::regular(1, 1), &request)
+        .shred_open_file(opened(file), NodeIdentity::regular(1, 1), &request)
         .expect_err("hard-linked open handle must be blocked");
 
     assert!(matches!(error, ShredError::HardLinkBlocked { .. }));
@@ -3100,6 +3230,24 @@ fn a_root_on_another_volume_follows_the_mount_root_rule() {
     assert_eq!(result.roots[0].directories_removed, 1);
     assert_eq!(io.count("unlink"), 2);
     assert_eq!(io.count("remove_dir"), 1, "only the folder inside");
+}
+
+#[test]
+fn a_mount_root_folder_is_asked_for_its_own_volume() {
+    let root = home_child("volume-root");
+    let parent = root.parent().expect("parent").to_path_buf();
+    let io = FakeIo::new()
+        .root(root.clone(), 1, directory_on(1, 2, vec![]))
+        .parent_mount(parent, 1);
+
+    run_protected(
+        &io,
+        request(&[(&root, TargetKind::Directory)]),
+        ProtectedLocations::default(),
+        false,
+    );
+
+    assert_eq!(*io.volume_asked.lock().unwrap(), vec![1]);
 }
 
 #[test]

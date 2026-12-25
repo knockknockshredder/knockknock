@@ -86,13 +86,24 @@ pub(crate) trait SecureTreeIo: Send + Sync {
     /// False where file identifiers do not survive a rename or a close
     /// (FAT32, exFAT).
     fn has_stable_ids(&self, dir: &DirHandle) -> Result<bool, crate::shredder::ShredError>;
-    /// What the volume allows for entries that have no content to overwrite.
+    /// What the volume of this folder allows for entries that have no content
+    /// to overwrite.
     fn volume_expectation(
         &self,
-        _dir: &DirHandle,
-    ) -> Option<crate::shredder::types::RecoverableReason> {
-        crate::shredder::overwrite_expectation(None)
-    }
+        dir: &DirHandle,
+    ) -> Option<crate::shredder::types::RecoverableReason>;
+    /// Overwrite the named streams of a folder, after its contents are gone and
+    /// just before it is removed. Returns why they may stay recoverable.
+    fn overwrite_folder_streams(
+        &self,
+        dir: &DirHandle,
+        policy: crate::shredder::types::DeletionPolicy,
+    ) -> Result<Option<crate::shredder::types::RecoverableReason>, crate::shredder::ShredError>;
+    /// A second handle on the inspected object, without write access.
+    fn read_only(&self, node: &NodeHandle) -> Result<std::fs::File, crate::shredder::ShredError>;
+    /// Whether the file is a reparse point that is no link, as deduplication
+    /// and cloud providers leave it. Such a file is never opened for writing.
+    fn is_reparse_file(&self, node: &NodeHandle) -> Result<bool, crate::shredder::ShredError>;
     /// Write and delete access on the inspected object; the handle it returns
     /// and the one that later removes the file are the same.
     fn open_regular_for_shred(
@@ -123,7 +134,7 @@ pub(crate) trait SecureTreeIo: Send + Sync {
 pub(crate) trait OpenFileShredder: Send + Sync {
     fn shred_open_file(
         &self,
-        file: std::fs::File,
+        opened: crate::shredder::storage::OpenedForWrite,
         identity: NodeIdentity,
         request: &FileShredRequest,
     ) -> Result<FileShredResult, crate::shredder::ShredError>;

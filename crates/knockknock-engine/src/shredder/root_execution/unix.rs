@@ -1,7 +1,9 @@
 use super::plan::{ChildName, DirHandle, NodeHandle, NodeIdentity, NodeKind, RenamedNode};
 use super::{Removal, SecureTreeIo};
 use crate::shredder::errors::ShredError;
+use crate::shredder::storage;
 use crate::shredder::types::FailureReason;
+use crate::shredder::types::{DeletionPolicy, RecoverableReason};
 use rustix::fd::{AsFd, OwnedFd};
 use rustix::fs::{Access, AtFlags, FileType, Mode, OFlags, RenameFlags, Stat};
 use rustix::io::{dup, Errno};
@@ -439,6 +441,34 @@ impl SecureTreeIo for UnixSecureTreeIo {
     fn has_stable_ids(&self, dir: &DirHandle) -> Result<bool, ShredError> {
         let table = self.lock_table()?;
         has_stable_ids(table.directory(dir.id())?)
+    }
+
+    fn read_only(&self, node: &NodeHandle) -> Result<File, ShredError> {
+        let table = self.lock_table()?;
+        let duplicate =
+            dup(table.fd(node.id())?).map_err(|error| io_error("duplicate handle", error))?;
+        Ok(File::from(duplicate))
+    }
+
+    // Unix has no reparse points; its links are their own kind.
+    fn is_reparse_file(&self, _node: &NodeHandle) -> Result<bool, ShredError> {
+        Ok(false)
+    }
+
+    fn volume_expectation(&self, dir: &DirHandle) -> Option<RecoverableReason> {
+        match self.read_only(&dir.as_node()) {
+            Ok(folder) => storage::volume_expectation(&folder).reason(),
+            Err(_) => Some(RecoverableReason::FilesystemUnknown),
+        }
+    }
+
+    // Unix filesystems have no named streams.
+    fn overwrite_folder_streams(
+        &self,
+        _dir: &DirHandle,
+        _policy: DeletionPolicy,
+    ) -> Result<Option<RecoverableReason>, ShredError> {
+        Ok(None)
     }
 
     fn open_regular_for_shred(&self, node: &NodeHandle) -> Result<File, ShredError> {

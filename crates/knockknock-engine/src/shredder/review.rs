@@ -173,7 +173,9 @@ fn review_target(
             return;
         }
     };
-    if is_link_metadata(&metadata) {
+    // A reparse file that is no link (deduplication, cloud) can be deleted; a
+    // folder with a reparse point is refused like a link.
+    if metadata.file_type().is_symlink() || (!metadata.is_file() && is_link_metadata(&metadata)) {
         review.blocked.push(blocked(FailureReason::Link));
         return;
     }
@@ -367,6 +369,28 @@ mod tests {
         assert_eq!(
             forecast_item(&temp.path().join("gone"), false),
             (Some(RecoverableReason::AllocationUnknown), false)
+        );
+    }
+
+    /// Deduplication and cloud providers leave such files. They can be
+    /// deleted; nothing promises that their content is overwritten.
+    #[cfg(windows)]
+    #[test]
+    fn a_reparse_file_that_is_no_link_can_be_selected() {
+        let temp = tempfile::tempdir().expect("temporary directory");
+        let file = temp.path().join("marked.bin");
+        std::fs::write(&file, [0x5A; 5000]).expect("write file");
+        crate::test_support::mark_as_reparse_point(&file);
+
+        let review = review_deletion(
+            &request(vec![path_string(&file)]),
+            &protection(Vec::new(), true),
+        );
+
+        assert!(review.blocked.is_empty(), "{review:?}");
+        assert_eq!(
+            review.forecast[0].reason,
+            Some(RecoverableReason::AllocationUnknown)
         );
     }
 

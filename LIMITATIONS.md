@@ -127,7 +127,7 @@ KnockKnock does not guarantee that file-level overwrite reaches every historical
 
 ## Extended Attributes and Resource Forks
 
-KnockKnock overwrites the file's main content. Other attached metadata is not overwritten before deletion. This can include extended attributes on Unix and macOS, resource forks, NTFS alternate data streams, file comments, and similar side data. Such metadata may contain portions of the data or other sensitive information.
+KnockKnock overwrites the file's main content and, on Windows, the named (alternate) data streams of selected files and folders. Other attached metadata is not overwritten before deletion. This can include extended attributes on Unix and macOS, resource forks, file comments, and similar side data. Such metadata may contain portions of the data or other sensitive information.
 
 ## Snapshots and Previous Versions
 
@@ -208,6 +208,10 @@ A residual race remains: another process could create an additional hard link af
 KnockKnock contains safeguards intended to stop filesystem links from redirecting destructive execution to an unintended target.
 
 Supported link/reparse scenarios are rejected or handled according to the platform execution model.
+
+On Windows, a file that carries a reparse point but is no link, as deduplication and cloud providers leave it, is deleted without being opened for writing and reported as may be recoverable.
+
+If the first attempt to delete a file compressed with `compact /exe` failed, older copies of it may remain although a later attempt reports it overwritten.
 
 No link-handling implementation should be treated as a reason to skip target review.
 

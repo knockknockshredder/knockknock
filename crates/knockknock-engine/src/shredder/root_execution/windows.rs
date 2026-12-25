@@ -1,13 +1,15 @@
 use super::plan::{ChildName, DirHandle, NodeHandle, NodeIdentity, NodeKind, RenamedNode};
 use super::{Removal, SecureTreeIo};
 use crate::shredder::errors::ShredError;
-use crate::shredder::types::FailureReason;
+use crate::shredder::storage::{self, OverwriteExpectation};
+use crate::shredder::streams;
+use crate::shredder::types::{DeletionPolicy, FailureReason, RecoverableReason};
 use std::collections::HashMap;
 use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::mem::{size_of, MaybeUninit};
 use std::os::windows::ffi::{OsStrExt, OsStringExt};
-use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
+use std::os::windows::io::{AsHandle, AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
 use std::path::{Component, Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::{Mutex, MutexGuard};
@@ -494,6 +496,45 @@ impl SecureTreeIo for WindowsSecureTreeIo {
             .any(|fat| name.eq_ignore_ascii_case(fat)))
     }
 
+    fn read_only(&self, node: &NodeHandle) -> Result<File, ShredError> {
+        let table = self.lock_table()?;
+        let duplicate = duplicate_raw_handle(table.verified(node.id())?.handle.as_raw_handle())?;
+        // SAFETY: `duplicate` is a newly owned handle returned by DuplicateHandle;
+        // ownership is transferred exactly once to the returned File.
+        Ok(unsafe { File::from_raw_handle(duplicate as RawHandle) })
+    }
+
+    fn is_reparse_file(&self, node: &NodeHandle) -> Result<bool, ShredError> {
+        let table = self.lock_table()?;
+        let entry = table.verified(node.id())?;
+        let attributes = query_attributes(entry.handle.as_raw_handle())?;
+        Ok(entry.identity.kind() == NodeKind::RegularFile
+            && attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0)
+    }
+
+    fn volume_expectation(&self, dir: &DirHandle) -> Option<RecoverableReason> {
+        match self.read_only(&dir.as_node()) {
+            Ok(folder) => storage::volume_expectation(&folder).reason(),
+            Err(_) => Some(RecoverableReason::FilesystemUnknown),
+        }
+    }
+
+    fn overwrite_folder_streams(
+        &self,
+        dir: &DirHandle,
+        policy: DeletionPolicy,
+    ) -> Result<Option<RecoverableReason>, ShredError> {
+        // A duplicate, so that the table is not locked during the passes.
+        let folder = self.read_only(&dir.as_node())?;
+        let handle = folder.as_handle();
+        Ok(match streams::overwrite_named_streams(handle, policy) {
+            Ok(streams) => streams
+                .confirm(handle, OverwriteExpectation::InPlace)
+                .reason(),
+            Err(_) => Some(RecoverableReason::StreamOverwriteFailed),
+        })
+    }
+
     fn open_regular_for_shred(&self, node: &NodeHandle) -> Result<File, ShredError> {
         let mut table = self.lock_table()?;
         if table.entry(node.id())?.identity.kind() != NodeKind::RegularFile {
@@ -916,6 +957,10 @@ fn query_link_count(handle: RawHandle) -> Result<u64, ShredError> {
     Ok(information.nNumberOfLinks as u64)
 }
 
+/// The reparse tag bit of names that stand for another object, such as links
+/// and junctions (`IsReparseTagNameSurrogate`).
+const NAME_SURROGATE: u32 = 0x2000_0000;
+
 pub(crate) fn query_identity(handle: RawHandle) -> Result<NodeIdentity, ShredError> {
     let mut information = MaybeUninit::<BY_HANDLE_FILE_INFORMATION>::zeroed();
     // SAFETY: `information` is writable storage for the documented structure and
@@ -930,19 +975,27 @@ pub(crate) fn query_identity(handle: RawHandle) -> Result<NodeIdentity, ShredErr
     // complete BY_HANDLE_FILE_INFORMATION structure.
     let information = unsafe { information.assume_init() };
     let attributes = information.dwFileAttributes;
-    let kind = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
-        // Asked only of a reparse point: FAT32 has none and answers the query
-        // with an error.
-        if query_reparse_tag(handle)? == 0 {
-            return Err(ShredError::ValidationFailed(
-                "reparse node has no verifiable reparse tag".to_string(),
-            ));
+    let directory = attributes & FILE_ATTRIBUTE_DIRECTORY != 0;
+    // Asked only of a reparse point: FAT32 has none and answers the query with
+    // an error.
+    let tag = if attributes & FILE_ATTRIBUTE_REPARSE_POINT != 0 {
+        match query_reparse_tag(handle)? {
+            0 => {
+                return Err(ShredError::ValidationFailed(
+                    "reparse node has no verifiable reparse tag".to_string(),
+                ))
+            }
+            tag => Some(tag),
         }
-        NodeKind::Link
-    } else if attributes & FILE_ATTRIBUTE_DIRECTORY != 0 {
-        NodeKind::Directory
     } else {
-        NodeKind::RegularFile
+        None
+    };
+    // A file whose tag stands for no other name is a file with its content
+    // kept elsewhere; a folder with any tag is treated as a link.
+    let kind = match tag {
+        Some(tag) if directory || tag & NAME_SURROGATE != 0 => NodeKind::Link,
+        _ if directory => NodeKind::Directory,
+        _ => NodeKind::RegularFile,
     };
     let id = ((information.nFileIndexHigh as u128) << 32) | information.nFileIndexLow as u128;
     Ok(NodeIdentity::new(
@@ -1300,6 +1353,27 @@ mod tests {
     use std::os::windows::fs::{symlink_dir, symlink_file};
     #[cfg(feature = "disposable-tests")]
     use std::path::Path;
+
+    /// Only inspects; nothing is written through the adapter.
+    #[test]
+    fn a_reparse_file_that_is_no_link_is_a_file() {
+        let fixture = tempfile::tempdir().expect("temporary fixture");
+        std::fs::write(fixture.path().join("marked"), [0x5A; 100]).expect("write file");
+        std::fs::write(fixture.path().join("plain"), [0x5A; 100]).expect("write file");
+        crate::test_support::mark_as_reparse_point(&fixture.path().join("marked"));
+        let io = WindowsSecureTreeIo::new();
+        let parent = io.open_dir_nofollow(fixture.path()).expect("open folder");
+        for (name, reparse) in [("marked", true), ("plain", false)] {
+            let node = io
+                .inspect(&parent, std::ffi::OsStr::new(name))
+                .expect("inspect");
+            assert_eq!(
+                io.identity(&node).expect("identity").kind(),
+                NodeKind::RegularFile
+            );
+            assert_eq!(io.is_reparse_file(&node).expect("query"), reparse, "{name}");
+        }
+    }
 
     #[cfg(feature = "disposable-tests")]
     fn assert_error_contains<T: std::fmt::Debug>(

@@ -8,7 +8,7 @@ use crate::shredder::errors::ShredError;
 use crate::shredder::root_execution::{
     ChildName, DirHandle, NodeHandle, NodeIdentity, NodeKind, Removal, RenamedNode, SecureTreeIo,
 };
-use crate::shredder::types::{FailureReason, RecoverableReason};
+use crate::shredder::types::{DeletionPolicy, FailureReason, RecoverableReason};
 use std::ffi::OsStr;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -93,6 +93,21 @@ impl SecureTreeIo for ClosedIo<'_> {
     }
     fn volume_expectation(&self, dir: &DirHandle) -> Option<RecoverableReason> {
         self.io.volume_expectation(dir)
+    }
+    // Writing a folder's streams is a write like any other.
+    fn overwrite_folder_streams(
+        &self,
+        dir: &DirHandle,
+        policy: DeletionPolicy,
+    ) -> Result<Option<RecoverableReason>, ShredError> {
+        self.require_closed()?;
+        self.io.overwrite_folder_streams(dir, policy)
+    }
+    fn read_only(&self, node: &NodeHandle) -> Result<std::fs::File, ShredError> {
+        self.io.read_only(node)
+    }
+    fn is_reparse_file(&self, node: &NodeHandle) -> Result<bool, ShredError> {
+        self.io.is_reparse_file(node)
     }
     fn open_regular_for_shred(&self, node: &NodeHandle) -> Result<std::fs::File, ShredError> {
         self.io.open_regular_for_shred(node)

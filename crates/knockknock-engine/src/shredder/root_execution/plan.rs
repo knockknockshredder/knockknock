@@ -4,6 +4,7 @@ use crate::shredder::engine::OverwriteState;
 use crate::shredder::errors::ShredError;
 use crate::shredder::journal::{JournalEntry, JournalStore};
 use crate::shredder::policy::{Place, Protection};
+use crate::shredder::storage;
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::{
     validate_storage_for_method, BatchRootResult, DeletionPolicy, ExecuteRootRequest,
@@ -691,7 +692,14 @@ impl Run<'_> {
         );
         let outcome = match checked {
             Ok((identity, on_ssd, stable_ids, place, mount_root)) => {
-                let volume = self.io.volume_expectation(&parent);
+                // A mounted volume's root is not on the volume of the folder
+                // that holds it.
+                let folder = if mount_root && identity.kind() == NodeKind::Directory {
+                    node.as_dir()
+                } else {
+                    parent
+                };
+                let volume = self.io.volume_expectation(&folder);
                 let gone = self.item(
                     &Item {
                         parent,
@@ -900,6 +908,13 @@ impl Run<'_> {
             tally.stopped = true;
             return Presence::Left;
         }
+        match self.io.overwrite_folder_streams(&dir, self.policy) {
+            Ok(reason) => tally.recoverable(reason),
+            Err(error) => {
+                tally.fail(item.path, &error, false);
+                return Presence::Left;
+            }
+        }
         if item.mount_root {
             // A selected mount root stays in place; its contents are deleted.
             return Presence::Left;
@@ -1060,6 +1075,13 @@ impl Run<'_> {
                 return Presence::Left;
             }
         };
+        match self.io.is_reparse_file(&item.node) {
+            Ok(false) => {}
+            Ok(true) => return self.reparse_file(item, tally, read_only),
+            Err(error) => {
+                return self.fail_restored(tally, item, read_only, item.path, error, false);
+            }
+        }
         let result = match self.shred_file(item) {
             Ok(result) => result,
             Err(error) => {
@@ -1067,15 +1089,15 @@ impl Run<'_> {
             }
         };
         tally.bytes_overwritten += result.bytes_shredded;
+        let overwritten = result.bytes_shredded > 0;
         if result.overwrite_state == OverwriteState::NotStarted {
             let error = result.issues.into_iter().next().unwrap_or_else(|| {
                 ShredError::refused(FailureReason::Io, "the overwrite did not start")
             });
-            return self.fail_restored(tally, item, read_only, item.path, error, false);
+            // Named streams can have been written although the content was not.
+            return self.fail_restored(tally, item, read_only, item.path, error, overwritten);
         }
         tally.write_check = tally.write_check.max(Some(result.write_check_status));
-
-        let overwritten = result.bytes_shredded > 0;
         if item.mount_root {
             // Never rename or remove a selected mount root: its content is
             // overwritten in place and the entry itself stays.
@@ -1107,6 +1129,12 @@ impl Run<'_> {
         } else {
             result.recoverable
         };
+        self.record_file(item, tally, reason);
+        removed.presence()
+    }
+
+    /// Count and report one removed file.
+    fn record_file(&self, item: &Item<'_>, tally: &mut Tally, reason: Option<RecoverableReason>) {
         let outcome = match reason {
             None => {
                 tally.files_overwritten += 1;
@@ -1120,6 +1148,24 @@ impl Run<'_> {
         tally.recoverable(reason);
         self.progress
             .on_file_result(item.path, outcome, reason, None);
+    }
+
+    /// Writing through such a file could fetch or expand its content, so only
+    /// its name is removed and nothing is claimed about the content.
+    fn reparse_file(&self, item: &Item<'_>, tally: &mut Tally, read_only: bool) -> Presence {
+        let removal = match self.io.unlink_leaf(&item.parent, &item.node) {
+            Ok(removal) => removal,
+            Err(error) => {
+                return self.fail_restored(tally, item, read_only, item.path, error, false);
+            }
+        };
+        let removed = self.confirm(&item.parent, removal);
+        let reason = if removed.confirmed {
+            RecoverableReason::AllocationUnknown
+        } else {
+            RecoverableReason::RemovalNotConfirmed
+        };
+        self.record_file(item, tally, Some(reason));
         removed.presence()
     }
 
@@ -1155,9 +1201,16 @@ impl Run<'_> {
     /// Open the verified object for writing and shred its content. An error
     /// here leaves the content untouched.
     fn shred_file(&self, item: &Item<'_>) -> Result<FileShredResult, ShredError> {
-        let file = self.io.open_regular_for_shred(&item.node)?;
+        // Taken before anything is opened for writing, which can change how
+        // the file is stored.
+        let read_only = self.io.read_only(&item.node)?;
+        let opened = storage::open_for_overwrite(
+            &read_only,
+            || self.io.open_regular_for_shred(&item.node),
+            |error| ShredError::from_io_error(item.path.to_path_buf(), error),
+        )?;
         self.file_shredder.shred_open_file(
-            file,
+            opened,
             item.identity,
             &FileShredRequest::new(item.path.to_path_buf()),
         )
