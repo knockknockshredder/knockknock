@@ -1196,21 +1196,6 @@ fn validate_root_path(path: &Path, protection: &Protection) -> Result<(), ShredE
         .locations
         .check_requested(path, protection.protect_system_files)
         .map_err(protected)?;
-
-    let home = std::env::home_dir()
-        .ok_or_else(|| ShredError::ValidationFailed("home directory is unavailable".to_string()))?;
-    if path == home {
-        return Err(ShredError::refused(
-            FailureReason::ProtectedHome,
-            "the home directory is not a safe execution root",
-        ));
-    }
-    if !path.starts_with(&home) {
-        return Err(ShredError::refused(
-            FailureReason::ProtectedSystem,
-            "execution roots must be inside the home directory",
-        ));
-    }
     Ok(())
 }
 

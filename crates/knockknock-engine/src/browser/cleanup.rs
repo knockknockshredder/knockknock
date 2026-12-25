@@ -674,9 +674,9 @@ mod tests {
 
     // --- Command-level destructive tests (Task 3.3) ---------------------
     //
-    // Root execution confines roots to the home directory, so destructive
-    // fixtures live under a `.knockknock-browser-*` child of the real home
-    // directory and are removed on drop (same pattern as the engine root-execution tests).
+    // Destructive fixtures live under a `.knockknock-browser-*` child of the
+    // real home directory and are removed on drop (same pattern as the engine
+    // root-execution tests).
 
     #[cfg(feature = "disposable-tests")]
     struct TempHome(PathBuf);

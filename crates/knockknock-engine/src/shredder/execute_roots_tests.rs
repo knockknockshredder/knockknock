@@ -13,8 +13,7 @@ use crate::shredder::types::{DeletionMethod, DeletionPolicy, FailureReason, Writ
 use std::path::PathBuf;
 use std::sync::Arc;
 
-/// A real directory under the real home directory (root execution refuses
-/// roots outside the home directory), removed on drop.
+/// A real directory under the real home directory, removed on drop.
 ///
 /// The fixture lives at depth 5 under home (`home/.knockknock-task11-*/
 /// inner/`): the Windows adapter opens the parent-of-parent of a file root

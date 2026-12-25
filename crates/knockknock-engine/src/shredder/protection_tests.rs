@@ -16,7 +16,7 @@ use std::sync::Arc;
 const CONTENT: &[u8] = b"must stay";
 
 /// `guarded/inner/file` (registered as a system folder) and `mine/file`,
-/// under the real home because execution refuses roots outside it.
+/// under the real home directory.
 struct Fixture {
     directory: tempfile::TempDir,
 }
@@ -442,7 +442,7 @@ mod windows {
             ),
             Ok(())
         );
-        // Outside the home by name, which the home-only rule refuses as well.
+        // The protected folder stays refused when another drive names it.
         let root = execute(&protection, &through, TargetKind::File);
         assert!(!root.root_removed);
         fixture.assert_untouched();

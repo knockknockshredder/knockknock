@@ -611,8 +611,7 @@ fn home_child(name: &str) -> PathBuf {
     std::env::home_dir().expect("home directory").join(name)
 }
 
-/// A temporary directory under the real home directory (root execution
-/// refuses roots outside home), removed on drop.
+/// A temporary directory under the real home directory, removed on drop.
 #[cfg(feature = "disposable-tests")]
 struct TempHomeDir(PathBuf);
 
@@ -1109,14 +1108,17 @@ fn failed(root: &RootResultDto) -> Vec<(PathBuf, FailureReason, bool)> {
 fn rejects_unsafe_roots_before_opening_or_mutation() {
     let io = FakeIo::new();
     let shredder = FakeShredder::new();
-    let home = std::env::home_dir().unwrap();
 
+    let root_path = if cfg!(windows) {
+        Path::new(r"C:\")
+    } else {
+        Path::new("/")
+    };
     let result = run(
         request(&[
             (Path::new("relative"), TargetKind::Directory),
-            (Path::new("/"), TargetKind::Directory),
-            (&home, TargetKind::Directory),
-            (Path::new("/definitely/outside/home"), TargetKind::Directory),
+            (root_path, TargetKind::Directory),
+            (Path::new("/a/../b"), TargetKind::Directory),
         ]),
         &io,
         &shredder,
@@ -1127,10 +1129,38 @@ fn rejects_unsafe_roots_before_opening_or_mutation() {
         .iter()
         .all(|root| root.status == RootStatus::Failed && root.failures.len() == 1));
     assert_eq!(
+        result.roots[0].failures[0].reason,
+        FailureReason::InvalidPath
+    );
+    assert_eq!(
+        result.roots[1].failures[0].reason,
+        FailureReason::ProtectedMountRoot
+    );
+    assert_eq!(
         result.roots[2].failures[0].reason,
-        FailureReason::ProtectedHome
+        FailureReason::InvalidPath
     );
     assert!(io.events().lock().unwrap().calls.is_empty());
+}
+
+#[test]
+fn accepts_a_root_outside_home() {
+    let root = if cfg!(windows) {
+        PathBuf::from(r"C:\definitely\outside\home\file")
+    } else {
+        PathBuf::from("/definitely/outside/home/file")
+    };
+    let io = FakeIo::new().root(root.clone(), 1, regular(1));
+
+    let result = run(
+        request(&[(&root, TargetKind::File)]),
+        &io,
+        &FakeShredder::new(),
+    );
+
+    assert_eq!(result.roots[0].status, RootStatus::Overwritten);
+    assert!(result.roots[0].root_removed);
+    assert_eq!(io.count("unlink"), 1);
 }
 
 #[test]
