@@ -187,6 +187,62 @@ jobs:
             throw 'the FAT test did not run'
           }
 
+      - name: Run whole-volume tests on virtual disks (Windows)
+        if: matrix.platform == 'windows-latest'
+        shell: pwsh
+        env:
+          KNOCKKNOCK_DISPOSABLE: "1"
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $holder = "$env:RUNNER_TEMP\mount-holder"
+          New-Item -ItemType Directory -Force "$holder\mounted" | Out-Null
+          foreach ($volume in @(@('root', 'P'), @('mounted', 'Q'))) {
+            $name, $letter = $volume
+            if (Test-Path "${letter}:\") { throw "drive $letter is already in use" }
+            $lines = @(
+              "create vdisk file=`"$env:RUNNER_TEMP\$name.vhd`" maximum=128 type=expandable"
+              'attach vdisk'
+              'create partition primary'
+              'format fs=ntfs quick'
+              "assign letter=$letter"
+            )
+            if ($name -eq 'mounted') { $lines += "assign mount=`"$holder\mounted`"" }
+            $script = "$env:RUNNER_TEMP\$name.diskpart"
+            $lines | Set-Content $script
+            diskpart /s $script
+            if ($LASTEXITCODE -ne 0) { throw "diskpart failed for $name" }
+          }
+          $env:KNOCKKNOCK_ROOT_VOLUME = 'P:\'
+          $env:KNOCKKNOCK_MOUNT_HOLDER = $holder
+          $env:KNOCKKNOCK_MOUNTED_LETTER = 'Q:\'
+          $log = "$env:RUNNER_TEMP\volumes.log"
+          cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine `
+            --features disposable-tests --lib on_a_disposable_volume `
+            -- --ignored --test-threads=1 --nocapture 2>&1 | Tee-Object $log
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          if (-not (Select-String -Path $log -Pattern '^test result: ok\. 4 passed' -Quiet)) {
+            throw 'the whole-volume tests did not run'
+          }
+
+      - name: Run the whole-volume test on a loop mount (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04'
+        env:
+          KNOCKKNOCK_DISPOSABLE: "1"
+        run: |
+          set -euo pipefail
+          image="$RUNNER_TEMP/root-volume.img"
+          mount="$RUNNER_TEMP/root-volume"
+          truncate -s 64M "$image"
+          mkfs.ext4 -q "$image"
+          mkdir "$mount"
+          sudo mount -o loop "$image" "$mount"
+          trap 'sudo umount "$mount"' EXIT
+          sudo chown "$(id -u):$(id -g)" "$mount"
+          KNOCKKNOCK_ROOT_VOLUME="$mount" cargo test --manifest-path src-tauri/Cargo.toml \
+            -p knockknock-engine --features disposable-tests --lib on_a_disposable_volume \
+            -- --ignored --test-threads=1 --nocapture 2>&1 | tee "$RUNNER_TEMP/volume.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/volume.log"
+
   raw-disk:
     strategy:
       fail-fast: false

@@ -671,3 +671,266 @@ fn a_read_only_file_whose_removal_fails_keeps_its_mode() {
         "the original read-only mode must be restored"
     );
 }
+
+// Whole volumes. A CI step prepares disposable ones and names them in the
+// environment; these tests never run otherwise.
+
+/// A folder or volume the CI step prepared. A system root is never one.
+#[cfg(any(windows, target_os = "linux"))]
+fn prepared(variable: &str) -> PathBuf {
+    crate::test_support::require_disposable();
+    let path = PathBuf::from(std::env::var_os(variable).unwrap_or_else(|| panic!("{variable}")));
+    assert!(
+        path.parent().is_some() || cfg!(windows),
+        "never a Unix system root"
+    );
+    #[cfg(windows)]
+    assert!(!path
+        .to_string_lossy()
+        .to_ascii_uppercase()
+        .starts_with(&std::env::var("SystemDrive").expect("system drive")));
+    path
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+fn run_protection(
+    path: &std::path::Path,
+    kind: TargetKind,
+    protect_system_files: bool,
+) -> RootResultDto {
+    let journal_directory = tempfile::tempdir().expect("temporary journal directory");
+    let journal = JournalStore::at(journal_directory.path().join("journal.json"));
+    let mut result = execute_roots_core(
+        ExecuteRootsRequest {
+            roots: vec![root_request("volume", path, kind)],
+        },
+        DeletionPolicy {
+            method: DeletionMethod::Automatic,
+            write_check: WriteCheck::Off,
+        },
+        &Protection {
+            locations: ProtectedLocations::detect().expect("protected locations"),
+            protect_system_files,
+        },
+        Arc::new(NoopProgressReporter),
+        &CancellationToken::new(),
+        &journal,
+    );
+    result.roots.remove(0)
+}
+
+#[cfg(windows)]
+fn command(program: &str, arguments: &[&std::ffi::OsStr]) {
+    let status = std::process::Command::new(program)
+        .args(arguments)
+        .status()
+        .unwrap_or_else(|error| panic!("{program}: {error}"));
+    assert!(status.success(), "{program}: {status}");
+}
+
+#[cfg(any(windows, target_os = "linux"))]
+#[test]
+#[ignore = "needs a disposable volume in KNOCKKNOCK_ROOT_VOLUME"]
+fn on_a_disposable_volume_a_selected_root_loses_its_contents_and_stays() {
+    let volume = prepared("KNOCKKNOCK_ROOT_VOLUME");
+    let outside = tempfile::tempdir().expect("outside folder");
+    std::fs::write(outside.path().join("keep.txt"), b"outside").expect("outside file");
+    std::fs::create_dir(volume.join("folder")).expect("folder");
+    let files = [
+        volume.join("direct.txt"),
+        volume.join("locked.txt"),
+        volume.join("folder").join("inner.txt"),
+    ];
+    for file in &files {
+        std::fs::write(file, b"delete me").expect("write fixture");
+    }
+    set_read_only(&files[1], true);
+    let link = volume.join("link");
+    // What the volume keeps closed to this process.
+    #[cfg(target_os = "linux")]
+    let closed = {
+        std::os::unix::fs::symlink(outside.path(), &link).expect("link");
+        volume.join("lost+found")
+    };
+    #[cfg(windows)]
+    let closed = {
+        command(
+            "cmd",
+            &[
+                "/C".as_ref(),
+                "mklink".as_ref(),
+                "/J".as_ref(),
+                link.as_os_str(),
+                outside.path().as_os_str(),
+            ],
+        );
+        let closed = volume.join("closed");
+        std::fs::create_dir(&closed).expect("closed folder");
+        command(
+            "icacls",
+            &[
+                closed.as_os_str(),
+                "/deny".as_ref(),
+                "*S-1-1-0:(RD)".as_ref(),
+            ],
+        );
+        closed
+    };
+
+    let refused = run_protection(&volume, TargetKind::Directory, true);
+    assert_eq!(
+        failure_of(&refused, &volume),
+        FailureReason::ProtectedMountRoot
+    );
+    assert!(files.iter().all(|file| file.exists()), "nothing changed");
+
+    let result = run_protection(&volume, TargetKind::Directory, false);
+
+    println!("volume root result: {result:?}");
+    assert!(!result.root_removed);
+    assert!(volume.is_dir(), "the volume stays");
+    assert!(files.iter().all(|file| !file.exists()), "contents deleted");
+    assert!(!volume.join("folder").exists());
+    assert!(std::fs::symlink_metadata(&link).is_err(), "link removed");
+    assert_eq!(
+        std::fs::read(outside.path().join("keep.txt")).expect("outside file"),
+        b"outside"
+    );
+    assert_eq!(result.files_failed, 0);
+    failure_of(&result, &closed);
+    let system_folders =
+        ["System Volume Information", "$RECYCLE.BIN"].map(|name| volume.join(name));
+    for failure in &result.failures {
+        let path = PathBuf::from(&failure.path);
+        assert!(
+            path == closed || system_folders.iter().any(|folder| path.starts_with(folder)),
+            "unexpected failure: {failure:?}"
+        );
+    }
+    assert!(
+        result.recoverable_reasons.iter().all(|reason| reason.reason
+            != crate::shredder::types::RecoverableReason::RemovalNotConfirmed),
+        "{:?}",
+        result.recoverable_reasons
+    );
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "needs a volume mounted in KNOCKKNOCK_MOUNT_HOLDER"]
+fn on_a_disposable_volume_mounted_in_a_folder_the_parent_leaves_it() {
+    let holder = prepared("KNOCKKNOCK_MOUNT_HOLDER");
+    let letter = prepared("KNOCKKNOCK_MOUNTED_LETTER");
+    let mounted = holder.join("mounted");
+    let kept = letter.join("keep.txt");
+    std::fs::write(&kept, b"on the mounted volume").expect("write fixture");
+
+    for protect_system_files in [true, false] {
+        let own = holder.join("own.txt");
+        std::fs::write(&own, b"delete me").expect("write fixture");
+
+        let result = run_protection(&holder, TargetKind::Directory, protect_system_files);
+
+        assert_eq!(
+            failure_of(&result, &mounted),
+            FailureReason::ProtectedMountRoot
+        );
+        assert_eq!(result.failures.len(), 1, "{:?}", result.failures);
+        assert!(!own.exists());
+        assert!(mounted.join("keep.txt").exists(), "the mount stays");
+        assert_eq!(
+            std::fs::read(&kept).expect("mounted file"),
+            b"on the mounted volume"
+        );
+    }
+}
+
+/// A `subst` letter, removed on drop.
+#[cfg(windows)]
+struct Subst(PathBuf, String);
+
+#[cfg(windows)]
+impl Subst {
+    fn new(target: &std::path::Path) -> Self {
+        let letter = (b'S'..=b'Z')
+            .map(|letter| format!("{}:", letter as char))
+            .find(|letter| !std::path::Path::new(&format!("{letter}\\")).exists())
+            .expect("an unused drive letter");
+        command("subst", &[letter.as_ref(), target.as_os_str()]);
+        Subst(PathBuf::from(format!("{letter}\\")), letter)
+    }
+}
+
+#[cfg(windows)]
+impl Drop for Subst {
+    fn drop(&mut self) {
+        let _ = std::process::Command::new("subst")
+            .args([&self.1, "/D"])
+            .status();
+    }
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "creates a subst letter; disposable machines only"]
+fn on_a_disposable_volume_letter_for_a_system_folder_is_refused() {
+    crate::test_support::require_disposable();
+    let system = PathBuf::from(std::env::var_os("SystemRoot").expect("SystemRoot"));
+    let name = format!("knockknock-subst-{}.txt", std::process::id());
+    std::fs::write(system.join(&name), b"disposable").expect("write fixture");
+    let letter = Subst::new(&system);
+
+    // Only the disposable file and, with protection on, the letter itself.
+    let file = run_protection(&letter.0.join(&name), TargetKind::File, true);
+    let root = run_protection(&letter.0, TargetKind::Directory, true);
+    let survived = system.join(&name).exists();
+    let _ = std::fs::remove_file(system.join(&name));
+
+    assert_eq!(
+        failure_of(&file, &letter.0.join(&name)),
+        FailureReason::ProtectedSystem
+    );
+    assert_eq!(
+        failure_of(&root, &letter.0),
+        FailureReason::ProtectedMountRoot
+    );
+    assert!(survived);
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "creates a subst letter; disposable machines only"]
+fn on_a_disposable_volume_letter_for_a_share_is_refused_as_network() {
+    use crate::shredder::root_execution::{windows::WindowsSecureTreeIo, SecureTreeIo};
+
+    crate::test_support::require_disposable();
+    let folder = tempfile::tempdir().expect("shared folder");
+    std::fs::write(folder.path().join("keep.txt"), b"keep").expect("write fixture");
+    // The same folder through the administrative share of its drive.
+    let local = folder.path().to_str().expect("unicode temporary path");
+    let share = local.replacen(':', "$", 1);
+    let letter = Subst::new(std::path::Path::new(&format!("\\\\localhost\\{share}")));
+    let wide: Vec<u16> = letter
+        .0
+        .to_str()
+        .expect("drive root")
+        .encode_utf16()
+        .chain([0])
+        .collect();
+    // SAFETY: `wide` is NUL-terminated and the call only reads it.
+    let drive_type =
+        unsafe { windows_sys::Win32::Storage::FileSystem::GetDriveTypeW(wide.as_ptr()) };
+    println!("subst share drive type: {drive_type}");
+
+    let opened = WindowsSecureTreeIo::new()
+        .open_dir_nofollow(&letter.0)
+        .map(|_| ());
+    let result = run_protection(&letter.0, TargetKind::Directory, false);
+
+    assert_eq!(
+        opened.map_err(|error| error.failure_reason()),
+        Err(FailureReason::Network)
+    );
+    assert_eq!(failure_of(&result, &letter.0), FailureReason::Network);
+    assert!(folder.path().join("keep.txt").exists());
+}
