@@ -1191,3 +1191,93 @@ describe("typed execution results", () => {
     ).toBe(true);
   });
 });
+
+describe("unsaved removals", () => {
+  const COPY =
+    "The saved list was not updated. Removed items may return at the next start.";
+
+  const reports = () =>
+    latest.logEntries.filter((entry) => entry.message === COPY);
+
+  async function loadTwo() {
+    renderContext();
+    configureLoadedVault("v2", [target("C:\\a.txt"), target("C:\\b.txt")]);
+    await act(async () => {
+      await latest.loadVault("pin");
+    });
+  }
+
+  function failSaves() {
+    invokeMock.mockImplementation((command: string) =>
+      command === "save_vault"
+        ? Promise.reject(new Error("disk full"))
+        : Promise.resolve(undefined)
+    );
+  }
+
+  it("reports a failed save after an item is removed, and keeps the warning", async () => {
+    await loadTwo();
+    failSaves();
+
+    await act(async () => latest.removeFile(latest.files[0]!.id));
+
+    expect(reports()).toHaveLength(1);
+    expect(reports()[0]).toMatchObject({ level: "warning", retain: true });
+  });
+
+  it("reports a failed save after the list is cleared", async () => {
+    await loadTwo();
+    failSaves();
+
+    await act(async () => latest.clearFiles());
+
+    expect(reports()).toHaveLength(1);
+  });
+
+  it.each(["save after an added item", "save after an earlier removal"])(
+    "reports once when a removal waits behind a failing %s",
+    async (first) => {
+      await loadTwo();
+      const save = deferred<void>();
+      invokeMock.mockImplementation((command: string) =>
+        command === "save_vault" ? save.promise : Promise.resolve(undefined)
+      );
+      await act(async () => {
+        if (first === "save after an added item") {
+          latest.addFiles([readyFile("C:\\c.txt")]);
+        } else {
+          latest.removeFile(latest.files[1]!.id);
+        }
+      });
+      await act(async () => latest.removeFile(latest.files[0]!.id));
+
+      await act(async () => save.reject(new Error("disk full")));
+
+      expect(reports()).toHaveLength(1);
+    }
+  );
+
+  it("does not report a failed save that removed nothing", async () => {
+    await loadTwo();
+    failSaves();
+
+    await act(async () => latest.addFiles([readyFile("C:\\c.txt")]));
+
+    expect(reports()).toHaveLength(0);
+  });
+
+  it("leaves a failed save of deletion results to its caller", async () => {
+    await loadTwo();
+    failSaves();
+
+    await act(async () => {
+      await latest
+        .applyRootResults([
+          resultFor(latest.files, "C:\\a.txt", "overwritten", true),
+        ])
+        .catch(() => {});
+    });
+
+    expect(reports()).toHaveLength(0);
+  });
+});

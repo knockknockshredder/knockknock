@@ -16,6 +16,10 @@ import {
   isStoppedPartway,
 } from "@/lib/outcome-copy";
 import { isWindows } from "@/lib/utils";
+import {
+  DELETED_ITEMS_NOT_SAVED_COPY,
+  SavedListSaveError,
+} from "@/lib/vault-errors";
 import { PinVerify } from "@/components/settings/PinVerify";
 import type {
   BatchRootResult,
@@ -430,6 +434,7 @@ export function ShredSection() {
       browserProfilesFailed: 0,
       browserProfilesCancelled: 0,
       hasWriteCheckFailure: false,
+      savedListFailed: false,
       stopped: false,
     };
 
@@ -558,7 +563,16 @@ export function ShredSection() {
         recordRootOutcome(report);
         // Apply typed per-root results: destroyed roots with root_removed are
         // removed from the list, everything else is retained with error details.
-        await applyRootResults(report.roots);
+        try {
+          await applyRootResults(report.roots);
+        } catch (err) {
+          if (!(err instanceof SavedListSaveError)) throw err;
+          // The items are deleted either way, so the run goes on.
+          outcome.savedListFailed = true;
+          addLogEntry("warning", DELETED_ITEMS_NOT_SAVED_COPY, {
+            retain: true,
+          });
+        }
 
         // The backend token is authoritative between destructive phases. Check
         // after persistence has applied the root results, immediately before
@@ -647,7 +661,9 @@ export function ShredSection() {
         outcome.notStarted > 0 ||
         outcome.stoppedPartway > 0 ||
         outcome.browserProfilesCancelled > 0;
-      const cleanSuccess = !hasFailures && !wasStopped && !outcome.hasWriteCheckFailure;
+      const hasWarnings =
+        outcome.hasWriteCheckFailure || outcome.savedListFailed;
+      const cleanSuccess = !hasFailures && !wasStopped && !hasWarnings;
 
       if (wasStopped) {
         addLogEntry("warning", `Stopped: ${summary}`);
@@ -661,7 +677,7 @@ export function ShredSection() {
           title: "Deletion Completed with Issues",
           body: summary,
         }).catch(() => {});
-      } else if (outcome.hasWriteCheckFailure) {
+      } else if (hasWarnings) {
         addLogEntry("warning", `Completed with warnings: ${summary}`);
         invoke("send_notification", {
           title: "Deletion Completed with Warnings",

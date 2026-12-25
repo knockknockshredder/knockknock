@@ -1435,6 +1435,106 @@ describe("ShredSection policy wiring", () => {
     expect(invokeMock).not.toHaveBeenCalledWith("shred_browser_data", expect.anything());
   });
 
+  it.each([false, true])(
+    "finishes the run when the saved list cannot be updated (Stop: %s)",
+    async (stop) => {
+      const resultSave = deferred<void>();
+      let executed = false;
+      let failingSaves = 0;
+      browserState.browsers = [
+        {
+          id: "chrome",
+          name: "Chrome",
+          icon: "",
+          isRunning: false,
+          profiles: [
+            {
+              id: "p1",
+              name: "Default",
+              path: "C:\\chrome\\default",
+              size: 1,
+              selected: true,
+            },
+          ],
+        },
+      ];
+      invokeMock.mockImplementation((command: string, args?: unknown) => {
+        if (command === "vault_exists") return Promise.resolve(true);
+        if (command === "load_vault") {
+          return Promise.resolve({
+            source_schema: "v2",
+            migration_required: false,
+            targets: [target("C:\\a.txt")],
+          });
+        }
+        if (command === "validate_targets") return Promise.resolve([metadata("C:\\a.txt")]);
+        if (command === "is_pin_enabled") return Promise.resolve(false);
+        if (command === "get_all_drive_info") return Promise.resolve([]);
+        if (command === "execute_roots") {
+          const [root] = (args as { request: { roots: Array<{ target_id: string }> } })
+            .request.roots;
+          executed = true;
+          return Promise.resolve({
+            roots: [{ ...rootResult("overwritten"), target_id: root!.target_id }],
+          });
+        }
+        if (command === "shred_browser_data") {
+          return Promise.resolve({ roots: [rootResult("overwritten")] });
+        }
+        // The save of the deletion results fails.
+        if (command === "save_vault" && executed) {
+          failingSaves += 1;
+          return resultSave.promise;
+        }
+        if (command === "is_shred_operation_cancelled") return Promise.resolve(false);
+        if (command === "check_browser_running_states") return Promise.resolve([]);
+        return Promise.resolve(undefined);
+      });
+
+      render(
+        <ShredProvider>
+          <ShredSection />
+          <Probe />
+        </ShredProvider>
+      );
+      await act(async () => {
+        await latest.loadVault("pin");
+      });
+      const user = userEvent.setup();
+      await user.click(screen.getByRole("button", { name: /Delete Selected/ }));
+      await user.click(await screen.findByRole("button", { name: "DELETE" }));
+      await waitFor(() => expect(failingSaves).toBe(1));
+      if (stop) {
+        await user.click(screen.getByRole("button", { name: "Stop Processing" }));
+        await waitFor(() => expect(invokeMock).toHaveBeenCalledWith("cancel_shred"));
+      }
+      await act(async () => resultSave.reject(new Error("disk full")));
+      await waitFor(() => expect(latest.isShredding).toBe(false));
+
+      const messages = latest.logEntries.map((entry) => entry.message);
+      expect(
+        messages.filter((message) => /saved list/i.test(message))
+      ).toEqual([
+        "The saved list was not updated. Deleted items may still be listed at the next start.",
+      ]);
+      expect(messages.join("\n")).not.toContain("terminated unexpectedly");
+      expect(messages).toContain(
+        stop
+          ? "Stopped: 1 removed, 0 failed, 0 not started; 0 browser profiles completed, 0 failed, 0 cancelled"
+          : "Completed with warnings: 1 removed, 0 failed, 0 not started; 1 browser profiles completed, 0 failed, 0 cancelled"
+      );
+      expect(
+        invokeMock.mock.calls.filter(([command]) => command === "shred_browser_data")
+      ).toHaveLength(stop ? 0 : 1);
+      expect(invokeMock).toHaveBeenCalledWith(
+        "send_notification",
+        expect.objectContaining({
+          title: stop ? "Deletion Stopped" : "Deletion Completed with Warnings",
+        })
+      );
+    }
+  );
+
   it("keeps Stop effective while the vault flush is pending because the shared operation starts first", async () => {
     const vaultSave = deferred<void>();
     invokeMock.mockImplementation((command: string) => {

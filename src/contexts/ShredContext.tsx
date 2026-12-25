@@ -12,7 +12,9 @@ import { invoke } from "@tauri-apps/api/core";
 import { isNextRunTarget } from "@/lib/shred-targets";
 import {
   isVaultSaveError,
+  REMOVED_ITEMS_NOT_SAVED_COPY,
   SAVED_LIST_ERASE_FAILED_COPY,
+  SavedListSaveError,
   VAULT_SAVE_ERROR_PREFIX,
 } from "@/lib/vault-errors";
 import type {
@@ -49,6 +51,8 @@ interface VaultSnapshot {
   readonly pinEpoch: number;
   readonly pin: string;
   readonly targets: readonly VaultTarget[];
+  /** A failed save of this snapshot must say that removals may return. */
+  readonly reportFailure?: boolean;
 }
 
 interface WriterError {
@@ -147,6 +151,8 @@ export function ShredProvider({ children }: { children: ReactNode }) {
   const loadingRef = useRef(false);
   const revisionRef = useRef(0);
   const persistedRevisionRef = useRef(0);
+  // The user took something out of the saved list and it is not queued yet.
+  const removalRef = useRef(false);
   const pinEpochRef = useRef(0);
   const queuedSnapshotRef = useRef<VaultSnapshot | null>(null);
   const writerPromiseRef = useRef<Promise<void> | null>(null);
@@ -187,7 +193,17 @@ export function ShredProvider({ children }: { children: ReactNode }) {
     });
   }, []);
 
+  const noteRemoval = useCallback((removed: ShredFile[]) => {
+    if (
+      !writerLockedRef.current &&
+      removed.some((file) => !leavesSavedList(file))
+    ) {
+      removalRef.current = true;
+    }
+  }, []);
+
   const removeFile = useCallback((id: string) => {
+    noteRemoval(filesRef.current.filter((file) => file.id === id));
     setFiles((previous) => {
       const removed = previous.find((file) => file.id === id);
       if (removed) targetKindsRef.current.delete(removed.path);
@@ -195,13 +211,14 @@ export function ShredProvider({ children }: { children: ReactNode }) {
       filesRef.current = next;
       return next;
     });
-  }, []);
+  }, [noteRemoval]);
 
   const clearFiles = useCallback(() => {
+    noteRemoval(filesRef.current);
     targetKindsRef.current.clear();
     filesRef.current = [];
     setFiles([]);
-  }, []);
+  }, [noteRemoval]);
 
   const addLogEntry = useCallback(
     (level: LogEntry["level"], message: string, options?: { retain: boolean }) => {
@@ -337,10 +354,16 @@ export function ShredProvider({ children }: { children: ReactNode }) {
           continue;
         }
         const queued = readQueuedSnapshot(queuedSnapshotRef);
-        const queuedRevision = queued?.revision;
-        if (queuedRevision === undefined || queuedRevision < snapshot.revision) {
-          queuedSnapshotRef.current = snapshot;
+        // One report for the failed save, whichever snapshot held the
+        // removal; a later attempt at the same removal stays quiet.
+        if (snapshot.reportFailure || queued?.reportFailure) {
+          addLogEntry("warning", REMOVED_ITEMS_NOT_SAVED_COPY, {
+            retain: true,
+          });
         }
+        const kept =
+          queued && queued.revision >= snapshot.revision ? queued : snapshot;
+        queuedSnapshotRef.current = { ...kept, reportFailure: false };
         writerErrorRef.current = {
           revision: snapshot.revision,
           pinEpoch: snapshot.pinEpoch,
@@ -352,6 +375,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
 
       if (snapshot.pinEpoch !== pinEpochRef.current) continue;
 
+      removalRef.current = false;
       clearVaultSaveErrors();
 
       persistedRevisionRef.current = Math.max(
@@ -372,7 +396,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         persistedRevisionRef.current >= revisionRef.current ? "clean" : "dirty"
       );
     }
-  }, [clearVaultSaveErrors, reportEraseWarning]);
+  }, [addLogEntry, clearVaultSaveErrors, reportEraseWarning]);
 
   const startWriter = useCallback(
     (forceRetry = false): Promise<void> => {
@@ -418,7 +442,9 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         queued.pinEpoch !== snapshot.pinEpoch ||
         queued.revision <= snapshot.revision
       ) {
-        queuedSnapshotRef.current = snapshot;
+        queuedSnapshotRef.current = queued?.reportFailure
+          ? { ...snapshot, reportFailure: true }
+          : snapshot;
       }
 
       if (!writerPromiseRef.current) {
@@ -789,7 +815,7 @@ export function ShredProvider({ children }: { children: ReactNode }) {
         );
         filesRef.current = withSaveError;
         setFiles(withSaveError);
-        throw error;
+        throw new SavedListSaveError(error.message);
       }
     },
     [createSnapshot, flushRevision, queueSnapshot]
@@ -812,10 +838,17 @@ export function ShredProvider({ children }: { children: ReactNode }) {
     }
 
     const revision = ++revisionRef.current;
+    const snapshot = createSnapshot(
+      vaultPinRef.current,
+      pinEpochRef.current,
+      revision,
+      files
+    );
     queueSnapshot(
-      createSnapshot(vaultPinRef.current, pinEpochRef.current, revision, files),
+      { ...snapshot, reportFailure: removalRef.current },
       false
     );
+    removalRef.current = false;
   }, [createSnapshot, files, isShredding, queueSnapshot]);
 
   useEffect(() => {
