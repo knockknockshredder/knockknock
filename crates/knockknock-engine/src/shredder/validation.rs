@@ -167,30 +167,51 @@ pub fn is_network_drive(path: &Path) -> bool {
     }
     #[cfg(unix)]
     {
-        let mounts = match std::fs::read_to_string("/proc/mounts") {
-            Ok(m) => m,
-            Err(_) => return false,
-        };
+        // An unreadable list decides nothing here; deletion checks the volume
+        // of every opened handle again.
+        crate::shredder::policy::mounts().is_ok_and(|(points, _)| on_network_mount(path, &points))
+    }
+}
 
-        let path_str = path.to_string_lossy();
-        let mut best_match = "";
-        let mut best_fs_type = "";
+/// Whether the mount that holds `path` is a network filesystem.
+#[cfg(any(unix, test))]
+fn on_network_mount(path: &Path, points: &[(PathBuf, bool)]) -> bool {
+    // `Path::starts_with` compares whole components. The last of several
+    // mounts on one point is the visible one.
+    points
+        .iter()
+        .filter(|(point, _)| path.starts_with(point))
+        .max_by_key(|(point, _)| point.components().count())
+        .is_some_and(|&(_, network)| network)
+}
 
-        for line in mounts.lines() {
-            let parts: Vec<&str> = line.split_whitespace().collect();
-            if parts.len() >= 3 {
-                let mount_point = parts[1];
-                let fs_type = parts[2];
-                if path_str.starts_with(mount_point) && mount_point.len() > best_match.len() {
-                    best_match = mount_point;
-                    best_fs_type = fs_type;
-                }
-            }
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_network_mount_holds_only_what_lies_inside_it() {
+        // The later of two mounts on one point is the visible one.
+        let points = [
+            ("/", false),
+            ("/home/u/share", true),
+            ("/mnt/auto", false),
+            ("/mnt/auto", true),
+        ]
+        .map(|(point, network)| (PathBuf::from(point), network));
+        for (path, network) in [
+            ("/home/u/share", true),
+            ("/home/u/share/file", true),
+            ("/home/u/share-local", false),
+            ("/home/u/share-local/file", false),
+            ("/home/u/file", false),
+            ("/mnt/auto/file", true),
+        ] {
+            assert_eq!(
+                on_network_mount(Path::new(path), &points),
+                network,
+                "{path}"
+            );
         }
-
-        matches!(
-            best_fs_type,
-            "nfs" | "nfs4" | "cifs" | "smbfs" | "sshfs" | "afs" | "ncp" | "ncpfs"
-        )
     }
 }
