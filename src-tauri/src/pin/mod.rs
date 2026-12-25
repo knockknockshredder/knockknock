@@ -366,11 +366,13 @@ fn change_pin_with_rekey(
                     erase_warning: change.map(|_| EraseWarning::SavedListEraseFailed),
                 });
             }
+            let restored = config::load_pin_hash()?.as_deref() == Some(old_hash.as_str());
             Err(match rollback {
-                Ok(()) => rekey_error,
-                Err(rollback_error) => format!(
+                // A rollback that failed with the old hash in place is done.
+                Err(rollback_error) if !restored => format!(
                     "PIN rekey failed: {rekey_error}; PIN hash rollback failed: {rollback_error}"
                 ),
+                _ => rekey_error,
             })
         }
     }
@@ -1507,6 +1509,43 @@ mod tests {
 
         assert!(hashes_in(&kept, "\"failed_attempts\": 1"));
         std::fs::remove_file(kept).unwrap();
+        clean_slate();
+    }
+
+    #[test]
+    fn a_replaced_pin_hash_is_overwritten() {
+        clean_slate();
+        setup_pin(None, OLD).unwrap();
+        let old_hash = config::load_pin_hash().unwrap().unwrap();
+        let kept = data_file("kept.json");
+        let _ = std::fs::remove_file(&kept);
+        std::fs::hard_link(data_file("pin.json"), &kept).unwrap();
+
+        change_pin(OLD.to_string(), NEW.to_string()).unwrap();
+
+        assert!(!hashes_in(&kept, &old_hash));
+        std::fs::remove_file(kept).unwrap();
+        clean_slate();
+    }
+
+    #[test]
+    fn a_rollback_that_is_in_place_but_not_synced_reports_only_the_rekey_error() {
+        for saved_list in [false, true] {
+            clean_slate();
+            setup_pin(None, OLD).unwrap();
+            if saved_list {
+                store().save_v2(&targets(), OLD).unwrap();
+            }
+
+            let error = change_with(|_, _| {
+                config::faults::PIN_SYNC_FAILS.set(true);
+                Err("injected rekey failure".to_string())
+            });
+
+            config::faults::PIN_SYNC_FAILS.set(false);
+            assert_eq!(error.unwrap_err(), "injected rekey failure");
+            assert_only(OLD, NEW);
+        }
         clean_slate();
     }
 }
