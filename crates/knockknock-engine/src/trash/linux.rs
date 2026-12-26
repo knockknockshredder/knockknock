@@ -106,6 +106,12 @@ fn scan_mount_trash(topdir: &Path, uid: u32, seen: &mut HashSet<(u64, u64)>) -> 
     if accessat(CWD, topdir, Access::EXEC_OK, AtFlags::empty()) == Err(Errno::ACCESS) {
         return None;
     }
+    // A bind-mounted file can be a mount point, but it cannot hold a Trash.
+    // If its kind cannot be determined, keep going and report the read error.
+    match std::fs::symlink_metadata(topdir) {
+        Ok(metadata) if !metadata.is_dir() => return None,
+        Ok(_) | Err(_) => {}
+    }
     let mut folders = Vec::new();
     let mut failed = None;
     match shared_dir(topdir, uid) {
@@ -475,6 +481,15 @@ mod tests {
         let temp = tempdir();
         let mount = temp.path().join("mount");
         fs::create_dir(&mount).unwrap();
+        assert!(mount_trash(&mount, uid()).is_none());
+    }
+
+    #[test]
+    fn a_mount_point_that_is_not_a_folder_is_left_out() {
+        let temp = tempdir();
+        let mount = temp.path().join("mount-file");
+        fs::write(&mount, b"#!/bin/sh\n").unwrap();
+        set_mode(&mount, 0o755);
         assert!(mount_trash(&mount, uid()).is_none());
     }
 }
