@@ -24,6 +24,8 @@ mod modal;
 mod model;
 mod notice;
 mod pin_entry;
+#[cfg_attr(not(test), allow(dead_code))] // wired by later map/list/log tasks
+mod progress;
 mod rename;
 mod run;
 pub mod session;
