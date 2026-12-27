@@ -546,6 +546,10 @@ impl Selection {
         self.before[i]
     }
 
+    pub fn offsets(&self) -> &[u64] {
+        &self.before
+    }
+
     /// The entry that file number `n` of the whole selection belongs to.
     #[cfg_attr(not(any(test, feature = "driver")), allow(dead_code))]
     pub fn item_of_file(&self, n: u64) -> usize {
@@ -574,7 +578,6 @@ impl Selection {
                 self.before.push(self.files + part.files);
                 self.squares.push(Square {
                     files: entry.files,
-                    outcome: entry.outcome,
                     single_file: entry.kind == Kind::File,
                 });
                 part.files += entry.files;

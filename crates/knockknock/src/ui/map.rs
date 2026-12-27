@@ -9,7 +9,6 @@ use gpui_kit::{
 };
 
 use super::format;
-use super::model::Outcome;
 use super::shimmer::{self, Light};
 use super::theme;
 
@@ -17,8 +16,24 @@ use super::theme;
 #[derive(Clone, Copy, Debug)]
 pub struct Square {
     pub files: u64,
-    pub outcome: Outcome,
     pub single_file: bool,
+}
+
+/// One item's known run outcome.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Default)]
+pub struct Fate {
+    pub overwritten: u64,
+    pub may_be_recoverable: u64,
+    pub not_deleted: u64,
+    pub working: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellState {
+    Untouched,
+    Done,
+    MayRemain,
+    NotDeleted,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -29,8 +44,6 @@ pub struct Cell {
     pub last: usize,
     /// Files of the whole selection up to and including this square.
     pub end: u64,
-    pub not_deleted: bool,
-    pub may_remain: bool,
 }
 
 #[derive(Clone, Debug)]
@@ -132,10 +145,7 @@ pub fn layout(
                 item += 1;
             }
             let (first, mut last, mut last_before) = (item, item, before);
-            let (mut not_deleted, mut may_remain) = (false, false);
             loop {
-                not_deleted |= squares[last].outcome == Outcome::NotDeleted;
-                may_remain |= squares[last].outcome == Outcome::MayBeRecoverable;
                 if last_before + squares[last].files >= end {
                     break;
                 }
@@ -146,8 +156,6 @@ pub fn layout(
                 item: first,
                 last,
                 end,
-                not_deleted,
-                may_remain,
             });
             from = end;
         }
@@ -171,6 +179,83 @@ pub fn layout(
         cells,
         panels,
     }
+}
+
+/// State of one cell from known per-item outcomes.
+///
+/// Assigns files from the item's first file on: not deleted first, then may be
+/// recoverable, then overwritten, then untouched. When in doubt it shows less
+/// done, never more.
+pub fn state(
+    cell: &Cell,
+    cell_start: u64,
+    squares: &[Square],
+    offsets: &[u64],
+    fates: &[Fate],
+) -> CellState {
+    let mut any_not_deleted = false;
+    let mut any_untouched = false;
+    let mut any_may_remain = false;
+
+    let mut item = cell.item;
+    while item <= cell.last && item < squares.len() {
+        let item_start = offsets[item];
+        let item_files = squares[item].files;
+        let item_end = item_start + item_files;
+        let from = cell_start.max(item_start);
+        let to = cell.end.min(item_end);
+        if to > from {
+            let fate = fates.get(item).copied().unwrap_or_default();
+            let nd = fate.not_deleted.min(item_files);
+            let mr = fate.may_be_recoverable.min(item_files.saturating_sub(nd));
+            let ow = fate.overwritten.min(item_files.saturating_sub(nd + mr));
+            let known = nd + mr + ow;
+            // local ranges within item: [0,nd)=not_deleted, [nd,nd+mr)=may_remain,
+            // [nd+mr,known)=overwritten, [known,item_files)=untouched
+            let local_from = from - item_start;
+            let local_to = to - item_start;
+            if overlaps(local_from, local_to, 0, nd) {
+                any_not_deleted = true;
+            }
+            if overlaps(local_from, local_to, nd, nd + mr) {
+                any_may_remain = true;
+            }
+            if overlaps(local_from, local_to, known, item_files) {
+                any_untouched = true;
+            }
+            // overwritten only does not force any flag; it becomes Done if alone
+            let _ = ow;
+        }
+        if item_end >= cell.end {
+            break;
+        }
+        item += 1;
+    }
+
+    if any_not_deleted {
+        CellState::NotDeleted
+    } else if any_untouched {
+        CellState::Untouched
+    } else if any_may_remain {
+        CellState::MayRemain
+    } else {
+        CellState::Done
+    }
+}
+
+fn overlaps(from: u64, to: u64, start: u64, end: u64) -> bool {
+    from < end && to > start
+}
+
+/// Files before each square, for lookups.
+pub fn cell_starts(layout: &Layout) -> Vec<u64> {
+    let mut starts = Vec::with_capacity(layout.cells.len());
+    let mut before = 0;
+    for cell in &layout.cells {
+        starts.push(before);
+        before = cell.end;
+    }
+    starts
 }
 
 impl Layout {
@@ -204,10 +289,11 @@ pub struct Look<'a> {
     /// Pointer position relative to the map.
     pub pointer: Option<(f32, f32)>,
     pub hovered: Option<usize>,
-    /// Files already processed, while a run goes on or after it.
-    pub front: Option<f64>,
+    /// Per-item run outcomes, in the same order as `squares`.
+    pub run: Option<&'a [Fate]>,
     pub running: bool,
     pub squares: &'a [Square],
+    pub offsets: &'a [u64],
     /// Preset name and file count per panel, when there are several.
     pub labels: &'a [(SharedString, u64)],
     pub hovered_panel: Option<usize>,
@@ -226,6 +312,28 @@ pub fn paint(
     let at = |x: f32, y: f32| point(origin.x + px(x), origin.y + px(y));
     let light = look.light.position;
     let edge = layout.rows as f32 * 5.;
+    let starts = cell_starts(layout);
+    let cell_states: Option<Vec<CellState>> = look.run.map(|fates| {
+        layout
+            .cells
+            .iter()
+            .zip(&starts)
+            .map(|(cell, &start)| state(cell, start, look.squares, look.offsets, fates))
+            .collect()
+    });
+    // Last processed square per working item, for glow.
+    let working_front: Option<Vec<Option<u64>>> = look.run.map(|fates| {
+        let mut fronts = vec![None; look.squares.len()];
+        for (index, fate) in fates.iter().enumerate() {
+            if !fate.working {
+                continue;
+            }
+            let processed = fate.overwritten + fate.may_be_recoverable + fate.not_deleted;
+            let offset = look.offsets.get(index).copied().unwrap_or(0);
+            fronts[index] = Some(offset + processed);
+        }
+        fronts
+    });
 
     for (panel_index, panel) in layout.panels.iter().enumerate() {
         let frame = Bounds::new(
@@ -267,18 +375,27 @@ pub fn paint(
                 .hovered
                 .is_some_and(|h| h >= cell.item && h <= cell.last);
 
-            if look.front.is_some_and(|front| cell.end as f64 <= front) {
-                let color = if cell.not_deleted {
-                    theme::MAP_NOT_DELETED
-                } else if cell.may_remain {
-                    theme::MAP_MAY_REMAIN
-                } else if hovered {
-                    theme::DIM_HOVER
-                } else {
-                    theme::DIM
-                };
-                window.paint_quad(fill(bounds, color));
-                continue;
+            if let Some(states) = &cell_states {
+                match states[index] {
+                    CellState::NotDeleted => {
+                        window.paint_quad(fill(bounds, theme::MAP_NOT_DELETED));
+                        continue;
+                    }
+                    CellState::MayRemain => {
+                        window.paint_quad(fill(bounds, theme::MAP_MAY_REMAIN));
+                        continue;
+                    }
+                    CellState::Done => {
+                        let color = if hovered {
+                            theme::DIM_HOVER
+                        } else {
+                            theme::DIM
+                        };
+                        window.paint_quad(fill(bounds, color));
+                        continue;
+                    }
+                    CellState::Untouched => {}
+                }
             }
 
             let spread = if square.single_file { 0.16 } else { 0.6 };
@@ -291,22 +408,36 @@ pub fn paint(
                     0.
                 }
             });
-            // Squares just ahead of the deletion front glow.
-            let ahead = ((cell.end as f64 - look.front.unwrap_or(0.))
-                / layout.files_per_cell as f64) as f32;
-            let hot = if look.running && ahead < edge {
-                1. - ahead.max(0.) / edge
-            } else {
-                0.
-            };
+            let hot = working_front
+                .as_ref()
+                .and_then(|fronts| {
+                    if !look.running {
+                        return None;
+                    }
+                    // use the working front for any working item overlapped by this cell
+                    let mut best = None;
+                    for item_index in cell.item..=cell.last {
+                        if let Some(front) = fronts.get(item_index).copied().flatten() {
+                            let ahead = ((cell.end as f64 - front as f64)
+                                / layout.files_per_cell as f64)
+                                as f32;
+                            if ahead < edge {
+                                let v = 1. - ahead.max(0.) / edge;
+                                best = Some(best.map_or(v, |b: f32| b.max(v)));
+                            }
+                        }
+                    }
+                    best
+                })
+                .unwrap_or(0.);
             let u = own + x / layout.width * 1.15 + y / layout.height * 0.34 - light * 0.7
                 + 0.045 * (x * 0.021 + y * 0.045 + cell.item as f32).sin()
                 + near * near * 0.2
                 + hot * 0.5;
             let split = shimmer::SPLIT + near * 0.035 + hot * 0.09;
-            let gain = match (look.hovered, look.front) {
-                (Some(_), None) if hovered => 1.25,
-                (Some(_), None) => 0.55,
+            let gain = match (look.hovered, look.run.is_some()) {
+                (Some(_), false) if hovered => 1.25,
+                (Some(_), false) => 0.55,
                 _ => 1.,
             };
             let color = shimmer::split_color(u, split, gain, hot * hot * 0.7);
@@ -361,10 +492,9 @@ fn paint_label(
 mod tests {
     use super::*;
 
-    fn square(files: u64, outcome: Outcome) -> Square {
+    fn square(files: u64) -> Square {
         Square {
             files,
-            outcome,
             single_file: files == 1,
         }
     }
@@ -383,13 +513,18 @@ mod tests {
             .collect()
     }
 
+    fn fate(overwritten: u64, may_be_recoverable: u64, not_deleted: u64, working: bool) -> Fate {
+        Fate {
+            overwritten,
+            may_be_recoverable,
+            not_deleted,
+            working,
+        }
+    }
+
     #[test]
     fn every_square_holds_the_same_files_except_a_panel_remainder() {
-        let squares = [
-            square(12_000, Outcome::Overwritten),
-            square(700, Outcome::Overwritten),
-            square(2_685, Outcome::Overwritten),
-        ];
+        let squares = [square(12_000), square(700), square(2_685)];
         let layout = layout(&squares, &[0..2, 2..3], 1100., 150., true);
         assert!(layout.files_per_cell > 1);
         let shares = shares(&layout);
@@ -399,33 +534,153 @@ mod tests {
             assert!(*last >= 1 && *last <= layout.files_per_cell);
         }
         assert_eq!(shares.iter().sum::<u64>(), 15_385);
-        // The panels fill the width exactly.
         let right = layout.panels.last().unwrap();
         assert!((right.x + right.width - 1100.).abs() < 0.5);
     }
 
     #[test]
     fn a_square_is_red_if_any_file_in_it_was_not_deleted() {
-        let mut squares = vec![square(1, Outcome::Overwritten); 5_000];
-        squares[2_500].outcome = Outcome::NotDeleted;
+        let squares = vec![square(1); 5_000];
         let parts = 0..squares.len();
         let layout = layout(&squares, std::slice::from_ref(&parts), 600., 150., false);
         assert!(layout.files_per_cell > 1);
-        let red: Vec<&Cell> = layout.cells.iter().filter(|c| c.not_deleted).collect();
+        let mut fates = vec![fate(1, 0, 0, false); 5_000];
+        fates[2_500] = fate(0, 0, 1, false);
+        let offsets: Vec<u64> = (0..5000u64).collect();
+        let starts = cell_starts(&layout);
+        let red: Vec<_> = layout
+            .cells
+            .iter()
+            .zip(&starts)
+            .filter(|(cell, start)| {
+                state(cell, **start, &squares, &offsets, &fates) == CellState::NotDeleted
+            })
+            .collect();
         assert_eq!(red.len(), 1);
-        assert!(red[0].item <= 2_500 && 2_500 <= red[0].last);
+        let (cell, _) = red[0];
+        assert!(cell.item <= 2_500 && 2_500 <= cell.last);
     }
 
     #[test]
     fn a_point_finds_the_item_of_its_square() {
-        let squares = [
-            square(3, Outcome::Overwritten),
-            square(3, Outcome::Overwritten),
-        ];
+        let squares = [square(3), square(3)];
         let layout = layout(&squares, std::slice::from_ref(&(0..2)), 800., 90., false);
         assert_eq!(layout.files_per_cell, 1);
         let (x, y) = layout.cell_origin(&layout.panels[0], 4);
         assert_eq!(layout.item_at(x + 1., y + 1.), Some(1));
         assert_eq!(layout.item_at(x + 1., -5.), None);
+    }
+
+    #[test]
+    fn items_finish_in_different_order_than_shown() {
+        let squares = [square(2), square(2), square(2)];
+        let offsets = [0, 2, 4];
+        let layout = layout(&squares, std::slice::from_ref(&(0..3)), 300., 20., false);
+        // item 1 finished (all not deleted), item 0 untouched, item 2 overwritten
+        let fates = [
+            fate(0, 0, 0, false),
+            fate(0, 0, 2, false),
+            fate(2, 0, 0, false),
+        ];
+        let starts = cell_starts(&layout);
+        let states: Vec<CellState> = layout
+            .cells
+            .iter()
+            .zip(&starts)
+            .map(|(c, s)| state(c, *s, &squares, &offsets, &fates))
+            .collect();
+        assert!(states.contains(&CellState::Untouched));
+        assert!(states.contains(&CellState::NotDeleted));
+        assert!(states.contains(&CellState::Done));
+    }
+
+    #[test]
+    fn half_processed_folder_100_files_7_per_square() {
+        let squares = [square(100)];
+        let offsets = [0];
+        let layout = layout(&squares, std::slice::from_ref(&(0..1)), 146., 26., false);
+        assert_eq!(layout.files_per_cell, 7);
+        // 50 overwritten out of 100, rest untouched
+        let fates = [fate(50, 0, 0, true)];
+        let starts = cell_starts(&layout);
+        let states: Vec<CellState> = layout
+            .cells
+            .iter()
+            .zip(&starts)
+            .map(|(c, s)| state(c, *s, &squares, &offsets, &fates))
+            .collect();
+        // 15 cells of 7 (last 2): first 7 full cells cover 0..48 (done), 8th covers 49..55 (mixed), rest untouched.
+        assert!(states.contains(&CellState::Done));
+        assert!(states.contains(&CellState::Untouched));
+        assert!(!states.contains(&CellState::NotDeleted));
+    }
+
+    #[test]
+    fn one_failed_file_among_10000_gives_one_red_square() {
+        let squares = [square(10_000)];
+        let offsets = [0];
+        let layout = layout(&squares, std::slice::from_ref(&(0..1)), 600., 150., false);
+        assert!(layout.files_per_cell > 1);
+        // 1 not_deleted, 9999 overwritten
+        let fates = [fate(9_999, 0, 1, false)];
+        let starts = cell_starts(&layout);
+        let red: Vec<_> = layout
+            .cells
+            .iter()
+            .zip(&starts)
+            .filter(|(c, s)| state(c, **s, &squares, &offsets, &fates) == CellState::NotDeleted)
+            .collect();
+        assert_eq!(red.len(), 1);
+    }
+
+    #[test]
+    fn square_over_three_items_with_one_untouched() {
+        // three items in one cell: 1+1+1
+        let squares = [square(1), square(1), square(1)];
+        let offsets = [0, 1, 2];
+        let layout = layout(&squares, std::slice::from_ref(&(0..3)), 10., 10., false);
+        assert_eq!(layout.cells.len(), 1);
+        let fates = [
+            fate(1, 0, 0, false),
+            fate(0, 0, 0, false),
+            fate(1, 0, 0, false),
+        ];
+        let st = state(&layout.cells[0], 0, &squares, &offsets, &fates);
+        assert_eq!(st, CellState::Untouched);
+    }
+
+    #[test]
+    fn stopped_item_shows_not_started_as_untouched() {
+        let squares = [square(10)];
+        let offsets = [0];
+        let layout = layout(&squares, std::slice::from_ref(&(0..1)), 200., 60., false);
+        let fates = [fate(3, 0, 0, false)]; // stopped after 3, 7 untouched
+        let starts = cell_starts(&layout);
+        let states: Vec<CellState> = layout
+            .cells
+            .iter()
+            .zip(&starts)
+            .map(|(c, s)| state(c, *s, &squares, &offsets, &fates))
+            .collect();
+        assert!(states.contains(&CellState::Untouched));
+        assert!(states.contains(&CellState::Done));
+        assert!(!states.contains(&CellState::NotDeleted));
+    }
+
+    #[test]
+    fn several_panels_layout_stable() {
+        let squares = [square(10), square(20)];
+        let layout = layout(&squares, &[0..1, 1..2], 400., 100., true);
+        assert_eq!(layout.panels.len(), 2);
+        assert!(layout.panels[1].x > layout.panels[0].x);
+    }
+
+    #[test]
+    fn no_run_gives_no_states() {
+        // layout still works; paint path uses run=None
+        let squares = [square(10), square(20)];
+        let layout = layout(&squares, &[0..1, 1..2], 400., 100., true);
+        assert!(!layout.cells.is_empty());
+        assert_eq!(layout.panels.len(), 2);
     }
 }

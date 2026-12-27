@@ -10,7 +10,6 @@ use gpui_kit::{
 use super::app::Shredder;
 use super::format;
 use super::map;
-use super::run::Mode;
 use super::theme;
 
 /// The map's last layout and where it was painted, for hit testing.
@@ -39,7 +38,7 @@ impl Shredder {
         cache.layout.item_at(inside.x.into(), inside.y.into())
     }
     fn hint(&self) -> String {
-        if let Mode::Done(_) = self.mode {
+        if let super::run::Mode::Done(_) = self.mode {
             let (_, failed, waiting) = self.tally();
             return if failed + waiting > 0 {
                 "Bright red: still here. Dark red: may be recoverable. Grey: not started".into()
@@ -79,7 +78,23 @@ impl Shredder {
         let version = self.version;
         let (light, pointer) = (self.light, self.pointer);
         let (hovered, hovered_panel) = (self.hovered, self.hovered_panel);
-        let (front, running) = (self.front(), self.running());
+        let running = self.running();
+        // Temporary adapter: sim-run drives a single front; real run will supply fates.
+        let run_fates: Option<Vec<map::Fate>> = self.front().map(|front| {
+            (0..selection.entries.len())
+                .map(|i| {
+                    let before = selection.files_before(i) as f64;
+                    let files = selection.entry(i).files as f64;
+                    let done = (front - before).clamp(0., files);
+                    map::Fate {
+                        overwritten: done as u64,
+                        may_be_recoverable: 0,
+                        not_deleted: 0,
+                        working: running && front >= before && front < before + files,
+                    }
+                })
+                .collect()
+        });
         let view = cx.entity().entity_id();
 
         let squares = canvas(
@@ -108,9 +123,9 @@ impl Shredder {
                 }
                 let cached = cache.as_mut().expect("filled above");
                 cached.bounds = bounds;
-                (cached.layout.clone(), selection.clone())
+                (cached.layout.clone(), selection.clone(), run_fates.clone())
             },
-            move |bounds, (layout, selection), window, cx| {
+            move |bounds, (layout, selection, run_fates), window, cx| {
                 let look = map::Look {
                     light,
                     pointer: pointer.map(|p| {
@@ -118,9 +133,10 @@ impl Shredder {
                         (p.x.into(), p.y.into())
                     }),
                     hovered,
-                    front,
+                    run: run_fates.as_deref(),
                     running,
                     squares: &selection.squares,
+                    offsets: selection.offsets(),
                     labels: &labels,
                     hovered_panel,
                 };

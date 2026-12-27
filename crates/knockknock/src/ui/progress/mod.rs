@@ -468,5 +468,16 @@ fn apply_outcome(counts: &mut Counts, outcome: FileOutcome) {
     }
 }
 
+impl From<&ItemView> for crate::ui::map::Fate {
+    fn from(v: &ItemView) -> Self {
+        Self {
+            overwritten: v.counts.overwritten,
+            may_be_recoverable: v.counts.may_be_recoverable,
+            not_deleted: v.counts.not_deleted,
+            working: matches!(v.state, ItemState::Working),
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests;
