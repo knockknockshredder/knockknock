@@ -4079,8 +4079,12 @@ name = "knockknock"
 version = "0.7.1"
 dependencies = [
  "gpui-kit",
+ "knockknock-engine",
  "objc2-app-kit 0.3.2",
+ "serde",
  "serde_json",
+ "tempfile",
+ "thiserror 1.0.69",
  "windows-sys 0.61.2",
 ]
 

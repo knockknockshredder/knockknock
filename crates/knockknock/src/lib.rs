@@ -1,4 +1,5 @@
 mod assets;
+pub mod core;
 mod fake;
 mod system;
 mod ui;
