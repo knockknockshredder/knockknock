@@ -13,6 +13,8 @@ pub struct ProgressItem {
     pub path: Option<PathBuf>,
     pub kind: Kind,
     pub files: u64,
+    /// Lies inside another selected item and is counted by that item.
+    pub covered: bool,
 }
 
 /// Where a run is.
@@ -64,14 +66,13 @@ impl Counts {
     }
 
     fn processed(self) -> u64 {
-        self.overwritten + self.may_be_recoverable + self.not_deleted + self.not_started
+        self.overwritten + self.may_be_recoverable + self.not_deleted
     }
 }
 
 /// A snapshot of one item.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Copy)]
 pub struct ItemView {
-    pub path: Option<PathBuf>,
     pub kind: Kind,
     pub total_files: u64,
     pub counts: Counts,
@@ -102,6 +103,7 @@ struct ItemSlot {
     state: ItemState,
     saw_file: bool,
     has_result: bool,
+    covered: bool,
 }
 
 impl ItemSlot {
@@ -114,12 +116,12 @@ impl ItemSlot {
             state: ItemState::Waiting,
             saw_file: false,
             has_result: false,
+            covered: item.covered,
         }
     }
 
     fn view(&self) -> ItemView {
         ItemView {
-            path: self.path.clone(),
             kind: self.kind,
             total_files: self.total_files,
             counts: self.counts,
@@ -139,12 +141,13 @@ enum Lookup {
 #[derive(Debug)]
 pub struct RunProgress {
     items: Vec<ItemSlot>,
-    exact: HashMap<PathKey, usize>,
+    exact: HashMap<PathBuf, usize>,
     trash_index: Option<usize>,
     phase: Phase,
     current: Option<Current>,
     unplaced: Counts,
     total_files: u64,
+    clean_end: bool,
 }
 
 impl RunProgress {
@@ -154,10 +157,14 @@ impl RunProgress {
         let mut trash_index = None;
         let mut total_files = 0u64;
         for (index, item) in items.iter().enumerate() {
-            total_files += item.total_files;
+            if !item.covered {
+                total_files += item.total_files;
+            }
             match &item.path {
                 Some(path) => {
-                    exact.insert(PathKey::new(path), index);
+                    if !item.covered {
+                        exact.insert(path.clone(), index);
+                    }
                 }
                 None => {
                     trash_index = Some(index);
@@ -172,6 +179,7 @@ impl RunProgress {
             current: None,
             unplaced: Counts::default(),
             total_files,
+            clean_end: false,
         }
     }
 
@@ -235,15 +243,24 @@ impl RunProgress {
     }
 
     pub fn percent(&self) -> u8 {
-        if matches!(self.phase, Phase::Over) {
+        if matches!(self.phase, Phase::Over) && self.clean_end {
             return 100;
         }
+        let raw = self.raw_percent();
+        if matches!(self.phase, Phase::Over) {
+            raw
+        } else {
+            raw.min(99)
+        }
+    }
+
+    fn raw_percent(&self) -> u8 {
         if self.total_files == 0 {
             return 0;
         }
         let processed = self.processed();
         let ratio = (processed.saturating_mul(100)) / self.total_files;
-        ratio.min(99) as u8
+        ratio.min(100) as u8
     }
 
     pub fn current(&self) -> Option<&Current> {
@@ -335,9 +352,7 @@ impl RunProgress {
         let index = if result.requested_path.is_empty() {
             self.trash_index
         } else {
-            self.exact
-                .get(&PathKey::new(Path::new(&result.requested_path)))
-                .copied()
+            self.exact.get(Path::new(&result.requested_path)).copied()
         };
         let Some(index) = index else {
             return;
@@ -351,13 +366,15 @@ impl RunProgress {
     fn finish(&mut self, finished: &Finished) {
         self.phase = Phase::Over;
         self.current = None;
+        let broke = matches!(&finished.end, End::Broke { .. });
+        self.clean_end = !finished.stopped && !broke;
         let unknown = match &finished.end {
             End::Reported { .. } => &[][..],
             End::Broke { unknown, .. } => unknown.as_slice(),
         };
         let unknown_empty = unknown.iter().any(|item| item.path.is_empty());
         for (index, item) in self.items.iter_mut().enumerate() {
-            if item.has_result {
+            if item.has_result || item.covered {
                 continue;
             }
             let is_unknown = is_unknown_item(
@@ -379,15 +396,33 @@ impl RunProgress {
             }
             item.has_result = true;
         }
+        let states: Vec<ItemState> = self.items.iter().map(|item| item.state).collect();
+        for index in 0..self.items.len() {
+            let item = &self.items[index];
+            if item.has_result || !item.covered {
+                continue;
+            }
+            let state = item
+                .path
+                .as_deref()
+                .and_then(|path| match self.lookup(path) {
+                    Lookup::Item(owner) => Some(states[owner]),
+                    Lookup::Trash | Lookup::Unplaced => None,
+                })
+                .unwrap_or(ItemState::Done(DoneState::NotStarted));
+            let item = &mut self.items[index];
+            item.state = state;
+            item.has_result = true;
+        }
     }
 
     fn lookup(&self, path: &Path) -> Lookup {
-        if let Some(&index) = self.exact.get(&PathKey::new(path)) {
+        if let Some(&index) = self.exact.get(path) {
             return Lookup::Item(index);
         }
         // Nearest folder above that is an item: walk ancestors from parent upward.
         for ancestor in path.ancestors().skip(1) {
-            if let Some(&index) = self.exact.get(&PathKey::new(ancestor)) {
+            if let Some(&index) = self.exact.get(ancestor) {
                 return Lookup::Item(index);
             }
         }
@@ -411,10 +446,9 @@ fn is_unknown_item(
     let Some(path) = &item.path else {
         return false;
     };
-    let key = PathKey::new(path);
     unknown
         .iter()
-        .any(|entry| !entry.path.is_empty() && PathKey::new(Path::new(&entry.path)) == key)
+        .any(|entry| !entry.path.is_empty() && Path::new(&entry.path) == path.as_path())
 }
 
 fn done_from_status(status: RootStatus) -> DoneState {
@@ -434,29 +468,6 @@ fn apply_outcome(counts: &mut Counts, outcome: FileOutcome) {
     }
 }
 
-#[derive(Debug, Clone, PartialEq, Eq, Hash)]
-struct PathKey(String);
-
-impl PathKey {
-    fn new(path: &Path) -> Self {
-        let raw = path.to_string_lossy();
-        let normalized = normalize_path(&raw);
-        Self(normalized)
-    }
-}
-
-fn normalize_path(path: &str) -> String {
-    let mut s = path.replace('/', "\\");
-    // Trim trailing separators except root like C:\
-    while s.len() > 3 && s.ends_with('\\') {
-        s.pop();
-    }
-    if cfg!(windows) {
-        s.to_ascii_lowercase()
-    } else {
-        s
-    }
-}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -469,6 +480,16 @@ mod tests {
             path: Some(PathBuf::from(path)),
             kind,
             files,
+            covered: false,
+        }
+    }
+
+    fn covered_item(path: &str, kind: Kind, files: u64) -> ProgressItem {
+        ProgressItem {
+            path: Some(PathBuf::from(path)),
+            kind,
+            files,
+            covered: true,
         }
     }
 
@@ -477,6 +498,7 @@ mod tests {
             path: None,
             kind: Kind::Bin,
             files,
+            covered: false,
         }
     }
 
@@ -586,7 +608,6 @@ mod tests {
         assert_eq!(a.processed(), 2);
         assert_eq!(a.total_files, 2);
         assert_eq!(a.kind, Kind::Folder);
-        assert_eq!(a.path.as_deref(), Some(Path::new("C:/a")));
         assert_eq!(p.processed_in(0), 2);
         assert_eq!(p.processed_in(1), 1);
         assert_eq!(p.processed(), 3);
@@ -814,6 +835,100 @@ mod tests {
     }
 
     #[test]
+    fn covered_item_follows_outer_folder() {
+        let mut p = RunProgress::new(vec![
+            item("C:/root", Kind::Folder, 2),
+            covered_item("C:/root/inside.txt", Kind::File, 1),
+        ]);
+        p.apply(&RunEvent::Started {
+            files: 2,
+            folders: 1,
+            profiles: 0,
+            trash: 0,
+        });
+        p.apply(&file_event("C:/root/inside.txt", FileOutcome::Overwritten));
+        p.apply(&file_event("C:/root/other.txt", FileOutcome::Overwritten));
+        // covered item path not in lookup -> counted for outer folder, once
+        assert_eq!(p.item(0).unwrap().counts.overwritten, 2);
+        assert_eq!(p.item(1).unwrap().counts.overwritten, 0);
+        assert_eq!(p.total(), 2);
+        p.apply(&RunEvent::Item(Box::new(root(
+            "C:/root",
+            RootStatus::Overwritten,
+            2,
+            0,
+            0,
+            0,
+        ))));
+        p.apply(&RunEvent::Finished(Box::new(finished_reported(
+            vec![root("C:/root", RootStatus::Overwritten, 2, 0, 0, 0)],
+            false,
+        ))));
+        assert_eq!(
+            p.item(1).unwrap().state,
+            ItemState::Done(DoneState::Overwritten)
+        );
+    }
+
+    #[test]
+    fn case_difference_keeps_separate_counts() {
+        let mut p = RunProgress::new(vec![
+            item("C:/a/File.txt", Kind::File, 1),
+            item("C:/a/file.txt", Kind::File, 1),
+        ]);
+        p.apply(&RunEvent::Started {
+            files: 2,
+            folders: 0,
+            profiles: 0,
+            trash: 0,
+        });
+        p.apply(&file_event("C:/a/File.txt", FileOutcome::Overwritten));
+        p.apply(&file_event("C:/a/file.txt", FileOutcome::Failed));
+        assert_eq!(p.item(0).unwrap().counts.overwritten, 1);
+        assert_eq!(p.item(0).unwrap().counts.not_deleted, 0);
+        assert_eq!(p.item(1).unwrap().counts.overwritten, 0);
+        assert_eq!(p.item(1).unwrap().counts.not_deleted, 1);
+    }
+
+    #[test]
+    fn not_started_files_are_not_processed() {
+        let mut p = RunProgress::new(vec![item("C:/a", Kind::Folder, 10)]);
+        p.apply(&RunEvent::Started {
+            files: 10,
+            folders: 1,
+            profiles: 0,
+            trash: 0,
+        });
+        for n in 0..3 {
+            p.apply(&file_event(
+                &format!("C:/a/{n}.txt"),
+                FileOutcome::Overwritten,
+            ));
+        }
+        p.apply(&RunEvent::Stopping);
+        p.apply(&RunEvent::Item(Box::new(root(
+            "C:/a",
+            RootStatus::NotStarted,
+            3,
+            0,
+            0,
+            7,
+        ))));
+        assert_eq!(p.processed_in(0), 3);
+        assert_eq!(p.processed(), 3);
+        assert_eq!(p.percent(), 30);
+        p.apply(&RunEvent::Finished(Box::new(finished_reported(
+            vec![root("C:/a", RootStatus::NotStarted, 3, 0, 0, 7)],
+            true,
+        ))));
+        let a = p.item(0).unwrap();
+        assert_eq!(a.counts.not_started, 7);
+        assert_eq!(p.processed_in(0), 3);
+        assert_eq!(p.processed(), 3);
+        assert_eq!(p.percent(), 30);
+    }
+
+    #[test]
     fn current_tracks_step_and_bytes() {
         let mut p = RunProgress::new(vec![item("C:/a", Kind::File, 1)]);
         assert_eq!(p.phase(), Phase::Starting);
@@ -854,6 +969,126 @@ mod tests {
     }
 
     #[test]
+    fn real_run_paths_match_items() {
+        use crate::core::computer::{Browser as ComputerBrowser, Computer, Profile, Running};
+        use crate::core::pin::NoPinConfirmed;
+        use crate::core::review::Source;
+        use crate::core::run::Consents;
+        use crate::core::test_dir::temp_dir;
+        use crate::core::vault::{Item, PathKind, PresetStore};
+        use crate::core::DataDir;
+        use std::fs;
+
+        let temp = temp_dir();
+        let demo = temp.path().join("demo");
+        fs::create_dir_all(&demo).unwrap();
+
+        let single = demo.join("one.txt");
+        fs::write(&single, "x").unwrap();
+
+        let folder = demo.join("folder");
+        fs::create_dir_all(folder.join("sub")).unwrap();
+        fs::write(folder.join("sub").join("deep.txt"), "x").unwrap();
+        fs::write(folder.join("top.txt"), "x").unwrap();
+
+        let profile_path = demo.join("browser").join("Default");
+        for part in ["Cache/data", "Cookies", "History"] {
+            let p = profile_path.join(part);
+            fs::create_dir_all(p.parent().unwrap()).unwrap();
+            fs::write(&p, "data").unwrap();
+        }
+
+        let files_before: Vec<u64> = vec![1, 2, 3];
+        let progress_items = vec![
+            ProgressItem {
+                path: Some(single.clone()),
+                kind: Kind::File,
+                files: 1,
+                covered: false,
+            },
+            ProgressItem {
+                path: Some(folder.clone()),
+                kind: Kind::Folder,
+                files: 2,
+                covered: false,
+            },
+            ProgressItem {
+                path: Some(profile_path.clone()),
+                kind: Kind::Profile(crate::ui::model::Browser::Chrome),
+                files: 3,
+                covered: false,
+            },
+        ];
+
+        let browser = ComputerBrowser {
+            id: "chrome".into(),
+            profiles: vec![Profile {
+                path: profile_path.clone(),
+                running: Running::Closed,
+            }],
+        };
+        let computer = Computer::standing_in(&demo, vec![browser], Vec::new()).unwrap();
+        let dir = DataDir::new(demo.join("data"));
+        let presets = PresetStore::new(dir.clone());
+        presets.start_without_pin(NoPinConfirmed).unwrap();
+        let (id, _) = presets.create("All").unwrap();
+        let items = vec![
+            Item::Path {
+                path: single.to_string_lossy().into_owned(),
+                kind: PathKind::File,
+            },
+            Item::Path {
+                path: folder.to_string_lossy().into_owned(),
+                kind: PathKind::Directory,
+            },
+            Item::BrowserProfile {
+                browser_id: "chrome".into(),
+                profile_path: profile_path.to_string_lossy().into_owned(),
+            },
+        ];
+        let _ = presets.add(&id, items).unwrap();
+
+        let (reviews, runner) = computer.core(&dir, &presets);
+        let review = reviews
+            .request(Source::Presets(vec![id.clone()]))
+            .run()
+            .unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        runner
+            .confirm(
+                review.id(),
+                &[id],
+                None,
+                Consents {
+                    free_space_cleanup: false,
+                },
+                tx,
+            )
+            .unwrap();
+        let events: Vec<RunEvent> = rx.into_iter().collect();
+
+        let mut p = RunProgress::new(progress_items);
+        for event in &events {
+            p.apply(event);
+        }
+
+        let unplaced = p.unplaced();
+        assert_eq!(
+            unplaced.processed(),
+            0,
+            "unplaced: {unplaced:?}, events={events:?}"
+        );
+        for (i, before) in files_before.iter().enumerate() {
+            let got = p.item(i).unwrap();
+            assert_eq!(
+                got.counts.processed(),
+                *before,
+                "item {i} mismatch: got={got:?} before={before} events={events:?}"
+            );
+        }
+    }
+
+    #[test]
     #[ignore = "measurement, no hard limit"]
     fn hundred_thousand_items_million_file_events() {
         let items: Vec<ProgressItem> = (0..100_000u32)
@@ -861,6 +1096,7 @@ mod tests {
                 path: Some(PathBuf::from(format!("C:/root/item{n}"))),
                 kind: Kind::File,
                 files: 10,
+                covered: false,
             })
             .collect();
         let mut p = RunProgress::new(items);
