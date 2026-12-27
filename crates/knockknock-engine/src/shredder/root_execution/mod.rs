@@ -9,6 +9,7 @@ pub(crate) use plan::{
     execute_roots, ChildName, DirHandle, FileShredRequest, FileShredResult, NodeHandle,
     NodeIdentity, NodeKind, RenamedNode,
 };
+pub use plan::{folded_path_key, MAX_DEPTH};
 
 /// What a removal call could establish about the name.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

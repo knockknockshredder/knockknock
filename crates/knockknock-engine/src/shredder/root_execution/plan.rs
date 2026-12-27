@@ -16,7 +16,7 @@ use std::ffi::{OsStr, OsString};
 use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
-const MAX_DEPTH: usize = 50;
+pub const MAX_DEPTH: usize = 50;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub(crate) struct DirHandle {
@@ -257,9 +257,9 @@ fn path_key(path: &Path) -> PathKey {
 
 /// Path components for ordering selected roots. On Windows the usual
 /// filesystem ignores case, so a selected root still runs before the root that
-/// contains it when the two were typed with different case. Never used to
-/// decide that two names are equal.
-fn folded_path_key(path: &Path) -> PathKey {
+/// contains it when the two were typed with different case. Deletion never uses
+/// it to decide that two names are equal; the app uses it to count once.
+pub fn folded_path_key(path: &Path) -> PathKey {
     path.components()
         .map(|component| {
             let part = component.as_os_str();

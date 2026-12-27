@@ -10,7 +10,7 @@ use std::path::{Path, PathBuf};
 /// reparse-point directories (junctions). On Windows, `file_type().is_symlink()`
 /// already reflects `FILE_ATTRIBUTE_REPARSE_POINT`, but the attribute is
 /// checked explicitly so junction detection does not depend on that mapping.
-pub(crate) fn is_link_metadata(metadata: &std::fs::Metadata) -> bool {
+pub fn is_link_metadata(metadata: &std::fs::Metadata) -> bool {
     #[cfg(windows)]
     {
         use std::os::windows::fs::MetadataExt;
