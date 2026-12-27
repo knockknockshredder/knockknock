@@ -1,0 +1,88 @@
+use std::process::{Command, Stdio};
+use std::time::{Duration, Instant};
+
+use super::*;
+
+/// The folder the stand-in process locks.
+const LOCK_FOLDER: &str = "KNOCKKNOCK_TEST_LOCK_FOLDER";
+const HOLDING: &str = "holding";
+
+#[test]
+fn a_second_copy_is_refused_until_the_first_closes() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = DataDir::new(temp.path());
+    first.lock().unwrap();
+
+    let second = DataDir::new(temp.path());
+    assert!(matches!(second.lock(), Err(LockError::InUse)));
+
+    drop(first);
+    second.lock().unwrap();
+}
+
+#[test]
+fn clones_share_one_lock_and_keep_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let first = DataDir::new(temp.path());
+    let clone = first.clone();
+    first.lock().unwrap();
+    clone.lock().unwrap();
+
+    drop(first);
+
+    assert!(matches!(
+        DataDir::new(temp.path()).lock(),
+        Err(LockError::InUse)
+    ));
+}
+
+#[test]
+fn a_folder_that_cannot_be_locked_is_refused() {
+    let temp = tempfile::tempdir().unwrap();
+    let file = temp.path().join("not-a-folder");
+    std::fs::write(&file, b"").unwrap();
+
+    let refused = DataDir::new(file).lock();
+
+    assert!(matches!(refused, Err(LockError::Unavailable(_))));
+}
+
+#[test]
+#[ignore = "only runs as a stand-in process"]
+fn lock_holder() {
+    let Some(folder) = std::env::var_os(LOCK_FOLDER) else {
+        return;
+    };
+    let dir = DataDir::new(&folder);
+    dir.lock().unwrap();
+    std::fs::write(Path::new(&folder).join(HOLDING), b"").unwrap();
+    // The test kills this process long before.
+    std::thread::sleep(Duration::from_secs(60));
+}
+
+#[test]
+fn a_killed_copy_leaves_the_folder_free() {
+    let temp = tempfile::tempdir().unwrap();
+    let mut holder = Command::new(std::env::current_exe().unwrap())
+        .args(["core::data_dir::tests::lock_holder", "--exact", "--ignored"])
+        .env(LOCK_FOLDER, temp.path())
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !temp.path().join(HOLDING).exists() {
+        assert!(started.elapsed() < Duration::from_secs(30), "no stand-in");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    let dir = DataDir::new(temp.path());
+    assert!(matches!(dir.lock(), Err(LockError::InUse)));
+
+    holder.kill().unwrap();
+    holder.wait().unwrap();
+
+    // Windows releases the lock a moment after the process is gone.
+    while let Err(error) = dir.lock() {
+        assert!(started.elapsed() < Duration::from_secs(60), "{error}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+}

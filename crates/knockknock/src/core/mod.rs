@@ -23,5 +23,5 @@ pub mod settings;
 mod steps;
 pub mod vault;
 
-pub use data_dir::{DataDir, DataDirError};
+pub use data_dir::{DataDir, DataDirError, LockError};
 pub use knockknock_engine::shredder::types::{DeletionMethod, WriteCheck};
