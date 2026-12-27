@@ -308,4 +308,74 @@ mod tests {
         ));
         assert_eq!(results.len(), 1000);
     }
+
+    /// How much waits in the channel when nobody reads until the end. The
+    /// events are those of a file that is overwritten, checked and removed.
+    /// Run with `--ignored --nocapture`.
+    #[test]
+    #[ignore = "a measurement, not a check"]
+    fn memory_of_an_unread_channel_with_100_000_files() {
+        const FILES: usize = 100_000;
+        let (events, received) = channel();
+        let reporter = Reporter::new(events);
+        let before = private_bytes();
+        for number in 0..FILES {
+            // About as long as a path of a user's file.
+            let name = format!(
+                "C:/Users/someone/Pictures/Archive of 2024/Holiday at the sea/IMG_{number:06}.jpeg"
+            );
+            let path = Path::new(&name);
+            reporter.on_file_start(path, 4096);
+            reporter.on_step(path, FileStep::Overwrite { size: 4096 });
+            reporter.on_step(
+                path,
+                FileStep::Check {
+                    size: 4096,
+                    sample: true,
+                },
+            );
+            reporter.on_step(
+                path,
+                FileStep::Rename {
+                    to: std::ffi::OsStr::new("0123456789abcdef"),
+                },
+            );
+            reporter.on_step(path, FileStep::Remove);
+            reporter.on_file_result(path, FileOutcome::Overwritten, None, None);
+        }
+        let grown = private_bytes() - before;
+        println!(
+            "{FILES} files: {} MB, {} bytes an event slot",
+            grown / 1_000_000,
+            std::mem::size_of::<RunEvent>()
+        );
+        assert_eq!(received.try_iter().count(), 5 * FILES);
+    }
+
+    fn private_bytes() -> u64 {
+        let id = std::process::id();
+        #[cfg(windows)]
+        let out = std::process::Command::new("powershell")
+            .args([
+                "-NoProfile",
+                "-Command",
+                &format!("(Get-Process -Id {id}).PrivateMemorySize64"),
+            ])
+            .output()
+            .unwrap()
+            .stdout;
+        #[cfg(not(windows))]
+        let out = std::process::Command::new("ps")
+            .args(["-o", "rss=", "-p", &id.to_string()])
+            .output()
+            .unwrap()
+            .stdout;
+        let number: u64 = String::from_utf8_lossy(&out).trim().parse().unwrap();
+        // `ps` counts in units of 1024 bytes.
+        if cfg!(windows) {
+            number
+        } else {
+            number * 1024
+        }
+    }
 }
