@@ -224,7 +224,6 @@ pub fn state(
                 any_untouched = true;
             }
             // overwritten only does not force any flag; it becomes Done if alone
-            let _ = ow;
         }
         if item_end >= cell.end {
             break;
