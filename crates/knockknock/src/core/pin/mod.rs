@@ -1,7 +1,9 @@
 //! The PIN: what may be done without it, and the check that it was entered.
 
 mod attempts;
+mod change;
 mod files;
+mod removal;
 mod secret;
 mod state;
 
@@ -9,9 +11,14 @@ use std::io;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use super::vault::VaultError;
 use super::DataDir;
 
+pub(super) use change::change;
+pub use change::NotChanged;
 pub use files::FileError;
+pub(super) use removal::{erase_list_after_off, erase_old_hashes, reset, store_off, turn_off};
+pub use removal::{Erased, ForgotPinConfirmed, NoPinConfirmed, ResetBy, ResetError};
 pub use secret::{Pin, PinFormatError};
 pub use state::Protection;
 
@@ -23,8 +30,17 @@ const COST: u32 = bcrypt::DEFAULT_COST;
 #[cfg(test)]
 const COST: u32 = 4;
 
-/// Held by whatever checks or sets a PIN, so that tries come one at a time.
+/// Held by whatever checks or sets a PIN or writes the saved list, so that tries
+/// come one at a time and nothing settles a PIN change that is still running.
 static CHECK: Mutex<()> = Mutex::new(());
+
+pub(super) struct Exclusive(
+    #[expect(dead_code, reason = "held, not read")] MutexGuard<'static, ()>,
+);
+
+pub(super) fn exclusive() -> Exclusive {
+    Exclusive(lock(&CHECK))
+}
 
 fn lock(mutex: &'static Mutex<()>) -> MutexGuard<'static, ()> {
     mutex.lock().unwrap_or_else(PoisonError::into_inner)
@@ -38,10 +54,18 @@ pub struct Authorized(());
 
 /// The result of creating a PIN.
 #[derive(Debug)]
-pub struct Created {
-    pub authorized: Authorized,
-    /// The PIN is in place but may not survive a power cut.
+pub(super) struct Created {
+    pub hash: String,
+    /// `false`: the PIN is in place but may not survive a power cut.
     pub durable: bool,
+}
+
+/// The stored state with any interrupted PIN change finished.
+pub(super) enum Settled {
+    NeverChosen,
+    Off,
+    /// The hash of the one PIN.
+    On(String),
 }
 
 #[derive(Debug, thiserror::Error)]
@@ -74,8 +98,10 @@ pub enum CheckError {
     /// Refused without checking or counting.
     #[error("waiting")]
     Waiting(Duration),
+    /// An interrupted PIN change cannot be finished, because the saved list
+    /// cannot be read. Until then no PIN is accepted.
     #[error("a PIN change is unfinished")]
-    ChangeUnfinished,
+    ChangeUnfinished(#[source] VaultError),
     #[error(transparent)]
     File(#[from] FileError),
     #[error("not stored")]
@@ -107,26 +133,35 @@ impl PinStore {
     /// The one gate for whatever needs the PIN. With the PIN off it is granted
     /// without one. Checking a PIN is slow by design.
     pub fn authorize(&self, pin: Option<&Pin>) -> Result<Authorized, CheckError> {
-        let _guard = lock(&CHECK);
-        let hash = match state::read(&self.dir)? {
-            Stored::NeverChosen => return Err(CheckError::NotChosen),
-            Stored::Off => return Ok(Authorized(())),
-            Stored::On(hash) => Some(hash),
-            Stored::Changing => None,
-        };
+        let held = exclusive();
+        match state::read(&self.dir)?.protection() {
+            Protection::NeverChosen => return Err(CheckError::NotChosen),
+            Protection::Off => return Ok(Authorized(())),
+            Protection::On => {}
+        }
         let pin = pin.ok_or(CheckError::PinRequired)?;
         if let Some(wait) = self.remaining_wait()? {
             return Err(CheckError::Waiting(wait));
         }
-        let hash = hash.ok_or(CheckError::ChangeUnfinished)?;
+        let Settled::On(hash) = self.settled(&held)? else {
+            return Err(CheckError::NotChosen);
+        };
         let if_wrong = attempts::count(&self.dir, (self.clock)())?;
-        let right =
-            bcrypt::verify(pin.digits(), &hash).map_err(|_| FileError::Damaged(files::PIN))?;
-        if !right {
+        if !matches(pin, &hash)? {
             return Err(CheckError::Wrong(if_wrong));
         }
         attempts::reset(&self.dir).map_err(CheckError::NotStored)?;
         Ok(Authorized(()))
+    }
+
+    /// The stored state, after finishing an interrupted PIN change.
+    pub(super) fn settled(&self, _: &Exclusive) -> Result<Settled, CheckError> {
+        Ok(match state::read(&self.dir)? {
+            Stored::NeverChosen => Settled::NeverChosen,
+            Stored::Off => Settled::Off,
+            Stored::On(hash) => Settled::On(hash),
+            Stored::Changing(record) => Settled::On(change::settle(&self.dir, record)?),
+        })
     }
 
     /// How long tries are still refused, for a countdown.
@@ -141,35 +176,41 @@ impl PinStore {
     }
 
     /// Set the first PIN, which turns protection on. Slow by design.
-    pub fn create(&self, pin: &Pin) -> Result<Created, CreateError> {
-        let _guard = lock(&CHECK);
-        if matches!(state::read(&self.dir)?, Stored::On(_) | Stored::Changing) {
+    pub(super) fn create(&self, _: &Exclusive, pin: &Pin) -> Result<Created, CreateError> {
+        if self.protection()? == Protection::On {
             return Err(CreateError::AlreadySet);
         }
         // With no PIN there is nothing to have guessed at. This comes first, so
         // that the new PIN never starts under an old wait.
         attempts::reset(&self.dir).map_err(CreateError::NotStored)?;
-        let hash = bcrypt::hash(pin.digits(), COST).map_err(|_| CreateError::Hash)?;
+        let hash = hash(pin).ok_or(CreateError::Hash)?;
         // This one write turns protection on.
-        let config = serde_json::json!({ "pin_hash": hash }).to_string();
-        let durable = match files::write(&self.dir, files::PIN, &config) {
+        let durable = match files::write(&self.dir, files::PIN, &change::alone(&hash)) {
             Ok(()) => true,
             // A write can fail with the file already in place, and then the PIN
             // is set, whatever the error says.
-            Err(error) => match state::read(&self.dir) {
-                Ok(Stored::On(stored)) if stored == hash => false,
-                _ => return Err(CreateError::NotStored(error)),
-            },
+            Err(_) if is_stored(&self.dir, &hash) => false,
+            Err(error) => return Err(CreateError::NotStored(error)),
         };
         // Only 0.7 still reads this beside a hash, so failing changes nothing.
         if let Err(error) = files::write(&self.dir, files::SWITCH, "1") {
             eprintln!("pin: cannot write {}: {error}", files::SWITCH);
         }
-        Ok(Created {
-            authorized: Authorized(()),
-            durable,
-        })
+        Ok(Created { hash, durable })
     }
+}
+
+fn hash(pin: &Pin) -> Option<String> {
+    bcrypt::hash(pin.digits(), COST).ok()
+}
+
+/// Without counting: for a PIN whose holder already has an [`Authorized`].
+pub(super) fn matches(pin: &Pin, hash: &str) -> Result<bool, FileError> {
+    bcrypt::verify(pin.digits(), hash).map_err(|_| FileError::Damaged(files::PIN))
+}
+
+fn is_stored(dir: &DataDir, hash: &str) -> bool {
+    matches!(state::read(dir), Ok(Stored::On(stored)) if stored == hash)
 }
 
 fn system_time() -> u64 {

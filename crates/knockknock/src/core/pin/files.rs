@@ -2,18 +2,14 @@
 
 use std::fs;
 use std::io::{self, Write as _};
-use std::path::Path;
+use std::path::PathBuf;
 
-use knockknock_engine::erase::{EraseSteps as _, FsSteps};
+use knockknock_engine::erase::{self, EraseError, EraseSteps as _, ReplaceError};
 
+#[cfg(test)]
+use crate::core::faults;
+use crate::core::steps::{owner_only, prepare_dir, Steps};
 use crate::core::DataDir;
-
-macro_rules! fault {
-    ($step:ident, $file:expr) => {
-        #[cfg(test)]
-        faults::check(faults::Step::$step, $file)?;
-    };
-}
 
 /// `{"pin_hash": …}`, plus the previous hash and the list's salt while a PIN
 /// change is unfinished.
@@ -33,15 +29,35 @@ pub fn read(dir: &DataDir, name: &'static str) -> Result<Option<String>, FileErr
     }
 }
 
-/// A failure may leave the new content in place. Writes beside the file, syncs, renames over it and syncs the rename, so that
+/// Writes beside the file, syncs, renames over it and syncs the rename, so that
 /// a power cut leaves the old or the new content. Only the owner may read it.
+/// A failure may leave the new content in place.
 pub fn write(dir: &DataDir, name: &'static str, content: &str) -> io::Result<()> {
-    fs::create_dir_all(dir.path())?;
-    owner_only(dir.path(), 0o700)?;
+    let tmp = write_beside(dir, name, content)?;
     let path = dir.path().join(name);
-    let tmp = path.with_extension("tmp");
+    fault!(Rename, name);
+    fs::rename(&tmp, &path)?;
+    Steps(name).sync_rename(&path)
+}
 
-    fault!(Write, name);
+/// [`write`], and then overwrite the old content. `false` means that this last
+/// part failed.
+pub fn replace_secret(dir: &DataDir, name: &'static str, content: &str) -> io::Result<bool> {
+    let tmp = write_beside(dir, name, content)?;
+    let path = dir.path().join(name);
+    erase::replace_file(&path, &Steps(name), || {
+        fault!(Rename, name);
+        fs::rename(&tmp, &path)
+    })
+    .map_err(|error| match error {
+        ReplaceError::Replace(error) | ReplaceError::NotDurable(error) => error,
+    })
+}
+
+fn write_beside(dir: &DataDir, name: &'static str, content: &str) -> io::Result<PathBuf> {
+    prepare_dir(dir.path())?;
+    let tmp = temporary(dir, name);
+    fault!(Create, name);
     let mut options = fs::OpenOptions::new();
     options.write(true).create(true).truncate(true);
     #[cfg(unix)]
@@ -49,14 +65,40 @@ pub fn write(dir: &DataDir, name: &'static str, content: &str) -> io::Result<()>
     let mut file = options.open(&tmp)?;
     // A temporary file left over from before keeps its old permissions.
     owner_only(&tmp, 0o600)?;
+    #[cfg(test)]
+    faults::check_write(faults::Step::Write, name, &mut file, content.as_bytes())?;
     file.write_all(content.as_bytes())?;
     file.sync_all()?;
-    drop(file);
+    Ok(tmp)
+}
 
-    fault!(Rename, name);
-    fs::rename(&tmp, &path)?;
-    fault!(SyncRename, name);
-    FsSteps.sync_rename(&path)
+/// Erases what interrupted writes and removals left, but not the file itself.
+pub fn erase_copies(dir: &DataDir, name: &'static str) -> bool {
+    let (mut copies, mut erased) = match erase::leftovers(&dir.path().join(name)) {
+        Ok(copies) => (copies, true),
+        Err(_) => (Vec::new(), false),
+    };
+    copies.push(temporary(dir, name));
+    for copy in copies {
+        erased &= erase::erase_leftover(&copy, &Steps(name)).is_ok();
+    }
+    erased
+}
+
+fn temporary(dir: &DataDir, name: &str) -> PathBuf {
+    dir.path().join(name).with_extension("tmp")
+}
+
+/// Removes a file and overwrites it and every copy that an interrupted write or
+/// removal left. `false` means the file is gone but some content may remain.
+pub fn erase(dir: &DataDir, name: &'static str) -> io::Result<bool> {
+    let erased = erase_copies(dir, name);
+    match erase::erase_file(&dir.path().join(name), &Steps(name)) {
+        Ok(()) => Ok(erased),
+        Err(EraseError::NotErased(_)) => Ok(false),
+        // It could not even be renamed: unlink it at least.
+        Err(EraseError::Kept(_)) => remove(dir, name).map(|()| false),
+    }
 }
 
 /// Removes a file; a missing one is a success.
@@ -68,64 +110,10 @@ pub fn remove(dir: &DataDir, name: &'static str) -> io::Result<()> {
     }
 }
 
-/// Windows limits files in a user's folders to that user already.
-#[cfg_attr(not(unix), allow(unused_variables))]
-fn owner_only(path: &Path, mode: u32) -> io::Result<()> {
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        fs::set_permissions(path, fs::Permissions::from_mode(mode))?;
-    }
-    Ok(())
-}
-
 #[derive(Debug, thiserror::Error)]
 pub enum FileError {
     #[error("{0}: cannot be read")]
     Unreadable(&'static str, #[source] std::io::Error),
     #[error("{0}: damaged")]
     Damaged(&'static str),
-}
-
-#[cfg(test)]
-pub(super) mod faults {
-    use std::cell::Cell;
-
-    /// The steps of a write or removal that a test can make fail.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum Step {
-        /// Writing and syncing the temporary file.
-        Write,
-        Rename,
-        /// Making the rename durable; the new content is already in place.
-        SyncRename,
-        Remove,
-    }
-
-    thread_local! {
-        static FAIL: Cell<Option<(Step, &'static str)>> = const { Cell::new(None) };
-    }
-
-    /// Fail `step` of `file` on this thread until the guard is dropped.
-    pub fn fail(step: Step, file: &'static str) -> Guard {
-        FAIL.set(Some((step, file)));
-        Guard
-    }
-
-    pub fn check(step: Step, file: &str) -> std::io::Result<()> {
-        match FAIL.get() {
-            Some((failing, name)) if failing == step && name == file => {
-                Err(std::io::Error::other("injected failure"))
-            }
-            _ => Ok(()),
-        }
-    }
-
-    pub struct Guard;
-
-    impl Drop for Guard {
-        fn drop(&mut self) {
-            FAIL.set(None);
-        }
-    }
 }

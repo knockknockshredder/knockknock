@@ -1,7 +1,7 @@
 use std::path::PathBuf;
 
-use super::files::faults::{fail, Step};
 use super::*;
+use crate::core::faults::{fail, Step};
 
 mod attempts;
 
@@ -55,7 +55,7 @@ fn a_new_folder_has_made_no_choice() {
 fn creating_a_pin_turns_protection_on_in_the_0_7_files() {
     let f = Fixture::new();
 
-    let created = f.store.create(&pin(PIN)).unwrap();
+    let created = f.store.create(&exclusive(), &pin(PIN)).unwrap();
 
     assert!(created.durable);
     assert_eq!(f.protection(), Protection::On);
@@ -73,7 +73,7 @@ fn creating_a_pin_turns_protection_on_in_the_0_7_files() {
 fn the_files_are_for_their_owner_only() {
     use std::os::unix::fs::PermissionsExt;
     let f = Fixture::new();
-    let _ = f.store.create(&pin(PIN)).unwrap();
+    let _ = f.store.create(&exclusive(), &pin(PIN)).unwrap();
     for (name, mode) in [("pin.json", 0o600), ("pin_enabled", 0o600), ("", 0o700)] {
         let found = std::fs::metadata(f.path(name))
             .unwrap()
@@ -86,10 +86,10 @@ fn the_files_are_for_their_owner_only() {
 #[test]
 fn a_second_pin_cannot_replace_the_first() {
     let f = Fixture::new();
-    let _ = f.store.create(&pin(PIN)).unwrap();
+    let _ = f.store.create(&exclusive(), &pin(PIN)).unwrap();
     let before = f.read("pin.json");
 
-    let error = f.store.create(&pin(OTHER)).unwrap_err();
+    let error = f.store.create(&exclusive(), &pin(OTHER)).unwrap_err();
 
     assert!(matches!(error, CreateError::AlreadySet), "{error:?}");
     assert_eq!(f.read("pin.json"), before);
@@ -146,7 +146,7 @@ fn damaged_files_are_an_error_and_stay_as_they_are() {
             matches!(state, Err(FileError::Damaged("pin.json"))),
             "{shown}: {state:?}"
         );
-        let created = f.store.create(&pin(PIN));
+        let created = f.store.create(&exclusive(), &pin(PIN));
         assert!(matches!(created, Err(CreateError::File(_))), "{shown}");
         assert_eq!(
             std::fs::read(f.path("pin.json")).unwrap(),
@@ -176,7 +176,7 @@ fn unreadable_files_are_an_error_not_off() {
             matches!(state, Err(FileError::Unreadable(file, _)) if file == name),
             "{state:?}"
         );
-        assert!(f.store.create(&pin(PIN)).is_err());
+        assert!(f.store.create(&exclusive(), &pin(PIN)).is_err());
     }
 }
 
@@ -188,7 +188,7 @@ fn an_unfinished_pin_change_is_on_and_is_not_overwritten() {
 
     assert_eq!(f.protection(), Protection::On);
     assert!(matches!(
-        f.store.create(&pin(PIN)),
+        f.store.create(&exclusive(), &pin(PIN)),
         Err(CreateError::AlreadySet)
     ));
     assert_eq!(f.read("pin.json"), record);
@@ -197,7 +197,7 @@ fn an_unfinished_pin_change_is_on_and_is_not_overwritten() {
 #[test]
 fn a_pin_that_cannot_be_written_changes_nothing() {
     for off in [false, true] {
-        for step in [Step::Write, Step::Rename] {
+        for step in [Step::Create, Step::Write, Step::Rename] {
             let f = Fixture::new();
             if off {
                 f.write("pin_enabled", "0");
@@ -205,7 +205,7 @@ fn a_pin_that_cannot_be_written_changes_nothing() {
             let before = f.protection();
             let _fault = fail(step, "pin.json");
 
-            let error = f.store.create(&pin(PIN)).unwrap_err();
+            let error = f.store.create(&exclusive(), &pin(PIN)).unwrap_err();
 
             assert!(matches!(error, CreateError::NotStored(_)), "{error:?}");
             assert_eq!(f.protection(), before, "{step:?}");
@@ -219,7 +219,7 @@ fn a_pin_in_place_but_not_synced_counts_as_set() {
     let f = Fixture::new();
     let _fault = fail(Step::SyncRename, "pin.json");
 
-    let created = f.store.create(&pin(PIN)).unwrap();
+    let created = f.store.create(&exclusive(), &pin(PIN)).unwrap();
 
     assert!(!created.durable);
     assert_eq!(f.protection(), Protection::On);
@@ -232,7 +232,7 @@ fn a_switch_that_cannot_be_written_leaves_protection_on() {
         f.write("pin_enabled", "0");
         let _fault = fail(step, "pin_enabled");
 
-        let _ = f.store.create(&pin(PIN)).unwrap();
+        let _ = f.store.create(&exclusive(), &pin(PIN)).unwrap();
 
         assert_eq!(f.protection(), Protection::On, "{step:?}");
     }

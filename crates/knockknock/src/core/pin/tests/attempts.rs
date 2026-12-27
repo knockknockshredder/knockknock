@@ -95,7 +95,7 @@ fn the_right_pin_is_authorized_and_a_missing_one_is_not() {
 #[test]
 fn a_created_pin_is_the_one_that_is_asked() {
     let f = Fixture::new();
-    let _ = f.store.create(&pin(PIN)).unwrap();
+    let _ = f.store.create(&exclusive(), &pin(PIN)).unwrap();
 
     assert!(f.try_pin(PIN).is_ok());
     assert!(matches!(f.try_pin(OTHER), Err(CheckError::Wrong(_))));
@@ -366,32 +366,6 @@ fn a_clock_set_forward_ends_the_wait() {
 }
 
 #[test]
-fn an_unfinished_change_is_left_to_the_vault() {
-    let f = Fixture::protected();
-    let record = r#"{"pin_hash":"a","previous_pin_hash":"b","previous_vault_salt":[1]}"#;
-    f.write("pin.json", record);
-
-    for digits in [PIN, OTHER] {
-        let result = f.try_pin(digits);
-        assert!(
-            matches!(result, Err(CheckError::ChangeUnfinished)),
-            "{result:?}"
-        );
-    }
-    assert!(!f.path("lockout.json").exists(), "nothing was counted");
-    assert_eq!(f.read("pin.json"), record);
-
-    f.write(
-        "lockout.json",
-        format!(
-            r#"{{"failed_attempts":3,"lockout_until_unix":{}}}"#,
-            START + 60
-        ),
-    );
-    f.assert_waiting(60);
-}
-
-#[test]
 fn a_new_pin_starts_with_no_count() {
     let f = Fixture::protected();
     f.wrong_times(4);
@@ -400,14 +374,14 @@ fn a_new_pin_starts_with_no_count() {
 
     {
         let _fault = fail(Step::Remove, "lockout.json");
-        let refused = f.store.create(&pin(PIN));
+        let refused = f.store.create(&exclusive(), &pin(PIN));
         assert!(
             matches!(refused, Err(CreateError::NotStored(_))),
             "{refused:?}"
         );
         assert!(!f.path("pin.json").exists());
     }
-    let _ = f.store.create(&pin(PIN)).unwrap();
+    let _ = f.store.create(&exclusive(), &pin(PIN)).unwrap();
 
     assert!(f.try_pin(PIN).is_ok());
 }

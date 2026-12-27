@@ -21,9 +21,9 @@ pub(super) enum Stored {
     Off,
     /// The hash of the one PIN.
     On(String),
-    /// A PIN change that stopped part way. Which of its two PINs is valid
-    /// depends on the saved list, so it is for the vault to settle.
-    Changing,
+    /// The record of a PIN change that stopped part way. Which of its two PINs
+    /// is valid depends on the saved list.
+    Changing(Value),
 }
 
 impl Stored {
@@ -31,7 +31,7 @@ impl Stored {
         match self {
             Self::NeverChosen => Protection::NeverChosen,
             Self::Off => Protection::Off,
-            Self::On(_) | Self::Changing => Protection::On,
+            Self::On(_) | Self::Changing(_) => Protection::On,
         }
     }
 }
@@ -56,10 +56,15 @@ pub(super) fn read(dir: &DataDir) -> Result<Stored, FileError> {
         return Err(damaged);
     };
     if config.contains_key("previous_pin_hash") {
-        return Ok(Stored::Changing);
+        return Ok(Stored::Changing(Value::Object(config)));
     }
-    match bcrypt::HashParts::from_str(hash) {
-        Ok(_) => Ok(Stored::On(hash.clone())),
-        Err(_) => Err(damaged),
+    if is_hash(hash) {
+        Ok(Stored::On(hash.clone()))
+    } else {
+        Err(damaged)
     }
+}
+
+pub(super) fn is_hash(text: &str) -> bool {
+    bcrypt::HashParts::from_str(text).is_ok()
 }
