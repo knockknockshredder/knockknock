@@ -126,7 +126,19 @@ impl Request {
         let idle =
             draws(window, cx)?.draw_duration_histogram.len() - before.draw_duration_histogram.len();
 
+        // Which renderer drew the numbers. macOS reports none.
+        let gpu = window
+            .update(cx, |_, window, _| window.gpu_specs())?
+            .map(|gpu| {
+                json!({
+                    "device": gpu.device_name,
+                    "driver": gpu.driver_name,
+                    "software": gpu.is_software_emulated,
+                })
+            });
+
         Ok(json!({
+            "gpu": gpu,
             "first_frame_ms": first_frame.as_secs_f64() * 1000.,
             "rows": rows,
             "scroll": scrolling,

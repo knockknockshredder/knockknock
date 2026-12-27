@@ -1,0 +1,115 @@
+# Builds the GPUI application and shows that it opens and draws on every system.
+name: App
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'scripts/app-check/**'
+      - '.github/workflows/app.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'scripts/app-check/**'
+      - '.github/workflows/app.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  boundaries:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Check that release has no driver and the interface has no engine
+        run: bash scripts/app-check/boundaries.sh
+
+  open:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: windows
+            platform: windows-latest
+          - system: macos
+            platform: macos-15
+          # Ubuntu 22.04 is the oldest system the 0.7 AppImage is built on.
+          - system: x11
+            platform: ubuntu-22.04
+          - system: wayland
+            platform: ubuntu-22.04
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system packages (Ubuntu)
+        if: runner.os == 'Linux'
+        run: bash scripts/app-check/linux-setup.sh ${{ matrix.system }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.system }}
+
+      - name: Run Clippy
+        run: |
+          cargo clippy -p knockknock --all-targets -- -D warnings
+          cargo clippy -p knockknock --all-targets --features driver -- -D warnings
+
+      - name: Run tests
+        run: cargo test -p knockknock
+
+      # `driver-in-release` lets the script below drive this build. It exists
+      # only on this command line and the binary is not uploaded.
+      - name: Build release with the driver
+        run: cargo build -p knockknock --release --features driver,gpui-kit/driver-in-release
+
+      - name: Open the app and check it (Windows, Direct3D on WARP)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          python -B scripts/app-check/check.py --system windows --exe target/release/knockknock.exe --out app-check --input
+          exit $LASTEXITCODE
+
+      - name: Open the app and check it (macOS, the runner's Metal device)
+        if: runner.os == 'macOS'
+        run: |
+          system_profiler SPDisplaysDataType
+          python3 -B scripts/app-check/check.py --system macos --exe target/release/knockknock --out app-check --input
+
+      - name: Open the app and check it (Linux, Mesa lavapipe)
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/app-check/linux-run.sh ${{ matrix.system }} \
+            python3 -B scripts/app-check/check.py --system ${{ matrix.system }} \
+            --exe target/release/knockknock --out app-check --input
+
+      - name: Upload screenshots and numbers
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: app-${{ matrix.system }}
+          path: app-check/
+          if-no-files-found: error

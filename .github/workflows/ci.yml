@@ -387,3 +387,11 @@ jobs:
           rust-version: stable
           command: check advisories
           manifest-path: src-tauri/Cargo.toml
+
+      - name: Check Rust advisories (GPUI application)
+        uses: EmbarkStudios/cargo-deny-action@v2
+        continue-on-error: true
+        with:
+          rust-version: stable
+          command: check advisories
+          manifest-path: Cargo.toml
