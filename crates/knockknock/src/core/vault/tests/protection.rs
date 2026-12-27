@@ -92,7 +92,7 @@ fn starting_without_a_pin_is_a_first_choice_only() {
         refused,
         Err(StartWithoutPinError::SavedListExists)
     ));
-    assert_eq!(f.protection(), Protection::NeverChosen);
+    assert_eq!(f.protection(), Protection::ListWithoutPin);
     let refused = store.turn_on(pin(NEW));
     assert!(matches!(refused, Err(TurnOnError::Refused(_))));
     assert_eq!(store.mode(), Mode::Refused);
@@ -169,7 +169,9 @@ fn turning_on_that_is_killed_leaves_off_or_a_pin_that_opens() {
                 add(&store, "works");
             }
             Protection::Off => assert_off_and_empty(&f),
-            Protection::NeverChosen => panic!("step {stop_at}: the choice is lost"),
+            Protection::NeverChosen | Protection::ListWithoutPin => {
+                panic!("step {stop_at}: the choice is lost")
+            }
         }
     }
 }
@@ -200,6 +202,9 @@ fn turning_off_that_fails_changes_nothing() {
         (Step::Write, SWITCH),
         (Step::Rename, SWITCH),
         (Step::SyncRename, SWITCH),
+        (Step::Create, PIN_FILE),
+        (Step::Write, PIN_FILE),
+        (Step::Rename, PIN_FILE),
     ] {
         let (f, store) = Fixture::with_list();
         let fault = fail(step, file);
@@ -211,12 +216,6 @@ fn turning_off_that_fails_changes_nothing() {
         add(&store, "second");
         assert_eq!(names(&f.unlocked(PIN).presets()), ["first", "second"]);
     }
-    let (f, store) = Fixture::with_list();
-    let fault = fail_all(&[(Step::RenameErase, PIN_FILE), (Step::Remove, PIN_FILE)]);
-    let off = store.turn_off(f.authorize(PIN).unwrap(), NoPinConfirmed);
-    drop(fault);
-    assert!(matches!(off, Err(TurnOffError::NotStored(_))));
-    assert_eq!(names(&f.unlocked(PIN).presets()), ["first"]);
 }
 
 #[test]
@@ -233,7 +232,7 @@ fn turning_off_reports_what_could_not_be_erased() {
     assert_off_and_empty(&f);
 
     let (f, store) = Fixture::with_list();
-    let fault = fail(Step::RenameErase, PIN_FILE);
+    let fault = fail(Step::Overwrite, PIN_FILE);
     let erased = store
         .turn_off(f.authorize(PIN).unwrap(), NoPinConfirmed)
         .unwrap();
@@ -248,10 +247,9 @@ fn turning_off_keeps_the_saved_list_until_the_pin_is_surely_gone() {
     let (f, store) = Fixture::with_list();
     let hash = f.read(PIN_FILE);
     let authorized = f.authorize(PIN).unwrap();
-    // The copy, then the hash: rename, sync. The second storing of "off" is
-    // killed at its first step.
-    let steps_to_hash_removed = 4 + 1;
-    let guard = crash_at(steps_to_hash_removed);
+    // "off" (4), the record over the hash (5). The second storing of the record
+    // is killed at its first step.
+    let guard = crash_at(4 + 5);
     let _ = store.turn_off(authorized, NoPinConfirmed);
     drop(guard);
 
@@ -271,12 +269,14 @@ fn turning_off_that_is_killed_never_loses_the_list_while_the_pin_is_on() {
         |f, stop_at| match f.protection() {
             Protection::On => assert_eq!(names(&f.unlocked(PIN).presets()), ["first"]),
             Protection::Off => assert_off_and_empty(f),
-            Protection::NeverChosen => panic!("step {stop_at}: the choice is lost"),
+            Protection::NeverChosen | Protection::ListWithoutPin => {
+                panic!("step {stop_at}: the choice is lost")
+            }
         },
     );
-    // "off" (create, write, rename, sync), hash (rename, sync, overwrite,
-    // remove), "off" again, list (rename, sync, overwrite, remove)
-    assert_eq!(steps, 16);
+    // "off" (create, write, rename, sync), the record (the same and overwrite),
+    // the record again (4), list (rename, sync, overwrite, remove), record (4)
+    assert_eq!(steps, 21);
 }
 
 #[test]
@@ -374,7 +374,9 @@ fn a_reset_that_is_killed_can_be_repeated() {
                     assert_eq!(found.len(), usize::from(stop_at == 0), "step {stop_at}");
                 }
                 Protection::NeverChosen => assert!(!f.path(VAULT).exists()),
-                Protection::Off => panic!("step {stop_at}: nobody chose off"),
+                Protection::Off | Protection::ListWithoutPin => {
+                    panic!("step {stop_at}: nobody chose this")
+                }
             }
             reset(&PresetStore::new(f.dir())).unwrap();
             assert_eq!(f.protection(), Protection::NeverChosen);
@@ -383,4 +385,101 @@ fn a_reset_that_is_killed_can_be_repeated() {
     );
     // list (4), switch, hash (4), lockout
     assert_eq!(steps, 10);
+}
+
+/// The ways a bare "0" comes to stand beside a PIN and its list, with that
+/// PIN's file then lost.
+fn lost_the_pin_file_under_a_bare_off() -> [Fixture; 3] {
+    // 0.7.1 after "Forgot PIN" and a new PIN.
+    let (forgot, _) = Fixture::with_list();
+    fs::write(forgot.path(SWITCH), "0").unwrap();
+
+    // Turning off that failed after it had written "0".
+    let (failed_off, store) = Fixture::with_list();
+    let fault = fail_all(&[
+        (Step::Create, PIN_FILE),
+        (Step::RenameErase, PIN_FILE),
+        (Step::Remove, PIN_FILE),
+    ]);
+    let off = store.turn_off(failed_off.authorize(PIN).unwrap(), NoPinConfirmed);
+    assert!(off.is_err());
+    drop(fault);
+
+    // Turning on that could not write "1".
+    let (failed_on, store) = Fixture::without_pin();
+    let fault = fail(Step::Write, SWITCH);
+    store.turn_on(pin(PIN)).unwrap().saved.unwrap();
+    drop(fault);
+
+    [forgot, failed_off, failed_on].map(|f| {
+        fs::remove_file(f.path(PIN_FILE)).unwrap();
+        assert_eq!(f.read(SWITCH), b"0");
+        f
+    })
+}
+
+#[test]
+fn a_bare_off_beside_a_list_erases_nothing() {
+    for f in lost_the_pin_file_under_a_bare_off() {
+        let list = f.read(VAULT);
+        let store = PresetStore::new(f.dir());
+
+        if let Ok(authorized) = f.pins().authorize(None) {
+            let _ = store.open(authorized, None);
+        }
+
+        assert_eq!(f.read(VAULT), list);
+        assert_eq!(f.read(SWITCH), b"0");
+        assert_eq!(f.protection(), Protection::ListWithoutPin);
+        assert!(matches!(
+            f.pins().authorize(None),
+            Err(CheckError::ListWithoutPin)
+        ));
+        // Its PIN gets the list back.
+        let store = PresetStore::new(f.dir());
+        store.turn_on(pin(PIN)).unwrap().saved.unwrap();
+        assert_eq!(names(&store.presets()), ["first"]);
+    }
+}
+
+/// Turning off names the one list it may erase, whatever is saved later.
+#[test]
+fn a_list_saved_after_turning_off_is_not_erased_by_what_turning_off_left() {
+    let (f, store) = Fixture::with_list();
+    let fault = fail(Step::RenameErase, VAULT);
+    let _ = store
+        .turn_off(f.authorize(PIN).unwrap(), NoPinConfirmed)
+        .unwrap();
+    drop(fault);
+    assert_eq!(f.protection(), Protection::Off);
+
+    // 0.7.1 saving a list of its own.
+    f.vault()
+        .save(&list("later"), &pin(NEW))
+        .map(|_| ())
+        .unwrap();
+    let saved = f.read(VAULT);
+
+    assert_eq!(f.protection(), Protection::ListWithoutPin);
+    let store = PresetStore::new(f.dir());
+    assert!(f.pins().authorize(None).is_err());
+    assert!(matches!(
+        store.start_without_pin(NoPinConfirmed),
+        Err(StartWithoutPinError::SavedListExists)
+    ));
+    assert_eq!(f.read(VAULT), saved);
+}
+
+#[test]
+fn turning_off_names_a_list_that_is_only_a_temporary_file() {
+    let (f, store) = Fixture::with_list();
+    let authorized = f.authorize(PIN).unwrap();
+    let lost = fail_all(&[(Step::LoseOld, VAULT), (Step::Rename, VAULT)]);
+    assert!(store.create("second").unwrap().1.save().is_err());
+    drop(lost);
+
+    let erased = store.turn_off(authorized, NoPinConfirmed).unwrap();
+
+    assert!(erased.saved_list);
+    assert_eq!(f.files(), [SWITCH]);
 }

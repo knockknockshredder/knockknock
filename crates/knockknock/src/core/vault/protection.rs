@@ -65,6 +65,9 @@ pub enum TurnOnError {
     NotOpen,
     #[error("a list from before could not be removed")]
     OldList(#[source] VaultError),
+    /// A saved list without a PIN is there. It is opened from a locked app.
+    #[error("a saved list without a stored PIN is in the way")]
+    ListWithoutPin,
     #[error(transparent)]
     Create(#[from] CreateError),
     /// The PIN is on, but does not open a saved list that was already there.
@@ -103,6 +106,9 @@ pub enum TurnOffError {
     NotOpen,
     #[error("the PIN cannot be removed")]
     NotStored(#[source] io::Error),
+    /// The list to erase cannot be restored or read.
+    #[error(transparent)]
+    List(#[from] VaultError),
 }
 
 impl PresetStore {
@@ -114,6 +120,7 @@ impl PresetStore {
         }
         match self.0.pins.settled(&writer.held)? {
             Settled::NeverChosen => Err(CheckError::NotChosen.into()),
+            Settled::ListWithoutPin => Err(CheckError::ListWithoutPin.into()),
             Settled::Off => {
                 let erased = pin::erase_list_after_off(&self.0.dir, &self.0.vault);
                 self.state().open(Access::Memory, Vec::new());
@@ -154,8 +161,12 @@ impl PresetStore {
     /// The first choice of a new user: no PIN, presets in memory only.
     pub fn start_without_pin(&self, _: NoPinConfirmed) -> Result<(), StartWithoutPinError> {
         let _writer = self.write();
-        if self.0.pins.protection()? != pin::Protection::NeverChosen {
-            return Err(StartWithoutPinError::AlreadyChosen);
+        match self.0.pins.protection()? {
+            pin::Protection::NeverChosen => {}
+            pin::Protection::ListWithoutPin => return Err(StartWithoutPinError::SavedListExists),
+            pin::Protection::Off | pin::Protection::On => {
+                return Err(StartWithoutPinError::AlreadyChosen)
+            }
         }
         if self.0.vault.has_files()? {
             return Err(StartWithoutPinError::SavedListExists);
@@ -186,6 +197,8 @@ impl PresetStore {
             if protection == pin::Protection::Off {
                 return Err(TurnOnError::NotOpen);
             }
+        } else if protection == pin::Protection::ListWithoutPin {
+            return Err(TurnOnError::ListWithoutPin);
         } else {
             // What is left from before belongs to a PIN that is gone. The new
             // PIN would not open it, and the app would refuse to start.
@@ -271,15 +284,21 @@ impl PresetStore {
     /// Turn the PIN off. The presets stay in memory until the app closes, and
     /// their saved copy is erased.
     ///
-    /// The saved copy goes last, once the PIN is certain to be gone. Stopping
-    /// before that leaves the PIN on with its list. Stopping after it leaves a
-    /// copy that the next opening erases.
+    /// In this order: restore an unfinished save; store "off"; replace the hash
+    /// by the record that names the saved list; erase that list; remove the
+    /// record. Stopping before the record leaves the PIN on with its list.
+    /// Stopping after it leaves a list that the next opening erases.
     pub fn turn_off(&self, _: Authorized, _: NoPinConfirmed) -> Result<Erased, TurnOffError> {
         let _writer = self.write();
         if !matches!(self.state().access, Access::Saved(_)) {
             return Err(TurnOffError::NotOpen);
         }
-        let pin = pin::turn_off(&self.0.dir).map_err(TurnOffError::NotStored)?;
+        let vault = &self.0.vault;
+        if !vault.exists()? {
+            vault.recover()?;
+        }
+        let list = vault.fingerprint()?;
+        let pin = pin::turn_off(&self.0.dir, list.as_deref()).map_err(TurnOffError::NotStored)?;
         self.state().access = Access::Memory;
         let saved_list =
             pin::erase_list_after_off(&self.0.dir, &self.0.vault).unwrap_or_else(|error| {

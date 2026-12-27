@@ -64,6 +64,7 @@ pub(super) struct Created {
 pub(super) enum Settled {
     NeverChosen,
     Off,
+    ListWithoutPin,
     /// The hash of the one PIN.
     On(String),
 }
@@ -93,6 +94,9 @@ pub enum CheckError {
     NotChosen,
     #[error("the PIN is needed")]
     PinRequired,
+    /// There is a saved list and no PIN is stored for it.
+    #[error("a saved list has no stored PIN")]
+    ListWithoutPin,
     #[error("wrong PIN")]
     Wrong(AfterWrong),
     /// Refused without checking or counting.
@@ -137,6 +141,7 @@ impl PinStore {
         match state::read(&self.dir)?.protection() {
             Protection::NeverChosen => return Err(CheckError::NotChosen),
             Protection::Off => return Ok(Authorized(())),
+            Protection::ListWithoutPin => return Err(CheckError::ListWithoutPin),
             Protection::On => {}
         }
         let pin = pin.ok_or(CheckError::PinRequired)?;
@@ -159,6 +164,7 @@ impl PinStore {
         Ok(match state::read(&self.dir)? {
             Stored::NeverChosen => Settled::NeverChosen,
             Stored::Off => Settled::Off,
+            Stored::ListWithoutPin => Settled::ListWithoutPin,
             Stored::On(hash) => Settled::On(hash),
             Stored::Changing(record) => Settled::On(change::settle(&self.dir, record)?),
         })

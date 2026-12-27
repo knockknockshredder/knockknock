@@ -13,6 +13,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use knockknock_engine::erase::{self, EraseError, EraseSteps as _, ReplaceError};
+use sha2::{Digest as _, Sha256};
 
 use super::crypto::{self, Encrypted};
 use super::payload::{self, Decoded, Preset};
@@ -23,7 +24,7 @@ use crate::core::pin::Pin;
 use crate::core::steps::{owner_only, prepare_dir, Steps};
 use crate::core::DataDir;
 
-pub(super) const VAULT: &str = "vault.json";
+pub(in crate::core) const VAULT: &str = "vault.json";
 const STEPS: Steps = Steps(VAULT);
 
 fn io_error(action: &'static str) -> impl Fn(io::Error) -> VaultError {
@@ -60,6 +61,21 @@ impl VaultFile {
             }
             Err(error) => Err(VaultError::Io("look for the saved list", error)),
         }
+    }
+
+    /// The digest of the saved list, or of the unfinished save that
+    /// [`Self::recover`] would restore. `None` without either. Changes nothing.
+    pub fn fingerprint(&self) -> Result<Option<Vec<u8>>, VaultError> {
+        let mut path = self.path.clone();
+        if !self.exists()? {
+            let mut leftovers = self.leftovers()?;
+            match self.newest_complete(&leftovers)? {
+                Some(index) => path = leftovers.swap_remove(index),
+                None => return Ok(None),
+            }
+        }
+        let bytes = fs::read(path).map_err(io_error("read the saved list"))?;
+        Ok(Some(Sha256::digest(bytes).to_vec()))
     }
 
     /// Fresh random bytes on every save, so it tells one saved list from another

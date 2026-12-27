@@ -3,6 +3,7 @@
 use std::io;
 
 use super::files;
+use super::state::{self, PinFile};
 use super::Authorized;
 use crate::core::vault::{VaultError, VaultFile};
 use crate::core::DataDir;
@@ -47,12 +48,24 @@ pub(in crate::core) fn store_off(dir: &DataDir) -> io::Result<()> {
     files::write(dir, files::SWITCH, "0")
 }
 
-/// Turn the PIN off: first the stored "off", then the hash. Stopping between
-/// the two leaves the PIN on and the saved list as it was. `Err` means the PIN
-/// is still on; `Ok(false)` that the old hash could not be erased.
-pub(in crate::core) fn turn_off(dir: &DataDir) -> io::Result<bool> {
+/// Turn the PIN off. The stored "off" comes first and changes nothing while a
+/// hash is stored. Then one write puts the record that names `list`, the saved
+/// list to erase, in place of the hash. `Err` means the PIN is still on;
+/// `Ok(false)` that the old hash could not be erased.
+pub(in crate::core) fn turn_off(dir: &DataDir, list: Option<&[u8]>) -> io::Result<bool> {
     store_off(dir)?;
-    files::erase(dir, files::PIN)
+    match files::replace_secret(dir, files::PIN, &state::turned_off(list)) {
+        Ok(overwritten) => Ok(files::erase_copies(dir, files::PIN) && overwritten),
+        // A write can fail with the file already in place, and then the PIN is
+        // off, whatever the error says.
+        Err(error) => match state::pin_file(dir) {
+            Ok(Some(PinFile::TurnedOff(_))) => {
+                files::erase_copies(dir, files::PIN);
+                Ok(false)
+            }
+            _ => Err(error),
+        },
+    }
 }
 
 /// Erase copies of old hashes that an interrupted step left, at an app start.
@@ -60,22 +73,47 @@ pub(in crate::core) fn erase_old_hashes(dir: &DataDir) -> bool {
     files::erase_copies(dir, files::PIN)
 }
 
-/// Erase the list that was saved before the PIN was turned off. `Err` means it
-/// is still there.
+/// Erase the saved list that turning off named, and then the record. A list it
+/// did not name is left alone. Without any list, erase what is left of one.
+/// `Err` means the list is still there; `Ok(false)` that it is kept or may be
+/// recoverable.
 ///
-/// It goes only once the removal of the hash is certain to survive a power cut.
-/// Otherwise the app could come back with the PIN on and the list gone. Storing
-/// "off" once more makes sure of it: a synced rename makes the earlier ones in
-/// the folder durable too.
+/// The list goes only once the removal of the hash is certain to survive a power
+/// cut. Otherwise the app could come back with the PIN on and the list gone.
+/// Storing the record once more makes sure of it.
 pub(in crate::core) fn erase_list_after_off(
     dir: &DataDir,
     vault: &VaultFile,
 ) -> Result<bool, VaultError> {
-    if !vault.has_files()? {
-        return Ok(true);
+    let failed = |action| move |error: io::Error| VaultError::Io(action, error);
+    let found = state::pin_file(dir)
+        .map_err(|error| failed("read what turning off left")(io::Error::other(error)))?;
+    let record = match found {
+        None => None,
+        Some(PinFile::TurnedOff(list)) => Some(list),
+        // A PIN is stored: nothing was turned off.
+        Some(PinFile::Hash(_) | PinFile::Changing(_)) => return Ok(false),
+    };
+    if let Some(list) = vault.fingerprint()? {
+        if record.as_ref().and_then(Option::as_ref) != Some(&list) {
+            return Ok(false);
+        }
     }
-    store_off(dir).map_err(|error| VaultError::Io("make the PIN's removal durable", error))?;
-    vault.clear()
+    let mut erased = true;
+    if vault.has_files()? {
+        if let Some(list) = &record {
+            files::write(dir, files::PIN, &state::turned_off(list.as_deref()))
+                .map_err(failed("make the PIN's removal durable"))?;
+        }
+        erased = vault.clear()?;
+    }
+    // A list that could come back keeps the record, to be erased again.
+    if record.is_some() && erased {
+        if let Err(error) = files::erase(dir, files::PIN) {
+            eprintln!("pin: cannot remove what turning off left: {error}");
+        }
+    }
+    Ok(erased)
 }
 
 /// Erase the saved list and all PIN data. The list goes first: without it the

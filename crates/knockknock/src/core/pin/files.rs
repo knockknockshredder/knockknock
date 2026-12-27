@@ -12,9 +12,11 @@ use crate::core::steps::{owner_only, prepare_dir, Steps};
 use crate::core::DataDir;
 
 /// `{"pin_hash": …}`, plus the previous hash and the list's salt while a PIN
-/// change is unfinished.
+/// change is unfinished. While turning off has not finished erasing, the record
+/// of that instead.
 pub const PIN: &str = "pin.json";
-/// "0" is the stored choice of no PIN. A stored hash overrides the file.
+/// "0" is the stored choice of no PIN. A stored hash overrides the file, and "0"
+/// alone never allows a saved list to be erased: it can stand beside a live PIN.
 pub const SWITCH: &str = "pin_enabled";
 /// The count of wrong tries and the current wait.
 pub const LOCKOUT: &str = "lockout.json";

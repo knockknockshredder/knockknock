@@ -15,7 +15,7 @@ mod store;
 
 use std::io;
 
-pub(super) use file::VaultFile;
+pub(super) use file::{VaultFile, VAULT};
 pub use payload::{Item, PathKind, Preset, PresetId};
 pub use presets::EditError;
 pub use protection::{
