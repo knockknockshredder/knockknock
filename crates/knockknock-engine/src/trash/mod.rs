@@ -16,7 +16,7 @@ mod linux;
 mod delete;
 mod listing;
 
-pub use listing::{list, EntryName, ListedBin, ListedEntry};
+pub use listing::{item_key, list, EntryName, ListedBin, ListedEntry};
 
 use crate::browser::paths::is_link_metadata;
 use crate::shredder::cancel::CancellationToken;

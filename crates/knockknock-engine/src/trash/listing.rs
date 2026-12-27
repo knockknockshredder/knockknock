@@ -63,6 +63,19 @@ impl ListedEntry {
     }
 }
 
+/// What of an id stays the same while its item is deleted only in part: all
+/// but the change time, which only the Unix ids hold.
+pub fn item_key(id: &str) -> String {
+    let mut parts = id.splitn(3, ':');
+    match (parts.next(), parts.next(), parts.next()) {
+        (Some(scope), Some(node), Some(name)) => {
+            let node = node.split('.').next().unwrap_or(node);
+            format!("{scope}:{node}:{name}")
+        }
+        _ => id.to_string(),
+    }
+}
+
 /// The current user's trash, entry by entry. `None` when cancelled.
 pub fn list(cancel: &CancellationToken) -> Result<Option<Vec<ListedBin>>, TrashReason> {
     Ok(listed(&bins(cancel)?, cancel))
