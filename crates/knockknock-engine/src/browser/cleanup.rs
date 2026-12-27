@@ -305,7 +305,7 @@ fn collect_browser_data_files(
             for dir in &cache_dirs {
                 let cache_path = profile_path.join(dir);
                 if is_dir_nofollow(&cache_path).map_err(BrowserCollectionError::fixed_path)? {
-                    collect_files_recursive_nofollow(&cache_path, files)
+                    collect_files_nofollow(&cache_path, files, &[])
                         .map_err(BrowserCollectionError::other)?;
                 }
             }
@@ -359,13 +359,13 @@ fn collect_browser_data_files(
         BrowserDataType::Extensions => {
             let ext_path = profile_path.join("Extensions");
             if is_dir_nofollow(&ext_path).map_err(BrowserCollectionError::fixed_path)? {
-                collect_files_recursive_nofollow(&ext_path, files)
+                collect_files_nofollow(&ext_path, files, &[])
                     .map_err(BrowserCollectionError::other)?;
             }
         }
         BrowserDataType::Profile => {
             // Shred entire profile (except Extensions which are re-downloadable)
-            collect_files_recursive_excluding_nofollow(profile_path, files, &["Extensions"])
+            collect_files_nofollow(profile_path, files, &["Extensions"])
                 .map_err(BrowserCollectionError::other)?;
         }
     }
@@ -502,103 +502,57 @@ fn fixed_metadata_from_result(
     }
 }
 
-/// Recursively collect regular files from a directory without following any
-/// filesystem link (M9).
+/// Collect regular files below a directory without following any filesystem
+/// link (M9), leaving out nested directories with a name in `exclude_dirs`.
 ///
 /// Rules:
 /// - `read_dir` failure, `DirEntry` error, or metadata inspection failure →
 ///   `Err(BrowserCollectionFailed)` — never a silent skip;
 /// - Unix symlink / Windows reparse point (junction) → skipped, never
-///   recursed into;
-/// - normal nested directory → recursed into;
+///   entered;
+/// - normal nested directory → entered, unless excluded;
 /// - regular file → collected.
 ///
 /// A root that does not exist yields an empty collection (callers gate the
 /// root with `is_dir_nofollow`).
-fn collect_files_recursive_nofollow(
-    dir: &std::path::Path,
-    files: &mut Vec<PathBuf>,
-) -> Result<(), crate::shredder::ShredError> {
-    let root_metadata = match std::fs::symlink_metadata(dir) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(collection_error(dir, &error));
-        }
-    };
-    if browser::paths::is_link_metadata(&root_metadata) {
-        return Ok(());
-    }
-    if !root_metadata.is_dir() {
-        return Ok(());
-    }
-
-    let entries = std::fs::read_dir(dir).map_err(|error| collection_error(dir, &error))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| collection_error(dir, &error))?;
-        let path = entry.path();
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            // Entry vanished between enumeration and inspection — a benign
-            // race with the browser; treat it as absent.
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(collection_error(&path, &error)),
-        };
-        if browser::paths::is_link_metadata(&metadata) {
-            continue;
-        }
-        if metadata.file_type().is_file() {
-            files.push(path);
-        } else if metadata.is_dir() {
-            collect_files_recursive_nofollow(&path, files)?;
-        }
-    }
-
-    Ok(())
-}
-
-/// Recursively collect files excluding specified directories, with the same
-/// no-follow and fail-loud rules as `collect_files_recursive_nofollow`.
-fn collect_files_recursive_excluding_nofollow(
-    dir: &std::path::Path,
+///
+/// Open directories are kept in a list, because a function calling itself
+/// could overflow the stack on a deeply nested profile and end the app.
+fn collect_files_nofollow(
+    root: &std::path::Path,
     files: &mut Vec<PathBuf>,
     exclude_dirs: &[&str],
 ) -> Result<(), crate::shredder::ShredError> {
-    let root_metadata = match std::fs::symlink_metadata(dir) {
-        Ok(metadata) => metadata,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(()),
-        Err(error) => {
-            return Err(collection_error(dir, &error));
-        }
-    };
-    if browser::paths::is_link_metadata(&root_metadata) {
-        return Ok(());
-    }
-    if !root_metadata.is_dir() {
-        return Ok(());
-    }
-
-    let entries = std::fs::read_dir(dir).map_err(|error| collection_error(dir, &error))?;
-    for entry in entries {
-        let entry = entry.map_err(|error| collection_error(dir, &error))?;
-        let path = entry.path();
-        let metadata = match std::fs::symlink_metadata(&path) {
-            Ok(metadata) => metadata,
-            Err(error) if error.kind() == std::io::ErrorKind::NotFound => continue,
-            Err(error) => return Err(collection_error(&path, &error)),
-        };
-        if browser::paths::is_link_metadata(&metadata) {
+    let mut directories = vec![root.to_path_buf()];
+    while let Some(dir) = directories.pop() {
+        // Checked again right before it is opened: it may have been replaced
+        // by a link, or have vanished, since it was listed.
+        if !is_dir_nofollow(&dir)? {
             continue;
         }
-        if metadata.file_type().is_file() {
-            files.push(path);
-        } else if metadata.is_dir() {
-            let dir_name = path
-                .file_name()
-                .map(|n| n.to_string_lossy().to_string())
-                .unwrap_or_default();
-            if !exclude_dirs.contains(&dir_name.as_str()) {
-                collect_files_recursive_excluding_nofollow(&path, files, exclude_dirs)?;
+        let entries = std::fs::read_dir(&dir).map_err(|error| collection_error(&dir, &error))?;
+        for entry in entries {
+            let entry = entry.map_err(|error| collection_error(&dir, &error))?;
+            let path = entry.path();
+            // An entry that vanished between enumeration and inspection is a
+            // benign race with the browser; it is treated as absent.
+            let Some(metadata) =
+                fixed_metadata_from_result(&path, std::fs::symlink_metadata(&path))?
+            else {
+                continue;
+            };
+            if browser::paths::is_link_metadata(&metadata) {
+                continue;
+            }
+            if metadata.file_type().is_file() {
+                files.push(path);
+            } else if metadata.is_dir() {
+                let excluded = path
+                    .file_name()
+                    .is_some_and(|name| exclude_dirs.contains(&name.to_string_lossy().as_ref()));
+                if !excluded {
+                    directories.push(path);
+                }
             }
         }
     }
@@ -652,6 +606,37 @@ mod tests {
 
     fn write(path: &Path, content: &[u8]) {
         std::fs::write(path, content).expect("write fixture");
+    }
+
+    #[test]
+    fn collector_survives_deeply_nested_directories() {
+        // Paths of this depth stay below the 1024 bytes macOS allows. The
+        // small stack makes a collector that calls itself fail at this depth.
+        const DEPTH: usize = 300;
+        const STACK: usize = 128 * 1024;
+
+        let temp = tempfile::tempdir().unwrap();
+        // The canonical form has no 260 character limit on Windows.
+        let root = temp.path().canonicalize().unwrap();
+        let mut dir = root.clone();
+        for _ in 0..DEPTH {
+            dir.push("d");
+            std::fs::create_dir(&dir).unwrap();
+        }
+        let deepest = dir.join("f");
+        std::fs::write(&deepest, b"x").unwrap();
+
+        let files = std::thread::Builder::new()
+            .stack_size(STACK)
+            .spawn(move || {
+                let mut files = Vec::new();
+                collect_files_nofollow(&root, &mut files, &[]).unwrap();
+                files
+            })
+            .unwrap()
+            .join()
+            .unwrap();
+        assert_eq!(files, [deepest]);
     }
 
     #[test]
