@@ -44,6 +44,13 @@ EOF
     export WAYLAND_DISPLAY=wayland-1
     SWAYSOCK="$(echo "$XDG_RUNTIME_DIR"/sway-ipc.*.sock)"
     export SWAYSOCK
+    if [ "${XWAYLAND:-disable}" != disable ]; then
+      # Only programs sway starts learn the X display, so ask through one.
+      swaymsg exec "printenv DISPLAY > $XDG_RUNTIME_DIR/display" >/dev/null
+      wait_for test -s "$XDG_RUNTIME_DIR/display"
+      DISPLAY="$(cat "$XDG_RUNTIME_DIR/display")"
+      export DISPLAY
+    fi
     inner='exec "$@"'
     ;;
   *)

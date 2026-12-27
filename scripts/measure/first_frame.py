@@ -17,6 +17,7 @@ import time
 from pathlib import Path
 
 import measure
+import outside
 
 
 def drop(system, what, exe):
@@ -34,7 +35,8 @@ def drop(system, what, exe):
     elif what == "shaders":
         if system == "macos":
             base = Path(subprocess.run(["getconf", "DARWIN_USER_CACHE_DIR"], capture_output=True, text=True).stdout.strip())
-            caches = [p for p in base.glob("*") if "knockknock" in p.name.lower()]
+            print("per user cache folders:", sorted(p.name for p in base.glob("*")), flush=True)
+            caches = [*base.glob("*/com.apple.metal*"), *base.glob("com.apple.metal*")]
         else:
             caches = list((Path.home() / ".cache").glob("mesa_shader_cache*"))
         for path in caches:
@@ -58,6 +60,7 @@ def main():
         sys.exit("this empties caches: it runs on CI runners only")
     if args.portal:
         measure.prepare_session(args.system)
+    watch = outside.current(args.system, args.out.resolve())
 
     records = []
     for run in range(1, args.runs + 1):
@@ -65,13 +68,20 @@ def main():
         report = (args.out / "report.json").resolve()
         report.unlink(missing_ok=True)
         started = time.perf_counter()
-        done = subprocess.run([str(exe), "--self-check", str(report)], capture_output=True, text=True, timeout=180)
-        record = {"label": args.label, "run": run, "process_ms": (time.perf_counter() - started) * 1000}
+        with open(args.out / "app.log", "w+") as log:
+            process, visible, _, _ = watch.launch(
+                [str(exe), "--self-check", str(report)], stdout=log, stderr=log
+            )
+            process.wait(timeout=180)
+            log.seek(0)
+            said = log.read()
+        record = {"label": args.label, "run": run, "window_ms": visible * 1000,
+                  "process_ms": (time.perf_counter() - started) * 1000}
         if report.exists():
             found = json.loads(report.read_text())
             record |= {key: found[key] for key in ("first_frame_ms", "scroll", "gpu")}
         else:
-            record["error"] = done.stderr[-1000:]
+            record["error"] = said[-1000:]
         records.append(record)
         print(json.dumps(record), flush=True)
     with open(args.out / "first-frame.jsonl", "a") as log:

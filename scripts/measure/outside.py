@@ -38,11 +38,11 @@ class System:
     def __init__(self, work):
         self.work = work
 
-    def launch(self, exe, **options):
+    def launch(self, command, **options):
         """Starts the app and returns (process, seconds until its window is
-        visible, window)."""
+        visible, window, start time)."""
         started = time.perf_counter()
-        process = subprocess.Popen([str(exe)], **options)
+        process = subprocess.Popen(command, **options)
         while True:
             window = self.find(process.pid)
             if window:
@@ -237,13 +237,13 @@ class MacOS(System):
     def webkit(self):
         return {p.pid: p for p in psutil.process_iter(["name"]) if (p.info["name"] or "").startswith("com.apple.WebKit")}
 
-    def launch(self, exe, **options):
+    def launch(self, command, **options):
         # The watcher runs before the app starts, so its own start is not timed.
         self.webkit_before = set(self.webkit())
         watch = subprocess.Popen([str(self.watcher)], stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True)
         watch.stdout.readline()
         started = time.perf_counter()
-        process = subprocess.Popen([str(exe)], **options)
+        process = subprocess.Popen(command, **options)
         watch.stdin.write(f"{process.pid}\n")
         watch.stdin.flush()
         line = watch.stdout.readline().split()

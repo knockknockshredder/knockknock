@@ -65,7 +65,7 @@ jobs:
           bash scripts/app-check/linux-setup.sh ${{ matrix.system }}
           # What the 0.7.1 AppImage needs to start; Xwayland because its GTK
           # hook asks for X11 even in a Wayland session.
-          sudo apt-get install -y libglib2.0-bin ${{ matrix.system == 'wayland' && 'libfuse2 xwayland' || 'libfuse2t64' }}
+          sudo apt-get install -y libglib2.0-bin ${{ matrix.system == 'wayland' && 'libfuse2 xwayland' || 'libfuse2t64 libegl1' }}
 
       - name: Setup Python
         uses: actions/setup-python@v6

@@ -148,7 +148,7 @@ def cpu_seconds(processes):
 def one_run(system, watch, exe, folder, marker, out, label):
     with open(out / f"{label}.log", "wb") as log:
         process, visible, window, started = watch.launch(
-            exe, cwd=folder, env=environment(system, folder, marker), stdout=log, stderr=log
+            [str(exe)], cwd=folder, env=environment(system, folder, marker), stdout=log, stderr=log
         )
     shown = started + visible
     marks = {"id": marker, "folder": str(folder)}
@@ -187,9 +187,13 @@ def one_run(system, watch, exe, folder, marker, out, label):
         process.wait()
 
 
-def prepare_session(system):
+def prepare_session(system, watch=None):
     """The session services a signed-in desktop already runs, so that whichever
     app starts first does not pay for starting them."""
+    if system == "macos":
+        # The runner's screen is smaller than the app's window, which shrinks
+        # one app and not the other.
+        subprocess.run([str(watch.watcher), "display"], check=True)
     if system == "wayland":
         # sway tiles new windows; both apps should keep their own 1200x800.
         for criteria in ('app_id=".*"', 'class=".*"'):
@@ -229,7 +233,7 @@ def main():
         "sizes": {app.name: app.sizes for app in apps},
         "runs": [],
     }
-    prepare_session(args.system)
+    prepare_session(args.system, watch)
     failures = 0
     for series in range(1, args.runs + 1):
         for app in apps:
@@ -246,7 +250,9 @@ def main():
                     record |= one_run(args.system, watch, exe, folder, label, args.out, label)
                 except Exception as error:
                     traceback.print_exc()
-                    record["error"] = str(error)
+                    log = args.out / f"{label}.log"
+                    tail = log.read_text(errors="replace")[-600:] if log.exists() else ""
+                    record["error"] = f"{error} | {' '.join(tail.split())}"
                     failures += 1
                 result["runs"].append(record)
                 print(json.dumps({k: v for k, v in record.items() if k != "processes"}), flush=True)

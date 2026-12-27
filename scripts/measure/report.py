@@ -70,12 +70,14 @@ def main():
     for path in sorted(folder.rglob("first-frame.jsonl")):
         records = [json.loads(line) for line in path.read_text().splitlines()]
         details += ["", f"**First frame, new app, {path.parent.name}** (ms, runs in order)", "",
-                    "| condition | app's own first frame | whole self-check |", "|---|---|---|"]  # fmt: skip
+                    "| condition | window visible, seen from outside | app's own first frame | whole self-check |",
+                    "|---|---|---|---|"]  # fmt: skip
         for label in dict.fromkeys(r["label"] for r in records):
             runs = [r for r in records if r["label"] == label]
             first = ", ".join(f"{r['first_frame_ms']:.0f}" if "first_frame_ms" in r else "failed" for r in runs)
             total = ", ".join(f"{r['process_ms']:.0f}" for r in runs)
-            details.append(f"| {label} | {first} | {total} |")
+            seen = ", ".join(f"{r['window_ms']:.0f}" for r in runs)
+            details.append(f"| {label} | {seen} | {first} | {total} |")
         scroll = [r["scroll"] for r in records if "scroll" in r]
         details.append(f"\nScrolling 100,000 rows: average frame {spread([s['average_ms'] for s in scroll], 1, 1)} ms, "
                        f"worst frame {spread([s['worst_ms'] for s in scroll], 1, 1)} ms. "

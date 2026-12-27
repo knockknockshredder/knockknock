@@ -3,6 +3,22 @@
 import CoreGraphics
 import Foundation
 
+// With "display": switches the screen to its smallest mode of at least
+// 1920x1080 for this login session, and prints what it is then.
+if CommandLine.arguments.dropFirst().first == "display" {
+    let screen = CGMainDisplayID()
+    let modes = CGDisplayCopyAllDisplayModes(screen, nil) as? [CGDisplayMode] ?? []
+    let fitting = modes.filter { $0.width >= 1920 && $0.height >= 1080 }
+    if let mode = fitting.min(by: { $0.width * $0.height < $1.width * $1.height }) {
+        var configuration: CGDisplayConfigRef?
+        CGBeginDisplayConfiguration(&configuration)
+        CGConfigureDisplayWithDisplayMode(configuration, screen, mode, nil)
+        CGCompleteDisplayConfiguration(configuration, .forSession)
+    }
+    print("screen \(CGDisplayPixelsWide(screen))x\(CGDisplayPixelsHigh(screen))")
+    exit(0)
+}
+
 print("ready")
 fflush(stdout)
 guard let line = readLine(), let pid = Int(line) else { exit(2) }
