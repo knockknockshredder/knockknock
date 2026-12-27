@@ -218,6 +218,7 @@ fn the_bins_are_those_listed_at_the_review() {
     ]);
 
     let review = fixture.review(&[&trash]);
+    assert_eq!(fixture.world().asked[0].bins[0].items, ["a", "b"]);
     assert_eq!(review.counts().trash, 2);
     assert_eq!(review.bins().len(), 2);
     fixture.world().bins = Ok(vec![bin("C:", &["a", "b", "later"])]);
