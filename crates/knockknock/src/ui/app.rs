@@ -14,6 +14,7 @@ use gpui_kit::{
 };
 
 use super::content::{Listings, Names};
+use super::deleting::Deletion;
 use super::gate::StartScreen;
 use super::list::{rows, Filter, Row};
 use super::log::Log;
@@ -76,7 +77,10 @@ pub struct Shredder {
     pub(super) rows: Vec<Row>,
     pub(super) hovered: Option<usize>,
     pub(super) hovered_panel: Option<usize>,
+    /// The simulated run of the frame measurements.
     pub(super) mode: Mode,
+    /// A real run, and its result until it is closed.
+    pub(super) deletion: Option<Deletion>,
     /// Drives the running file's animation.
     pub(super) clock: f64,
     pub(super) log: Log,
@@ -151,6 +155,7 @@ impl Shredder {
             hovered: None,
             hovered_panel: None,
             mode: Mode::Ready,
+            deletion: None,
             clock: 0.,
             log: Log::new("Counting files"),
             log_open: false,
@@ -181,13 +186,23 @@ impl Shredder {
 
     pub(super) fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
-        // The title bar stays usable over a dialog.
-        self.modal = None;
+        // The title bar stays usable over a dialog. A review nobody sees is
+        // dropped. A start the core has not answered keeps its dialog, which
+        // is where the answer is shown.
+        match self.confirm() {
+            Some(confirm) if confirm.starting => {}
+            confirm => {
+                if let (Some(_), Some(session)) = (confirm, &self.session) {
+                    session.reviews.discard();
+                }
+                self.modal = None;
+            }
+        }
         cx.notify();
     }
 
     pub(super) fn running(&self) -> bool {
-        matches!(self.mode, Mode::Running(_))
+        matches!(self.mode, Mode::Running(_)) || self.deleting()
     }
 
     /// Files processed so far, while a run goes on or after it.
@@ -269,6 +284,16 @@ impl Render for Shredder {
             .flex()
             .flex_col()
             .map(|this| match self.page {
+                // A real run takes the page until it is closed.
+                _ if self.shown_deletion().is_some() => this
+                    .children(
+                        self.shown_deletion()
+                            .map(|deletion| self.render_deletion(deletion, cx)),
+                    )
+                    .when(self.log_open, |this| {
+                        this.child(self.render_terminal(if short { 170. } else { 250. }, cx))
+                    })
+                    .child(self.render_footer(cx)),
                 Page::Files => this
                     .child(self.render_files(short, cx))
                     .when(self.log_open, |this| {

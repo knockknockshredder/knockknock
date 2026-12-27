@@ -70,6 +70,8 @@ type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 #[derive(IntoElement)]
 pub struct ShimmerButton {
     label: SharedString,
+    /// What a screen reader says after the label.
+    description: Option<String>,
     light: Light,
     disabled: bool,
     wide: bool,
@@ -84,11 +86,17 @@ impl ShimmerButton {
     ) -> Self {
         Self {
             label: label.into(),
+            description: None,
             light,
             disabled: false,
             wide: false,
             on_click: Box::new(on_click),
         }
+    }
+
+    pub fn described(mut self, description: String) -> Self {
+        self.description = Some(description);
+        self
     }
 
     /// Dimmed, not clickable and skipped by the keyboard.
@@ -134,7 +142,10 @@ impl RenderOnce for ShimmerButton {
         div()
             .id("main-button")
             .role(Role::Button)
-            .aria_label(self.label.clone())
+            .aria_label(match &self.description {
+                Some(description) => format!("{}, {description}", self.label).into(),
+                None => self.label.clone(),
+            })
             .test_support()
             .relative()
             .flex_none()
@@ -174,7 +185,14 @@ impl RenderOnce for ShimmerButton {
                 .left_0()
                 .size_full(),
             )
-            .child(StyledText::new(self.label).with_highlights(colors))
+            // One line, however long the preset's name is.
+            .child(
+                div()
+                    .min_w_0()
+                    .px(px(16.))
+                    .truncate()
+                    .child(StyledText::new(self.label).with_highlights(colors)),
+            )
             .map(|this| {
                 if self.disabled {
                     this.opacity(0.45)

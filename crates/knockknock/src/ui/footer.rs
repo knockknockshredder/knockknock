@@ -16,29 +16,44 @@ impl Shredder {
         } else {
             self.log.last()
         };
-        let mini = self.running() && !self.log_open;
+        // The small log belongs to the simulated run of the measurements.
+        let mini = matches!(self.mode, Mode::Running(_)) && !self.log_open;
         let chevron = if self.log_open {
             "icons/chevron-down.svg"
         } else {
             "icons/chevron-up.svg"
         };
-        let button = match self.mode {
-            Mode::Ready if self.selection.files > 0 => {
+        let view = cx.entity();
+        // How much the button would delete, said beside it.
+        let mut counts = None;
+        let button = match (self.shown_deletion(), self.mode) {
+            (Some(deletion), _) if deletion.running() => {
+                let label = if deletion.stopping {
+                    "Stopping"
+                } else {
+                    "Stop"
+                };
+                let button = ShimmerButton::new(label, self.light, move |_, window, cx| {
+                    view.update(cx, |this, cx| this.press_stop(window, cx));
+                });
+                Some(button.disabled(deletion.stopping))
+            }
+            (Some(_), _) => Some(ShimmerButton::new("Done", self.light, move |_, _, cx| {
+                view.update(cx, |this, cx| this.close_report(cx));
+            })),
+            (None, Mode::Ready) if self.selection.files > 0 => {
                 let label = match self.selected.len() {
                     1 => format!("Delete {}", self.selected_names()),
                     n => format!("Delete {}", format::plural(n as u64, "preset")),
                 };
-                let view = cx.entity();
-                Some(ShimmerButton::new(label, self.light, move |_, _, cx| {
-                    // Stage 3d connects the confirmation; until then it says so.
-                    view.update(cx, |this, cx| {
-                        this.log.say("Deleting is not connected yet");
-                        cx.notify();
-                    });
-                }))
+                let count = format::files(self.selection.files);
+                counts = Some(SharedString::from(count.clone()));
+                let button = ShimmerButton::new(label, self.light, move |_, window, cx| {
+                    view.update(cx, |this, cx| this.ask_to_delete(window, cx));
+                });
+                Some(button.described(count))
             }
-            Mode::Running(_) => {
-                let view = cx.entity();
+            (None, Mode::Running(_)) => {
                 Some(ShimmerButton::new("Stop", self.light, move |_, _, cx| {
                     view.update(cx, |this, cx| this.stop_run(cx));
                 }))
@@ -93,6 +108,14 @@ impl Shredder {
                         cx.notify();
                     })),
             )
+            .children(counts.map(|counts| {
+                div()
+                    .flex_none()
+                    .whitespace_nowrap()
+                    .text_size(px(14.))
+                    .text_color(theme::MUTED)
+                    .child(counts)
+            }))
             .children(button)
     }
 }

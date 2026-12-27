@@ -7,6 +7,7 @@ use std::ops::Range;
 use std::path::Path;
 use std::sync::Arc;
 
+use crate::core::run::RecoverableReason;
 use crate::core::scan::{
     overlap, Detail, FailureReason, Folders, ItemScan, ListedBin, Share, State, Tally,
 };
@@ -94,6 +95,27 @@ pub fn reason_text(reason: FailureReason) -> &'static str {
         FailureReason::BrowserNotClosed => "Browser not closed",
         FailureReason::FolderNotEmpty => "Folder not empty",
         FailureReason::Io => "Can't be read",
+    }
+}
+
+/// Why data may stay recoverable, after a colon.
+pub fn recoverable_text(reason: RecoverableReason) -> &'static str {
+    match reason {
+        RecoverableReason::FilesystemNotInPlace => "the drive writes changes elsewhere",
+        RecoverableReason::FilesystemUnknown => "unknown file system",
+        RecoverableReason::SharedExtents => "it shares data with another file",
+        RecoverableReason::Compressed => "compressed",
+        RecoverableReason::Sparse => "sparse",
+        RecoverableReason::DataJournaling => "the drive journals file data",
+        RecoverableReason::StoredInMetadata => "stored in the file system's records",
+        RecoverableReason::AllocationUnknown => "where it is stored is unknown",
+        RecoverableReason::OverwriteIncomplete => "overwrite not finished",
+        RecoverableReason::WriteCheckFailed => "write check failed",
+        RecoverableReason::StreamOverwriteFailed => "an attached stream wasn't overwritten",
+        RecoverableReason::RemovalNotConfirmed => "removal not confirmed",
+        RecoverableReason::Encrypted => "encrypted",
+        RecoverableReason::DownloadNoteInMetadata => "its download note stays behind",
+        RecoverableReason::ChangedAfterOverwrite => "changed after it was overwritten",
     }
 }
 

@@ -61,6 +61,8 @@ fn engine(stand_ins: &Arc<StandIns>) -> Engine {
                     roots: Vec::new(),
                 }
             } else {
+                #[cfg(test)]
+                drop(stand_ins.hold.lock());
                 let request = ExecuteRootsRequest { roots: inside };
                 system(
                     request, policy, protection, progress, cancel, journal, closed,

@@ -91,6 +91,16 @@ impl Computer {
         })
     }
 
+    /// Makes a run of this stand-in computer wait before its first file.
+    #[cfg(test)]
+    pub fn hold_runs(&self) -> std::sync::MutexGuard<'_, ()> {
+        let stand_ins = self.stand_ins.as_ref().expect("a stand-in computer");
+        stand_ins
+            .hold
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+    }
+
     /// The review and the run of this computer.
     pub fn core(&self, dir: &DataDir, presets: &PresetStore) -> (Reviews, Runner) {
         #[cfg(any(test, feature = "driver"))]

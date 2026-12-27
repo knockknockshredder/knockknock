@@ -1,5 +1,6 @@
 //! A checkbox whose frame and checkmark shimmer when checked.
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::{
     canvas, div, fill, linear_color_stop, linear_gradient, point, prelude::*, px, quad, size, App,
     BorderStyle, Bounds, ClickEvent, ElementId, PathBuilder, Pixels, Role, SharedString, Toggled,
@@ -59,6 +60,7 @@ impl RenderOnce for ShimmerCheck {
                 Toggled::False
             })
             .tab_stop(true)
+            .test_support()
             .focusable()
             .flex_none()
             .w(px(40.))

@@ -10,12 +10,15 @@ use gpui_kit::{
 
 use super::add_panel::AddPanel;
 use super::app::Shredder;
+use super::confirm::Confirm;
 use super::rename::Rename;
 use super::theme;
 
 pub enum Modal {
     Add(AddPanel),
     Rename(Rename),
+    /// Boxed: far larger than the others.
+    Confirm(Box<Confirm>),
 }
 
 /// As long a preset name as the design lets one be typed.
@@ -91,6 +94,7 @@ impl Shredder {
         let field = match &modal {
             Modal::Add(panel) => panel.name_field(),
             Modal::Rename(rename) => Some(rename.input.clone()),
+            Modal::Confirm(_) => None,
         };
         self.modal = Some(modal);
         match field {
@@ -124,6 +128,7 @@ impl Shredder {
             70.
         };
         let (title, width, content) = match self.modal.as_ref()? {
+            Modal::Confirm(confirm) => return Some(self.render_confirm(confirm, window, cx)),
             Modal::Add(panel) => (
                 self.panel_title(panel),
                 560.,

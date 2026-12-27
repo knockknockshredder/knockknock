@@ -19,6 +19,9 @@ pub(in crate::core) struct StandIns {
     bins: Vec<ListedBin>,
     /// The browsers that a run has closed.
     closed: Mutex<BTreeSet<String>>,
+    /// While a test holds it, a run waits before its first file.
+    #[cfg(test)]
+    pub hold: Mutex<()>,
 }
 
 impl StandIns {
@@ -28,6 +31,8 @@ impl StandIns {
             browsers,
             bins,
             closed: Mutex::default(),
+            #[cfg(test)]
+            hold: Mutex::default(),
         };
         let profiles = stand_ins.browsers.iter().flat_map(|browser| {
             let paths = browser.profiles.iter().map(|profile| &profile.path);

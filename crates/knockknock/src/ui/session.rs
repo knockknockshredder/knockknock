@@ -2,6 +2,7 @@
 
 use crate::core::computer::Computer;
 use crate::core::pin::{FileError, PinStore, Protection};
+use crate::core::review::Reviews;
 use crate::core::run::{Runner, Unfinished, UnfinishedError};
 use crate::core::scan::Scanner;
 use crate::core::vault::{Mode, PresetStore};
@@ -68,6 +69,7 @@ pub struct Session {
     pub dir: DataDir,
     pub pins: PinStore,
     pub presets: PresetStore,
+    pub reviews: Reviews,
     pub runner: Runner,
     pub scanner: Scanner,
     /// The browsers, or what a demo puts in their place.
@@ -87,9 +89,10 @@ impl Session {
     /// there.
     pub fn on(dir: DataDir, computer: Computer) -> Self {
         let presets = PresetStore::new(dir.clone());
-        let (_, runner) = computer.core(&dir, &presets);
+        let (reviews, runner) = computer.core(&dir, &presets);
         Self {
             pins: PinStore::new(dir.clone()),
+            reviews,
             runner,
             scanner: Scanner::default(),
             computer,

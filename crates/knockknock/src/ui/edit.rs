@@ -355,4 +355,4 @@ pub fn refusal_line(refused: &[Refusal]) -> Option<String> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

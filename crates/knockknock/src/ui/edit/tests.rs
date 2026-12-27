@@ -25,24 +25,24 @@ use crate::core::scan::{ListedBin, ListedEntry};
 use crate::core::vault::{Item, PathKind};
 use crate::core::DataDir;
 
-struct App_ {
-    window: AnyWindowHandle,
-    view: Entity<Shredder>,
+pub(in crate::ui) struct App_ {
+    pub(in crate::ui) window: AnyWindowHandle,
+    pub(in crate::ui) view: Entity<Shredder>,
 }
 
 /// A session without a PIN and with no real browser or Trash behind it.
-fn session(dir: &Path, computer: Computer) -> Session {
+pub(in crate::ui) fn session(dir: &Path, computer: Computer) -> Session {
     let session = Session::on(DataDir::new(dir.join("data")), computer);
     session.presets.start_without_pin(NoPinConfirmed).unwrap();
     session
 }
 
 /// `dir` in place of this computer.
-fn empty_computer(dir: &Path) -> Computer {
+pub(in crate::ui) fn empty_computer(dir: &Path) -> Computer {
     Computer::standing_in(dir, Vec::new(), Vec::new()).unwrap()
 }
 
-fn file(dir: &Path, name: &str) -> PathBuf {
+pub(in crate::ui) fn file(dir: &Path, name: &str) -> PathBuf {
     let path = dir.join(name);
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).unwrap();
@@ -51,19 +51,27 @@ fn file(dir: &Path, name: &str) -> PathBuf {
     path
 }
 
-fn path_item(path: &Path, kind: PathKind) -> Item {
+pub(in crate::ui) fn path_item(path: &Path, kind: PathKind) -> Item {
     Item::Path {
         path: path.to_string_lossy().into_owned(),
         kind,
     }
 }
 
-fn preset(session: &Session, name: &str, items: Vec<Item>) {
+pub(in crate::ui) fn preset(session: &Session, name: &str, items: Vec<Item>) {
     let (id, _) = session.presets.create(name).unwrap();
     let _ = session.presets.add(&id, items).unwrap();
 }
 
-async fn open(session: Session, cx: &mut TestAppContext) -> App_ {
+pub(in crate::ui) async fn open(session: Session, cx: &mut TestAppContext) -> App_ {
+    open_sized(session, (1200., 800.), cx).await
+}
+
+pub(in crate::ui) async fn open_sized(
+    session: Session,
+    (width, height): (f32, f32),
+    cx: &mut TestAppContext,
+) -> App_ {
     cx.update(|cx| {
         gpui_kit::init(cx);
         theme::apply(cx);
@@ -71,7 +79,7 @@ async fn open(session: Session, cx: &mut TestAppContext) -> App_ {
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             Default::default(),
-            size(px(1200.), px(800.)),
+            size(px(width), px(height)),
         ))),
         ..Default::default()
     };
@@ -88,7 +96,11 @@ async fn open(session: Session, cx: &mut TestAppContext) -> App_ {
 }
 
 impl App_ {
-    fn act(&self, cx: &mut TestAppContext, act: impl FnOnce(&mut Window, &mut App)) {
+    pub(in crate::ui) fn act(
+        &self,
+        cx: &mut TestAppContext,
+        act: impl FnOnce(&mut Window, &mut App),
+    ) {
         cx.update_window(self.window, |_, window, cx| {
             window.render_frame(cx);
             act(window, cx);
@@ -97,11 +109,11 @@ impl App_ {
         cx.run_until_parked();
     }
 
-    fn click(&self, cx: &mut TestAppContext, id: &'static str) {
+    pub(in crate::ui) fn click(&self, cx: &mut TestAppContext, id: &'static str) {
         self.act(cx, |window, cx| window.click(id, cx));
     }
 
-    fn update<R>(
+    pub(in crate::ui) fn update<R>(
         &self,
         cx: &mut TestAppContext,
         update: impl FnOnce(&mut Shredder, &mut Window, &mut gpui_kit::Context<Shredder>) -> R,
@@ -115,7 +127,11 @@ impl App_ {
         value
     }
 
-    fn read<R>(&self, cx: &mut TestAppContext, read: impl FnOnce(&Shredder) -> R) -> R {
+    pub(in crate::ui) fn read<R>(
+        &self,
+        cx: &mut TestAppContext,
+        read: impl FnOnce(&Shredder) -> R,
+    ) -> R {
         cx.update(|cx| read(self.view.read(cx)))
     }
 
@@ -132,13 +148,13 @@ impl App_ {
                 super::super::add_panel::Target::New { error, .. } => *error,
                 super::super::add_panel::Target::Preset(_) => None,
             },
-            None => None,
+            Some(Modal::Confirm(_)) | None => None,
         })
     }
 
     /// The counting runs on threads of its own, which the test clock does not
     /// drive.
-    fn wait(&self, cx: &mut TestAppContext, done: impl Fn(&Shredder) -> bool) {
+    pub(in crate::ui) fn wait(&self, cx: &mut TestAppContext, done: impl Fn(&Shredder) -> bool) {
         let until = Instant::now() + Duration::from_secs(30);
         while !self.read(cx, &done) {
             assert!(Instant::now() < until, "timed out");
