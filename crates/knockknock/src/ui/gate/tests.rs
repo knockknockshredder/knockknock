@@ -267,6 +267,23 @@ async fn a_second_enter_during_a_check_does_nothing(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
+async fn closing_the_window_during_a_check_is_harmless(cx: &mut TestAppContext) {
+    let temp = tempfile::tempdir().unwrap();
+    with_pin(temp.path());
+    let app = start(temp.path(), cx).await;
+    cx.update_window(app.window, |_, window, cx| {
+        window.render_frame(cx);
+        window.input(PIN, cx);
+        window.press("enter", cx);
+        window.remove_window();
+    })
+    .unwrap();
+    cx.run_until_parked();
+    let again = start(temp.path(), cx).await;
+    assert_eq!(again.gate(cx), Gate::Locked);
+}
+
+#[gpui_kit::test]
 async fn a_wait_counts_down_from_the_core_and_survives_a_restart(cx: &mut TestAppContext) {
     let temp = tempfile::tempdir().unwrap();
     with_pin(temp.path());

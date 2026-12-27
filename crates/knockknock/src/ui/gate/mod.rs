@@ -402,7 +402,8 @@ impl Shredder {
 
     fn quiet_button(&self, id: &'static str, label: &'static str, cx: &Context<Self>) -> Button {
         ghost(id, cx)
-            .label(label)
+            .child(div().text_size(px(15.)).child(label))
+            .accessibility_label(label)
             .h(px(44.))
             .font_weight(FontWeight::MEDIUM)
             .disabled(self.start.busy)
@@ -426,7 +427,7 @@ impl Shredder {
                 .justify_center()
                 .text_size(px(14.))
                 .text_color(theme::MUTED)
-                .child("Without a PIN, presets are gone when you close the app"),
+                .child("No PIN: presets are gone when you close the app"),
         )
         .when_some(self.start.note, |this, note| {
             this.child(
@@ -465,7 +466,8 @@ impl Shredder {
             .when(retry, |this| {
                 this.child(
                     framed("retry", cx)
-                        .label("Try again")
+                        .child(framed_label("Try again"))
+                        .accessibility_label("Try again")
                         .disabled(self.start.busy)
                         .on_click(cx.listener(|this, _, window, cx| {
                             if !this.start.busy {
@@ -477,7 +479,8 @@ impl Shredder {
             .when(failure == Failure::PinDamaged, |this| {
                 this.child(
                     framed("reset-app", cx)
-                        .label("Reset the app")
+                        .child(framed_label("Reset the app"))
+                        .accessibility_label("Reset the app")
                         .on_click(cx.listener(|this, _, window, cx| this.open_reset(window, cx))),
                 )
             })
@@ -580,7 +583,8 @@ impl Shredder {
                     .child(self.render_red_button(ready, window, cx))
                     .child(
                         framed("cancel-reset", cx)
-                            .label("Cancel")
+                            .child(framed_label("Cancel"))
+                            .accessibility_label("Cancel")
                             .flex_1()
                             .h(px(50.))
                             .disabled(self.start.busy)
@@ -632,6 +636,11 @@ impl Shredder {
             })
             .a11y_disabled(!ready)
     }
+}
+
+/// The design's size, above the kit's own for a button label.
+fn framed_label(label: &'static str) -> gpui_kit::Div {
+    div().text_size(px(17.)).child(label)
 }
 
 /// Nothing to do when the window or the view is gone already.
