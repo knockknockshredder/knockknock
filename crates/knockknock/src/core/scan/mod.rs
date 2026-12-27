@@ -24,6 +24,7 @@ use super::settings::stored_protect_system_files;
 use super::vault::Item;
 use super::DataDir;
 
+pub(in crate::core) use item::check_root;
 pub use item::{check_paths, Refusal};
 pub use knockknock_engine::shredder::policy::Protection;
 pub use knockknock_engine::shredder::types::FailureReason;
@@ -70,7 +71,7 @@ impl Places {
 }
 
 /// The profiles `detect_browsers` lists, without its size estimate.
-fn detected_profiles(browser_id: &str) -> Vec<PathBuf> {
+pub(in crate::core) fn detected_profiles(browser_id: &str) -> Vec<PathBuf> {
     let Some(browser) = browser_by_id(browser_id) else {
         return Vec::new();
     };

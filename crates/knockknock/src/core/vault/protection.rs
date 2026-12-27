@@ -292,7 +292,7 @@ impl PresetStore {
 
         let (presets, revision) = {
             let state = self.state();
-            (state.presets.0.clone(), state.revision)
+            (state.presets.list.clone(), state.revision)
         };
         let vault = &self.0.vault;
         let changed = pin::change(&self.0.dir, vault, &old_hash, &new, || {

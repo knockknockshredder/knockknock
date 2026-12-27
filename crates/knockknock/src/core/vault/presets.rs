@@ -16,13 +16,18 @@ pub enum EditError {
 }
 
 #[derive(Default)]
-pub(super) struct Presets(pub(super) Vec<Preset>);
+pub(super) struct Presets {
+    pub(super) list: Vec<Preset>,
+    /// Items that left a preset, or were replaced, in order. A review asks it
+    /// what was taken out since it was made, also if it was put back.
+    pub(super) removed: Vec<(PresetId, Item)>,
+}
 
 impl Presets {
     pub fn create(&mut self, name: &str) -> Result<PresetId, EditError> {
         let name = self.free_name(name, None)?;
         let id = PresetId::random();
-        self.0.push(Preset {
+        self.list.push(Preset {
             id: id.clone(),
             name,
             items: Vec::new(),
@@ -38,17 +43,21 @@ impl Presets {
 
     pub fn remove(&mut self, id: &PresetId) -> Result<(), EditError> {
         self.get(id)?;
-        self.0.retain(|preset| preset.id != *id);
+        self.list.retain(|preset| preset.id != *id);
         Ok(())
     }
 
     pub fn add(&mut self, id: &PresetId, items: Vec<Item>) -> Result<(), EditError> {
-        let preset = self.get(id)?;
+        let preset = find(&mut self.list, id)?;
         for item in items {
             match preset.items.iter_mut().find(|old| is_same(old, &item)) {
                 // A path may lead to something else by now; what was added last
                 // is what the user has seen.
-                Some(old) => *old = item,
+                Some(old) if *old != item => {
+                    let replaced = std::mem::replace(old, item);
+                    self.removed.push((id.clone(), replaced));
+                }
+                Some(_) => {}
                 None => preset.items.push(item),
             }
         }
@@ -57,17 +66,19 @@ impl Presets {
 
     /// An item that is not in the preset is left out without an error.
     pub fn remove_items(&mut self, id: &PresetId, items: &[Item]) -> Result<(), EditError> {
-        self.get(id)?
-            .items
-            .retain(|old| !items.iter().any(|item| is_same(old, item)));
+        let preset = find(&mut self.list, id)?;
+        let (gone, kept) = std::mem::take(&mut preset.items)
+            .into_iter()
+            .partition(|old| items.iter().any(|item| is_same(old, item)));
+        preset.items = kept;
+        let gone: Vec<Item> = gone;
+        self.removed
+            .extend(gone.into_iter().map(|item| (id.clone(), item)));
         Ok(())
     }
 
     fn get(&mut self, id: &PresetId) -> Result<&mut Preset, EditError> {
-        self.0
-            .iter_mut()
-            .find(|preset| preset.id == *id)
-            .ok_or(EditError::NoSuchPreset)
+        find(&mut self.list, id)
     }
 
     /// `name` trimmed, if no preset but `own` has it. Names that differ only in
@@ -77,7 +88,7 @@ impl Presets {
         if name.is_empty() {
             return Err(EditError::NameEmpty);
         }
-        let taken = self.0.iter().any(|preset| {
+        let taken = self.list.iter().any(|preset| {
             Some(&preset.id) != own && preset.name.to_lowercase() == name.to_lowercase()
         });
         if taken {
@@ -87,7 +98,14 @@ impl Presets {
     }
 }
 
-fn is_same(a: &Item, b: &Item) -> bool {
+fn find<'a>(list: &'a mut [Preset], id: &PresetId) -> Result<&'a mut Preset, EditError> {
+    list.iter_mut()
+        .find(|preset| preset.id == *id)
+        .ok_or(EditError::NoSuchPreset)
+}
+
+/// Whether two items name one thing in a preset, whatever their kind.
+pub(super) fn is_same(a: &Item, b: &Item) -> bool {
     match (a, b) {
         (Item::Path { path: a, .. }, Item::Path { path: b, .. }) => a == b,
         _ => a == b,

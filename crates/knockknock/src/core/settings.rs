@@ -131,6 +131,12 @@ pub fn stored_protect_system_files(dir: &DataDir) -> bool {
     read(&file(dir)).protect_system_files
 }
 
+/// The settings on disk now, for a review. A missing file means the defaults; a
+/// file that is there but cannot be read is an error.
+pub(in crate::core) fn stored(dir: &DataDir) -> io::Result<Settings> {
+    try_read(&file(dir))
+}
+
 fn file(dir: &DataDir) -> PathBuf {
     dir.path().join("settings.json")
 }
@@ -148,32 +154,33 @@ struct Stored {
 }
 
 fn read(path: &Path) -> Settings {
+    try_read(path).unwrap_or_else(|error| {
+        eprintln!("settings: cannot read, using defaults: {error}");
+        Settings::default()
+    })
+}
+
+fn try_read(path: &Path) -> io::Result<Settings> {
     let stored = match std::fs::read_to_string(path) {
         // A struct would also accept a JSON array, matched by position.
-        Ok(data) if data.trim_start().starts_with('{') => serde_json::from_str(&data)
-            .unwrap_or_else(|error| {
-                eprintln!("settings: invalid file, using defaults: {error}");
-                Stored::default()
-            }),
+        Ok(data) if data.trim_start().starts_with('{') => serde_json::from_str::<Stored>(&data)?,
         Ok(_) => {
-            eprintln!("settings: not a JSON object, using defaults");
-            Stored::default()
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidData,
+                "not a JSON object",
+            ))
         }
-        Err(error) => {
-            if error.kind() != io::ErrorKind::NotFound {
-                eprintln!("settings: cannot read, using defaults: {error}");
-            }
-            Stored::default()
-        }
+        Err(error) if error.kind() == io::ErrorKind::NotFound => Stored::default(),
+        Err(error) => return Err(error),
     };
     let default = Settings::default();
-    Settings {
+    Ok(Settings {
         path_display: or(stored.log_obfuscation, default.path_display),
         auto_clear_log: or(stored.auto_clear_log, default.auto_clear_log),
         protect_system_files: or(stored.protect_system_files, default.protect_system_files),
         overwrite_method: or(stored.overwrite_method, default.overwrite_method),
         write_check: or(stored.write_check, default.write_check),
-    }
+    })
 }
 
 fn or<T: DeserializeOwned>(value: Value, default: T) -> T {

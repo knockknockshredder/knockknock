@@ -22,6 +22,7 @@ pub use protection::{
     ChangePinError, OpenError, Opened, PinChanged, StartWithoutPinError, TurnOffError, TurnOnError,
     TurnedOn,
 };
+pub(in crate::core) use store::Mark;
 pub use store::{Mode, PresetStore, SaveError, SaveOutcome, Unsaved};
 
 /// A problem with the saved list. The text is technical and holds no path, name

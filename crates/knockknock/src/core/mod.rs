@@ -11,10 +11,13 @@ macro_rules! fault {
     };
 }
 
+#[cfg(test)]
+mod boundary_tests;
 mod data_dir;
 #[cfg(test)]
 mod faults;
 pub mod pin;
+pub mod review;
 pub mod scan;
 pub mod settings;
 mod steps;

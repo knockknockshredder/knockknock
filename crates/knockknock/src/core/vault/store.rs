@@ -7,7 +7,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use super::file::VaultFile;
 use super::payload::{Item, Preset, PresetId};
-use super::presets::{EditError, Presets};
+use super::presets::{is_same, EditError, Presets};
 use super::VaultError;
 use crate::core::pin::{self, CheckError, Exclusive, Pin, PinStore, Settled};
 use crate::core::DataDir;
@@ -80,6 +80,8 @@ pub(super) struct State {
     pub access: Access,
     pub presets: Presets,
     pub revision: u64,
+    /// How often the presets were replaced as a whole.
+    pub opened: u64,
     /// The latest revision that is saved.
     pub saved: u64,
 }
@@ -88,7 +90,11 @@ impl State {
     /// Take over what was read from the saved list.
     pub fn open(&mut self, access: Access, presets: Vec<Preset>) {
         self.access = access;
-        self.presets = Presets(presets);
+        self.presets = Presets {
+            list: presets,
+            removed: Vec::new(),
+        };
+        self.opened += 1;
         self.saved = self.revision;
     }
 }
@@ -108,6 +114,32 @@ pub(super) struct Writer<'a> {
     _writer: MutexGuard<'a, ()>,
 }
 
+/// A moment in the life of the open presets.
+#[derive(Debug, Clone, Copy)]
+pub(in crate::core) struct Mark {
+    opened: u64,
+    removed: usize,
+}
+
+pub(in crate::core) struct Since {
+    presets: Vec<Preset>,
+    removed: Vec<(PresetId, Item)>,
+}
+
+impl Since {
+    /// Whether the preset holds exactly this item and it was never taken out in
+    /// between.
+    pub fn still_holds(&self, preset: &PresetId, item: &Item) -> bool {
+        self.presets
+            .iter()
+            .any(|now| now.id == *preset && now.items.contains(item))
+            && !self
+                .removed
+                .iter()
+                .any(|(from, gone)| from == preset && is_same(gone, item))
+    }
+}
+
 /// One per app; clones share the same presets.
 #[derive(Clone)]
 pub struct PresetStore(pub(super) Arc<Shared>);
@@ -124,6 +156,7 @@ impl PresetStore {
                 presets: Presets::default(),
                 revision: 0,
                 saved: 0,
+                opened: 0,
             }),
         }))
     }
@@ -138,13 +171,36 @@ impl PresetStore {
     }
 
     pub fn presets(&self) -> Vec<Preset> {
-        self.state().presets.0.clone()
+        self.state().presets.list.clone()
     }
 
     /// Whether a change waits to be saved. Never so without a PIN.
     pub fn has_unsaved(&self) -> bool {
         let state = self.state();
         matches!(state.access, Access::Saved(_)) && state.saved != state.revision
+    }
+
+    /// The open presets as they are now, or `None` when they are not open.
+    pub(in crate::core) fn snapshot(&self) -> Option<(Vec<Preset>, Mark)> {
+        let state = self.state();
+        matches!(state.access, Access::Memory | Access::Saved(_)).then(|| {
+            let mark = Mark {
+                opened: state.opened,
+                removed: state.presets.removed.len(),
+            };
+            (state.presets.list.clone(), mark)
+        })
+    }
+
+    /// The presets now and what was taken out of them since `mark`. `None` when
+    /// they are not open, or were opened or reset since.
+    pub(in crate::core) fn since(&self, mark: Mark) -> Option<Since> {
+        let state = self.state();
+        let open = matches!(state.access, Access::Memory | Access::Saved(_));
+        (open && state.opened == mark.opened).then(|| Since {
+            presets: state.presets.list.clone(),
+            removed: state.presets.removed[mark.removed..].to_vec(),
+        })
     }
 
     pub fn create(&self, name: &str) -> Result<(PresetId, Unsaved), EditError> {
@@ -202,7 +258,7 @@ impl PresetStore {
             if state.saved == state.revision {
                 return Ok(SaveOutcome::Saved { old_erased: true });
             }
-            (session, state.presets.0.clone(), state.revision)
+            (session, state.presets.list.clone(), state.revision)
         };
         // An interrupted PIN change is finished first: a save gives the list a
         // new salt, which the settling relies on.

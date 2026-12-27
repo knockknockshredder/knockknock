@@ -1,0 +1,178 @@
+//! What of a frozen review may still run.
+
+use knockknock_engine::shredder::policy::ProtectedLocations;
+use knockknock_engine::shredder::root_execution::types::{ExecuteRootRequest, ExecuteRootsRequest};
+use knockknock_engine::shredder::types::DeletionPolicy;
+use knockknock_engine::trash::BinSelection;
+
+use super::{Blocker, ReviewId, Reviews, Status};
+use crate::core::scan::{FailureReason, Protection};
+use crate::core::settings::stored_protect_system_files;
+use crate::core::vault::{Item, PresetId};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum LeftOutReason {
+    /// Taken out of its presets, or its preset removed or deselected.
+    Removed,
+    /// It was to go with a folder that is now left alone.
+    OuterRemoved,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct LeftOut {
+    pub item: Item,
+    pub reason: LeftOutReason,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
+pub(in crate::core) enum TakeError {
+    #[error("the review was replaced or already used")]
+    Stale,
+    #[error("the review cannot be started")]
+    NotStartable(Blocker),
+    #[error("the presets are not open, or were opened again")]
+    PresetsNotOpen,
+    #[error("the protected locations cannot be read")]
+    Protection(FailureReason),
+    #[error("nothing of the review is left to delete")]
+    NothingLeft,
+}
+
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "no run reads it yet"))]
+pub(in crate::core) struct ProfileTarget {
+    pub target_id: String,
+    pub browser_id: String,
+    pub profile_path: String,
+}
+
+/// Everything a run may work on. There is no other source for it.
+#[derive(Debug)]
+#[cfg_attr(not(test), expect(dead_code, reason = "no run reads it yet"))]
+pub(in crate::core) struct Run {
+    pub roots: ExecuteRootsRequest,
+    pub profiles: Vec<ProfileTarget>,
+    pub bins: Vec<BinSelection>,
+    /// The target id of the Trash item, when bins are part of the run.
+    pub trash_target: Option<String>,
+    pub policy: DeletionPolicy,
+    pub protection: Protection,
+    pub left_out: Vec<LeftOut>,
+    listed: Vec<(String, Vec<(PresetId, Item)>)>,
+}
+
+/// The items of a finished run that are to be reviewed again. Only the core
+/// makes it.
+#[derive(Debug)]
+pub struct Retry {
+    pub(super) items: Vec<(PresetId, Item)>,
+}
+
+impl Run {
+    fn leave_out(&mut self, item: &Item, reason: LeftOutReason) {
+        let left = LeftOut {
+            item: item.clone(),
+            reason,
+        };
+        if !self.left_out.contains(&left) {
+            self.left_out.push(left);
+        }
+    }
+
+    /// `unfinished`: the target ids that failed or were not started.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no run finishes yet"))]
+    pub fn retry(&self, unfinished: &[&str]) -> Retry {
+        let items = self
+            .listed
+            .iter()
+            .filter(|(target, _)| unfinished.contains(&target.as_str()))
+            .flat_map(|(_, items)| items.iter().cloned())
+            .collect();
+        Retry { items }
+    }
+}
+
+impl Reviews {
+    /// The last check before execution, so call it at the last moment. A review
+    /// works once, also when this refuses. `selected` are the presets selected
+    /// now; they can only take items out of the run.
+    // Only until the start of a run calls it; `expect` says when that is.
+    #[cfg_attr(not(test), expect(dead_code, reason = "no run starts yet"))]
+    pub(in crate::core) fn take(
+        &self,
+        id: ReviewId,
+        selected: &[PresetId],
+    ) -> Result<Run, TakeError> {
+        let frozen = self
+            .0
+            .latest()
+            .ready
+            .take_if(|review| review.id == id)
+            .ok_or(TakeError::Stale)?;
+        if let Some(blocker) = frozen.blocker {
+            return Err(TakeError::NotStartable(blocker));
+        }
+        let now = self
+            .0
+            .presets
+            .since(frozen.mark)
+            .ok_or(TakeError::PresetsNotOpen)?;
+        let holds = |(preset, item): &(PresetId, Item)| {
+            selected.contains(preset) && now.still_holds(preset, item)
+        };
+        let mut run = Run {
+            roots: ExecuteRootsRequest { roots: Vec::new() },
+            profiles: Vec::new(),
+            bins: Vec::new(),
+            trash_target: None,
+            policy: frozen.policy,
+            protection: Protection {
+                locations: ProtectedLocations::detect()
+                    .map_err(|error| TakeError::Protection(error.failure_reason()))?,
+                protect_system_files: frozen.protect_system_files
+                    || stored_protect_system_files(&self.0.dir),
+            },
+            left_out: Vec::new(),
+            listed: Vec::new(),
+        };
+        for entry in &frozen.items {
+            if entry.status != Status::Included {
+                continue;
+            }
+            if !entry.holders.iter().any(holds) {
+                run.leave_out(&entry.item, LeftOutReason::Removed);
+                // Not reviewed on their own, so they are not run on their own.
+                for (_, item) in entry.covered.iter().filter(|covered| holds(covered)) {
+                    run.leave_out(item, LeftOutReason::OuterRemoved);
+                }
+                continue;
+            }
+            let target_id = entry.target_id.clone();
+            match &entry.item {
+                Item::Path { path, kind } => run.roots.roots.push(ExecuteRootRequest {
+                    target_id: target_id.clone(),
+                    path: path.clone(),
+                    kind: (*kind).into(),
+                }),
+                Item::BrowserProfile {
+                    browser_id,
+                    profile_path,
+                } => run.profiles.push(ProfileTarget {
+                    target_id: target_id.clone(),
+                    browser_id: browser_id.clone(),
+                    profile_path: profile_path.clone(),
+                }),
+                Item::RecycleBin => {
+                    run.bins = frozen.selection.clone();
+                    run.trash_target = Some(target_id.clone());
+                }
+            }
+            let listed = entry.holders.iter().chain(&entry.covered).cloned();
+            run.listed.push((target_id, listed.collect()));
+        }
+        if run.listed.is_empty() {
+            return Err(TakeError::NothingLeft);
+        }
+        Ok(run)
+    }
+}

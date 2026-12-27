@@ -82,7 +82,7 @@ fn check_protection(path: &Path, protection: &Protection) -> Result<(), FailureR
 
 /// What deletion asks of a root before it walks it. The check for adding follows
 /// links in the folders above; deletion refuses them.
-pub(super) fn check_root(
+pub(in crate::core) fn check_root(
     path: &Path,
     protection: &Protection,
 ) -> Result<(Metadata, EntryKind), FailureReason> {
