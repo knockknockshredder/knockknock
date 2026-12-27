@@ -64,9 +64,15 @@ fetch_verified "$APPIMAGETOOL_URL" "$APPIMAGETOOL_SHA256" "$appimagetool" "appim
 fetch_verified "$RUNTIME_URL" "$RUNTIME_SHA256" "$runtime" "type2-runtime ${RUNTIME_VERSION}"
 
 echo "==> building knockknock (release, locked, no driver feature)"
-cargo build --release --locked -p knockknock
+# $ORIGIN is resolved by the dynamic linker at runtime (not by the shell).
+# DT_RPATH (not RUNPATH) is used so the bundled lib dir also applies to
+# transitive dependencies between bundled libraries.
+# shellcheck disable=SC2016
+RUSTFLAGS="${RUSTFLAGS:+$RUSTFLAGS }-C link-arg=-Wl,--disable-new-dtags -C link-arg=-Wl,-rpath,\$ORIGIN/../lib" \
+  cargo build --release --locked -p knockknock
 
-binary="${repo_root}/target/release/knockknock"
+target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
+binary="${target_dir}/release/knockknock"
 if [ ! -x "$binary" ]; then
   echo "refusing: expected binary not found at ${binary}" >&2
   exit 1
@@ -84,13 +90,74 @@ ldd "$binary" || true
 
 echo "==> assembling AppDir"
 rm -rf "$appdir"
-mkdir -p "$appdir/usr/bin" "$appdir/usr/share/applications" "$appdir/usr/share/icons/hicolor/256x256/apps"
+mkdir -p \
+  "$appdir/usr/bin" \
+  "$appdir/usr/lib" \
+  "$appdir/usr/share/applications" \
+  "$appdir/usr/share/icons/hicolor/256x256/apps" \
+  "$appdir/usr/share/licenses"
 
 cp "$binary" "$appdir/usr/bin/knockknock"
 cp "${repo_root}/crates/knockknock/icons/icon-256.png" "$appdir/knockknock.png"
 cp "${repo_root}/crates/knockknock/icons/icon-256.png" "$appdir/usr/share/icons/hicolor/256x256/apps/knockknock.png"
-cp "${repo_root}/crates/knockknock/linux/knockknock.desktop" "$appdir/knockknock.desktop"
-cp "${repo_root}/crates/knockknock/linux/knockknock.desktop" "$appdir/usr/share/applications/knockknock.desktop"
+cp "${repo_root}/crates/knockknock/linux/org.knockknockapp.shredder.desktop" "$appdir/org.knockknockapp.shredder.desktop"
+cp "${repo_root}/crates/knockknock/linux/org.knockknockapp.shredder.desktop" "$appdir/usr/share/applications/org.knockknockapp.shredder.desktop"
+
+bundle_lib() {
+  local soname=$1
+  local path=""
+  path=$(ldd "$binary" | awk -v lib="$soname" '$1 == lib { print $3; exit }')
+  if [ -z "$path" ] || [ ! -f "$path" ]; then
+    echo "refusing: required library ${soname} not found in ldd output" >&2
+    exit 1
+  fi
+  cp -L "$path" "$appdir/usr/lib/$soname"
+  echo "bundled: $soname <- $path"
+
+  # Licence text from the owning system package (Debian/Ubuntu layout).
+  local pkg="" copyright="" real_path=""
+  real_path=$(readlink -f "$path")
+  if command -v dpkg-query >/dev/null 2>&1; then
+    pkg=$(dpkg-query -S "$path" 2>/dev/null | head -n1 | cut -d: -f1 || true)
+    if [ -z "$pkg" ]; then
+      pkg=$(dpkg-query -S "$real_path" 2>/dev/null | head -n1 | cut -d: -f1 || true)
+    fi
+  fi
+  if [ -n "$pkg" ] && [ -f "/usr/share/doc/${pkg}/copyright" ]; then
+    copyright="/usr/share/doc/${pkg}/copyright"
+  fi
+  # Fallback: common package-name patterns, then extracted .deb layouts.
+  if [ -z "$copyright" ]; then
+    local base="" candidate=""
+    base=${soname%%.so.*}
+    for candidate in "$base" "${base}0" "${base}1" "${base}-0"; do
+      if [ -f "/usr/share/doc/${candidate}/copyright" ]; then
+        copyright="/usr/share/doc/${candidate}/copyright"
+        break
+      fi
+      # Extracted .deb layout (test/build environments).
+      local doc_dir=""
+      doc_dir=$(printf '%s\n' "$path" | sed 's|/usr/lib/.*|/usr/share/doc|')
+      if [ -f "${doc_dir}/${candidate}/copyright" ]; then
+        copyright="${doc_dir}/${candidate}/copyright"
+        break
+      fi
+    done
+  fi
+  if [ -n "$copyright" ]; then
+    mkdir -p "$appdir/usr/share/licenses/$soname"
+    cp "$copyright" "$appdir/usr/share/licenses/$soname/copyright"
+    echo "licence:  $soname <- ${copyright}"
+  else
+    echo "warning: licence text not found for ${soname} (${path})" >&2
+  fi
+}
+
+# Not present on every desktop; bundling avoids a missing-lib startup failure.
+# Everything else stays with the system (glibc, graphics drivers, Wayland/X11 base).
+bundle_lib "libxkbcommon.so.0"
+bundle_lib "libxkbcommon-x11.so.0"
+bundle_lib "libxcb-xkb.so.1"
 
 cat > "$appdir/AppRun" << 'APPRUN'
 #!/bin/sh
@@ -104,7 +171,7 @@ APPRUN
 chmod +x "$appdir/AppRun" "$appdir/usr/bin/knockknock"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
-  desktop-file-validate "$appdir/knockknock.desktop"
+  desktop-file-validate "$appdir/org.knockknockapp.shredder.desktop"
   echo "desktop-file-validate: ok"
 else
   echo "desktop-file-validate: not available, skipped"
@@ -119,6 +186,24 @@ if "$appimagetool" --appimage-help >/dev/null 2>&1; then
 else
   ARCH=x86_64 "$appimagetool" --appimage-extract-and-run --runtime-file "$runtime" "$appdir" "$output"
 fi
+
+echo "==> verifying extracted AppImage"
+extract_dir=$(mktemp -d "${TMPDIR:-/tmp}/knockknock-appimage-extract.XXXXXX")
+(
+  cd "$extract_dir"
+  "$output" --appimage-extract >/dev/null
+  # Prove resolution via $ORIGIN rpath, not via an ambient LD_LIBRARY_PATH.
+  unset LD_LIBRARY_PATH
+  ldd squashfs-root/usr/bin/knockknock
+  for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
+    resolved=$(ldd squashfs-root/usr/bin/knockknock | awk -v lib="$lib" '$1 == lib { print $3; exit }')
+    case "$(readlink -f -- "$resolved")" in
+      "$(readlink -f -- "squashfs-root/usr/lib")"/*) echo "ok: $lib resolved from bundled usr/lib ($resolved)" ;;
+      *) echo "refusing: $lib is not resolved from bundled usr/lib ($resolved)" >&2; exit 1 ;;
+    esac
+  done
+)
+rm -rf "$extract_dir"
 
 echo "==> done"
 ls -lh "$output"
