@@ -233,6 +233,13 @@ impl Shredder {
                     1 => 0.75,
                     _ => 0.4,
                 };
+                let text = div()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(line.steps.is_some(), |this| this.text_ellipsis_start())
+                    .when(line.steps.is_none(), |this| this.text_ellipsis())
+                    .child(line.text);
                 Some(
                     div()
                         .flex()
@@ -241,7 +248,7 @@ impl Shredder {
                         .opacity(opacity)
                         .text_color(line.color)
                         .children(line.steps.map(steps_bar))
-                        .child(div().min_w_0().truncate().child(line.text)),
+                        .child(text),
                 )
             }))
     }
@@ -269,7 +276,16 @@ impl Shredder {
                     .child(line.number),
             )
             .children(line.steps.map(steps_bar))
-            .child(div().flex_1().min_w_0().truncate().child(line.text))
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .overflow_hidden()
+                    .whitespace_nowrap()
+                    .when(line.steps.is_some(), |this| this.text_ellipsis_start())
+                    .when(line.steps.is_none(), |this| this.text_ellipsis())
+                    .child(line.text),
+            )
             .child(div().flex_none().child(line.end))
             .into_any_element()
     }

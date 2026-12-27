@@ -889,3 +889,21 @@ async fn following_stops_after_scroll(cx: &mut TestAppContext) {
         assert_eq!(view.followed_item, Some(0)); // unchanged
     });
 }
+
+#[gpui_kit::test]
+async fn starting_a_deletion_clears_hover(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let app = opened(fixture.session(), cx).await;
+    app.update(cx, |view, _, cx| {
+        view.hovered = Some(0);
+        view.hovered_panel = Some(0);
+        cx.notify();
+    });
+    ask(&app, cx);
+    app.click(cx, "confirm-delete");
+    app.read(cx, |view| {
+        assert_eq!(view.hovered, None);
+        assert_eq!(view.hovered_panel, None);
+    });
+    let _ = wait_for_report(&app, cx);
+}

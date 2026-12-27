@@ -11,17 +11,26 @@ use super::progress::Phase;
 use super::run::Mode;
 use super::theme;
 
+fn run_heading(phase: Phase, stopping: bool, percent: u8) -> String {
+    match phase {
+        Phase::CleaningUp => "Cleaning free space".into(),
+        Phase::Over => "Deleting".into(),
+        _ if stopping => "Stopping".into(),
+        Phase::Starting => "Starting".into(),
+        Phase::Deleting => format!("Deleting {percent}%"),
+        Phase::Stopping => "Stopping".into(),
+    }
+}
+
 impl Shredder {
     pub(super) fn render_head(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let deletion = self.shown_deletion().filter(|d| d.running());
         let (heading, sub, red, run_heading) = if let Some(deletion) = deletion {
-            let heading = match deletion.progress.phase() {
-                Phase::Starting => "Starting".into(),
-                Phase::Deleting => format!("Deleting {}%", deletion.progress.percent()),
-                Phase::Stopping => "Stopping".into(),
-                Phase::CleaningUp => "Cleaning free space".into(),
-                Phase::Over => "Deleting".into(),
-            };
+            let heading = run_heading(
+                deletion.progress.phase(),
+                deletion.stopping,
+                deletion.progress.percent(),
+            );
             let sub = format!(
                 "{} of {}",
                 format::count(deletion.progress.gone_over()),
@@ -170,5 +179,34 @@ impl Shredder {
                     }
                 }
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::run_heading;
+    use crate::ui::progress::Phase;
+
+    #[test]
+    fn run_heading_covers_every_phase_and_stop_state() {
+        let cases = [
+            (Phase::Starting, false, 0, "Starting"),
+            (Phase::Starting, true, 0, "Stopping"),
+            (Phase::Deleting, false, 42, "Deleting 42%"),
+            (Phase::Deleting, true, 42, "Stopping"),
+            (Phase::Stopping, false, 7, "Stopping"),
+            (Phase::Stopping, true, 7, "Stopping"),
+            (Phase::CleaningUp, false, 99, "Cleaning free space"),
+            (Phase::CleaningUp, true, 99, "Cleaning free space"),
+            (Phase::Over, false, 100, "Deleting"),
+            (Phase::Over, true, 100, "Deleting"),
+        ];
+        for (phase, stopping, percent, expected) in cases {
+            assert_eq!(
+                run_heading(phase, stopping, percent),
+                expected,
+                "phase={phase:?} stopping={stopping} percent={percent}"
+            );
+        }
     }
 }

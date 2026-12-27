@@ -323,6 +323,8 @@ impl Shredder {
             self.filter.tab = super::list::Tab::All;
             self.rebuild_rows(cx);
         }
+        self.hovered = None;
+        self.hovered_panel = None;
         self.deletion = Some(Deletion::new(stopper, total, progress));
         self.watch_run(received, returned, window, cx);
         cx.notify();

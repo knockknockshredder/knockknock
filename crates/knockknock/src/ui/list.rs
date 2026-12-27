@@ -371,7 +371,7 @@ impl Shredder {
             .id(("row", i))
             .when(self.hovered == Some(i), |this| this.bg(theme::ROW_HOVER))
             .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
-                if *inside && this.hovered != Some(i) && !matches!(this.mode, Mode::Running(_)) {
+                if *inside && this.hovered != Some(i) && !this.running() {
                     this.hovered = Some(i);
                     cx.notify();
                 }
