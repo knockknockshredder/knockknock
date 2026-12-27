@@ -591,3 +591,64 @@ fn turning_on_for_a_saved_list_that_is_killed_keeps_the_list_and_takes_its_pin_o
         }
     }
 }
+
+/// Each was granted for something else than what is stored when it is used.
+fn assert_no_longer_authorizes(f: &Fixture, store: &PresetStore, stale: [Authorized; 2]) {
+    let (list, hash) = (f.read(VAULT), f.read(PIN_FILE));
+    let [first, second] = stale;
+    assert!(store.turn_off(first, NoPinConfirmed).is_err());
+    assert!(store.reset(ResetBy::Pin(second)).is_err());
+    assert_eq!(store.mode(), Mode::Saved);
+    assert_eq!(f.read(VAULT), list);
+    assert_eq!(f.read(PIN_FILE), hash);
+}
+
+#[test]
+fn an_authorization_for_another_data_folder_is_refused() {
+    let (f, store) = Fixture::with_list();
+    let (other, _) = Fixture::with_list();
+    let (off, _) = Fixture::without_pin();
+
+    let stale = [
+        other.authorize(PIN).unwrap(),
+        off.pins().authorize(None).unwrap(),
+    ];
+
+    assert_no_longer_authorizes(&f, &store, stale);
+}
+
+#[test]
+fn an_authorization_from_before_the_stored_pin_changed_is_refused() {
+    // Granted while the PIN was off.
+    let (f, store) = Fixture::without_pin();
+    let stale = [0, 1].map(|_| f.pins().authorize(None).unwrap());
+    store.turn_on(pin(PIN)).unwrap().saved.unwrap();
+    assert_no_longer_authorizes(&f, &store, stale);
+
+    // Granted for the previous PIN.
+    let (f, store) = Fixture::with_list();
+    let stale = [0, 1].map(|_| f.authorize(PIN).unwrap());
+    store
+        .change_pin(f.authorize(PIN).unwrap(), &pin(PIN), pin(NEW))
+        .unwrap();
+    assert_no_longer_authorizes(&f, &store, stale);
+
+    // It does not open the app after a restart either.
+    let authorized = f.authorize(NEW).unwrap();
+    let store = PresetStore::new(f.dir());
+    store.open(authorized, Some(pin(NEW))).unwrap();
+    let stale = f.authorize(NEW).unwrap();
+    store
+        .change_pin(f.authorize(NEW).unwrap(), &pin(NEW), pin(PIN))
+        .unwrap();
+    let again = PresetStore::new(f.dir());
+    assert!(again.open(stale, Some(pin(PIN))).is_err());
+    assert_eq!(again.mode(), Mode::Locked);
+}
+
+#[test]
+fn an_authorization_shows_nothing_in_debug_output() {
+    let (f, _) = Fixture::with_list();
+    let authorized = f.authorize(PIN).unwrap();
+    assert_eq!(format!("{authorized:?}"), "Authorized { .. }");
+}

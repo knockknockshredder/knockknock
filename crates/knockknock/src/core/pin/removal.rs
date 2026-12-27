@@ -4,7 +4,7 @@ use std::io;
 
 use super::files;
 use super::state::{self, PinFile};
-use super::Authorized;
+use super::{Authorized, CheckError};
 use crate::core::vault::{VaultError, VaultFile};
 use crate::core::DataDir;
 
@@ -37,6 +37,9 @@ pub enum ResetError {
     /// Nothing changed.
     #[error("the saved list cannot be removed")]
     SavedList(#[source] VaultError),
+    /// Nothing changed.
+    #[error("the PIN check is refused")]
+    Refused(#[source] CheckError),
     /// The saved list is gone, the PIN is not. Resetting again goes on.
     #[error("the PIN cannot be removed")]
     Pin(#[source] io::Error),

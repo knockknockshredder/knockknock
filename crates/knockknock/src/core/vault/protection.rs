@@ -106,6 +106,8 @@ pub enum ChangePinError {
 pub enum TurnOffError {
     #[error("the presets are not open")]
     NotOpen,
+    #[error(transparent)]
+    Pin(#[from] CheckError),
     #[error("the PIN cannot be removed")]
     NotStored(#[source] io::Error),
     /// The list to erase cannot be restored or read.
@@ -115,11 +117,12 @@ pub enum TurnOffError {
 
 impl PresetStore {
     /// Open the presets after the app start. Slow by design.
-    pub fn open(&self, _: Authorized, pin: Option<Pin>) -> Result<Opened, OpenError> {
+    pub fn open(&self, authorized: Authorized, pin: Option<Pin>) -> Result<Opened, OpenError> {
         let writer = self.write();
         if matches!(self.state().access, Access::Memory | Access::Saved(_)) {
             return Err(OpenError::AlreadyOpen);
         }
+        self.0.pins.confirm(&writer.held, &authorized)?;
         match self.0.pins.settled(&writer.held)? {
             Settled::NeverChosen => Err(CheckError::NotChosen.into()),
             Settled::ListWithoutPin => Err(CheckError::ListWithoutPin.into()),
@@ -271,7 +274,7 @@ impl PresetStore {
     /// design. `core/pin/change.rs` has the order of the steps.
     pub fn change_pin(
         &self,
-        _: Authorized,
+        authorized: Authorized,
         current: &Pin,
         new: Pin,
     ) -> Result<PinChanged, ChangePinError> {
@@ -279,6 +282,7 @@ impl PresetStore {
         if !matches!(self.state().access, Access::Saved(_)) {
             return Err(ChangePinError::NotOpen);
         }
+        self.0.pins.confirm(&writer.held, &authorized)?;
         let Settled::On(old_hash) = self.0.pins.settled(&writer.held)? else {
             return Err(ChangePinError::NotOpen);
         };
@@ -321,11 +325,16 @@ impl PresetStore {
     /// by the record that names the saved list; erase that list; remove the
     /// record. Stopping before the record leaves the PIN on with its list.
     /// Stopping after it leaves a list that the next opening erases.
-    pub fn turn_off(&self, _: Authorized, _: NoPinConfirmed) -> Result<Erased, TurnOffError> {
-        let _writer = self.write();
+    pub fn turn_off(
+        &self,
+        authorized: Authorized,
+        _: NoPinConfirmed,
+    ) -> Result<Erased, TurnOffError> {
+        let writer = self.write();
         if !matches!(self.state().access, Access::Saved(_)) {
             return Err(TurnOffError::NotOpen);
         }
+        self.0.pins.confirm(&writer.held, &authorized)?;
         let vault = &self.0.vault;
         if !vault.exists()? {
             vault.recover()?;
@@ -343,8 +352,14 @@ impl PresetStore {
 
     /// Erase the saved list and the PIN and start over, in any state. No file
     /// that a preset names is touched.
-    pub fn reset(&self, _: ResetBy) -> Result<Erased, ResetError> {
-        let _writer = self.write();
+    pub fn reset(&self, by: ResetBy) -> Result<Erased, ResetError> {
+        let writer = self.write();
+        if let ResetBy::Pin(authorized) = by {
+            self.0
+                .pins
+                .confirm(&writer.held, &authorized)
+                .map_err(ResetError::Refused)?;
+        }
         let result = pin::reset(&self.0.dir, &self.0.vault);
         if !matches!(result, Err(ResetError::SavedList(_))) {
             self.state().open(Access::Locked, Vec::new());

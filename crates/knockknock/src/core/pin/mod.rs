@@ -7,9 +7,10 @@ mod removal;
 mod secret;
 mod state;
 
-use std::io;
+use std::path::PathBuf;
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::{fmt, io};
 
 use super::vault::VaultError;
 use super::DataDir;
@@ -47,10 +48,20 @@ fn lock(mutex: &'static Mutex<()>) -> MutexGuard<'static, ()> {
 }
 
 /// Proof that the user may do what needs the PIN. Only this module makes one,
-/// and it cannot be copied, so it stands for one successful check.
-#[derive(Debug)]
+/// and it cannot be copied, so it stands for one successful check. It holds
+/// only for the data folder and the stored PIN it was granted for.
 #[must_use]
-pub struct Authorized(());
+pub struct Authorized {
+    dir: PathBuf,
+    /// The hash of the PIN that was checked; `None` if the PIN was off.
+    hash: Option<String>,
+}
+
+impl fmt::Debug for Authorized {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter.debug_struct("Authorized").finish_non_exhaustive()
+    }
+}
 
 /// The result of creating a PIN.
 #[derive(Debug)]
@@ -97,6 +108,9 @@ pub enum CheckError {
     /// There is a saved list and no PIN is stored for it.
     #[error("a saved list has no stored PIN")]
     ListWithoutPin,
+    /// The [`Authorized`] is for another data folder or an earlier PIN.
+    #[error("the PIN check no longer holds")]
+    Outdated,
     #[error("wrong PIN")]
     Wrong(AfterWrong),
     /// Refused without checking or counting.
@@ -140,7 +154,7 @@ impl PinStore {
         let held = exclusive();
         match state::read(&self.dir)?.protection() {
             Protection::NeverChosen => return Err(CheckError::NotChosen),
-            Protection::Off => return Ok(Authorized(())),
+            Protection::Off => return Ok(self.grant(None)),
             Protection::ListWithoutPin => return Err(CheckError::ListWithoutPin),
             Protection::On => {}
         }
@@ -152,8 +166,32 @@ impl PinStore {
             return Err(CheckError::NotChosen);
         };
         self.attempt(&held, || {
-            Ok::<_, CheckError>(matches(pin, &hash)?.then_some(Authorized(())))
+            Ok::<_, CheckError>(matches(pin, &hash)?.then(|| self.grant(Some(hash.clone()))))
         })
+    }
+
+    fn grant(&self, hash: Option<String>) -> Authorized {
+        Authorized {
+            dir: self.dir.path().to_path_buf(),
+            hash,
+        }
+    }
+
+    /// Whether `authorized` was granted for this folder and for what is stored
+    /// now. Whatever takes one asks this before it acts.
+    pub(in crate::core) fn confirm(
+        &self,
+        held: &Exclusive,
+        authorized: &Authorized,
+    ) -> Result<(), CheckError> {
+        if authorized.dir != self.dir.path() {
+            return Err(CheckError::Outdated);
+        }
+        match (&authorized.hash, self.settled(held)?) {
+            (None, Settled::Off) => Ok(()),
+            (Some(granted), Settled::On(stored)) if *granted == stored => Ok(()),
+            _ => Err(CheckError::Outdated),
+        }
     }
 
     /// One counted try at what only the right PIN does, refused during a wait.

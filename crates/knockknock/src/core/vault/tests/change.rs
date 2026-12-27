@@ -207,6 +207,13 @@ fn a_change_that_leaves_only_a_temporary_list_keeps_the_new_pin() {
     );
     assert!(f.authorize(PIN).is_err() && f.authorize(NEW).is_err());
     assert!(store.create("late").unwrap().1.save().is_err());
+    // A restart with the list still unreadable settles nothing and keeps it.
+    drop(store);
+    assert!(matches!(
+        f.authorize(NEW),
+        Err(CheckError::ChangeUnfinished(_))
+    ));
+    assert!(is_unfinished(&f));
     drop(fault);
     f.assert_only(NEW, PIN, &["first"]);
 }
