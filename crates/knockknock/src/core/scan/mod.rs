@@ -29,7 +29,9 @@ pub(in crate::core) use item::check_root;
 pub use item::{check_paths, Refusal};
 pub use knockknock_engine::shredder::policy::Protection;
 pub use knockknock_engine::shredder::types::FailureReason;
-pub use knockknock_engine::trash::{TrashBin, TrashReason, TrashReport};
+pub use knockknock_engine::trash::{
+    EntryName, ListedBin, ListedEntry, TrashBin, TrashReason, TrashReport,
+};
 pub use overlap::{overlap, Place, Share};
 pub use walk::{children, Child, EntryKind, Folders, Listing};
 
@@ -47,7 +49,8 @@ pub fn protection(dir: &DataDir) -> Result<Protection, FailureReason> {
 }
 
 type Profiles = Box<dyn Fn(&str) -> Vec<PathBuf> + Send>;
-type Trash = Box<dyn Fn() -> Result<TrashReport, TrashReason> + Send>;
+/// `Ok(None)` when cancelled.
+type Trash = Box<dyn Fn(&CancellationToken) -> Result<Option<Vec<ListedBin>>, TrashReason> + Send>;
 
 /// Where one scan looks.
 pub struct Places {
@@ -65,7 +68,7 @@ impl Places {
         Ok(Self {
             protection: protection(dir)?,
             profiles: Box::new(detected_profiles),
-            trash: Box::new(knockknock_engine::trash::scan),
+            trash: Box::new(knockknock_engine::trash::list),
             portion: PORTION,
         })
     }
@@ -90,7 +93,7 @@ impl Places {
                 protect_system_files: true,
             },
             profiles: Box::new(move |_| profiles.clone()),
-            trash: Box::new(|| Ok(TrashReport { bins: Vec::new() })),
+            trash: Box::new(|_| Ok(Some(Vec::new()))),
             portion: PORTION,
         }
     }
@@ -166,8 +169,9 @@ pub enum Detail {
     None,
     /// The count of every folder inside, for [`children`].
     Folders(Arc<Folders>),
-    /// The Trash by drive; the engine does not give out its entries.
-    Bins(Vec<TrashBin>),
+    /// The Trash by drive with its entries, one level. Ask an entry for its
+    /// name only when it is shown: that reads a file.
+    Bins(Arc<Vec<ListedBin>>),
 }
 
 #[derive(Debug, Clone)]

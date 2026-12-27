@@ -37,7 +37,7 @@ fn places() -> Places {
     Places {
         protection: unprotected(),
         profiles: Box::new(|_| Vec::new()),
-        trash: Box::new(|| Ok(TrashReport { bins: Vec::new() })),
+        trash: Box::new(|_| Ok(Some(Vec::new()))),
         portion: PORTION,
     }
 }
@@ -393,24 +393,42 @@ fn profile_item(path: &Path) -> Item {
     }
 }
 
-#[test]
-fn the_trash_is_counted_by_drive_and_an_unreadable_bin_is_said() {
-    let bin = |drive: &str, error, items: &[&str], bytes| TrashBin {
+fn bin_entry(id: &str, bytes: u64, unreadable: u64) -> ListedEntry {
+    ListedEntry {
+        id: id.to_string(),
+        stored: PathBuf::from(id),
+        record: None,
+        folder: false,
+        bytes,
+        unreadable,
+    }
+}
+
+fn listed_bin(drive: &str, error: Option<TrashReason>, entries: Vec<ListedEntry>) -> ListedBin {
+    ListedBin {
         drive: drive.to_string(),
         error,
-        items: items.iter().map(|id| id.to_string()).collect(),
-        bytes,
-    };
-    let report = TrashReport {
-        bins: vec![
-            bin("C:", None, &["a", "b"], 30),
-            bin("D:", Some(TrashReason::PermissionDenied), &[], 0),
-        ],
-    };
-    let places = Places {
-        trash: Box::new(move || Ok(report.clone())),
+        entries,
+    }
+}
+
+fn places_with_bins(bins: Vec<ListedBin>) -> Places {
+    Places {
+        trash: Box::new(move |_| Ok(Some(bins.clone()))),
         ..places()
-    };
+    }
+}
+
+#[test]
+fn the_trash_is_counted_by_drive_and_an_unreadable_bin_is_said() {
+    let places = places_with_bins(vec![
+        listed_bin(
+            "C:",
+            None,
+            vec![bin_entry("a", 10, 0), bin_entry("b", 20, 0)],
+        ),
+        listed_bin("D:", Some(TrashReason::PermissionDenied), Vec::new()),
+    ]);
 
     let scan = scan_one(&Item::RecycleBin, &places);
 
@@ -423,6 +441,72 @@ fn the_trash_is_counted_by_drive_and_an_unreadable_bin_is_said() {
         }
     );
     assert!(matches!(scan.detail, Detail::Bins(bins) if bins.len() == 2));
+}
+
+#[test]
+fn what_cannot_be_read_inside_an_entry_of_the_trash_is_said() {
+    let places = places_with_bins(vec![listed_bin("C:", None, vec![bin_entry("a", 10, 3)])]);
+
+    let scan = scan_one(&Item::RecycleBin, &places);
+
+    assert_eq!(scan.state, State::Partial);
+    assert_eq!(
+        scan.tally,
+        Tally {
+            unreadable: 3,
+            ..tally(1, 10)
+        }
+    );
+}
+
+#[test]
+fn a_trash_that_cannot_be_listed_is_not_shown_as_empty() {
+    for (reason, shown) in [
+        (
+            TrashReason::PermissionDenied,
+            FailureReason::PermissionDenied,
+        ),
+        (TrashReason::Link, FailureReason::Link),
+        (TrashReason::NotADirectory, FailureReason::KindMismatch),
+        (TrashReason::Io, FailureReason::Io),
+    ] {
+        let places = Places {
+            trash: Box::new(move |_| Err(reason)),
+            ..places()
+        };
+        let scan = scan_one(&Item::RecycleBin, &places);
+        assert_eq!(scan.state, State::Refused(shown));
+    }
+}
+
+#[test]
+fn a_cancelled_sizing_of_the_trash_ends_the_scan() {
+    let (trash_asked, asked) = mpsc::channel();
+    let places = Places {
+        trash: Box::new(move |cancel| {
+            trash_asked.send(()).unwrap();
+            while !cancel.is_cancelled() {
+                std::thread::yield_now();
+            }
+            Ok(None)
+        }),
+        ..places()
+    };
+    let (sender, receiver) = mpsc::channel();
+    let mut scanner = Scanner::default();
+
+    scanner.start(vec![Item::RecycleBin], places, move |update| {
+        sender.send(update).unwrap();
+    });
+    asked.recv_timeout(Duration::from_secs(30)).unwrap();
+    scanner.cancel();
+
+    let updates = run(&receiver);
+    assert_eq!(updates.len(), 1);
+    assert!(matches!(
+        updates[0].event,
+        Event::Finished { cancelled: true }
+    ));
 }
 
 fn run(receiver: &mpsc::Receiver<Update>) -> Vec<Update> {
@@ -442,10 +526,10 @@ fn held() -> (Places, mpsc::Receiver<()>, mpsc::Sender<()>) {
     let (entered, waiting) = mpsc::channel();
     let (release, gate) = mpsc::channel::<()>();
     let places = Places {
-        trash: Box::new(move || {
+        trash: Box::new(move |_| {
             entered.send(()).unwrap();
             gate.recv().unwrap();
-            Ok(TrashReport { bins: Vec::new() })
+            Ok(Some(Vec::new()))
         }),
         ..places()
     };

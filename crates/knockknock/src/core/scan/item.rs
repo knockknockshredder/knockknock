@@ -144,7 +144,7 @@ pub(super) fn scan(
                 Err(reason) => Some(ItemScan::new(kind, state_of(reason))),
             }
         }
-        Item::RecycleBin => Some(scan_trash(places)),
+        Item::RecycleBin => scan_trash(places, cancel),
     }
 }
 
@@ -225,27 +225,37 @@ fn scan_profile(path: &Path) -> ItemScan {
     result
 }
 
-fn scan_trash(places: &Places) -> ItemScan {
-    let report = match (places.trash)() {
-        Ok(report) => report,
+/// What the Trash is refused or fails with when it cannot be listed.
+fn trash_failure(reason: TrashReason) -> FailureReason {
+    match reason {
+        TrashReason::PermissionDenied => FailureReason::PermissionDenied,
+        TrashReason::Link => FailureReason::Link,
+        TrashReason::NotADirectory => FailureReason::KindMismatch,
+        TrashReason::Io => FailureReason::Io,
+    }
+}
+
+/// `None` when cancelled.
+fn scan_trash(places: &Places, cancel: &CancellationToken) -> Option<ItemScan> {
+    let bins = match (places.trash)(cancel) {
+        Ok(bins) => bins?,
         Err(reason) => {
-            let reason = match reason {
-                TrashReason::PermissionDenied => FailureReason::PermissionDenied,
-                TrashReason::Link => FailureReason::Link,
-                TrashReason::NotADirectory | TrashReason::Io => FailureReason::Io,
-            };
-            return ItemScan::new(Kind::Trash, State::Refused(reason));
+            let state = State::Refused(trash_failure(reason));
+            return Some(ItemScan::new(Kind::Trash, state));
         }
     };
     let mut result = ItemScan::new(Kind::Trash, State::Found);
-    for bin in &report.bins {
-        result.tally.files += bin.items.len() as u64;
-        result.tally.bytes = result.tally.bytes.saturating_add(bin.bytes);
+    for bin in &bins {
         result.tally.unreadable += u64::from(bin.error.is_some());
+        for entry in &bin.entries {
+            result.tally.files += 1;
+            result.tally.bytes = result.tally.bytes.saturating_add(entry.bytes);
+            result.tally.unreadable += entry.unreadable;
+        }
     }
     if result.tally.is_partial() {
         result.state = State::Partial;
     }
-    result.detail = Detail::Bins(report.bins);
-    result
+    result.detail = Detail::Bins(Arc::new(bins));
+    Some(result)
 }
