@@ -86,9 +86,6 @@ pub struct Shredder {
     pub(super) follow_deletion: bool,
     /// The item the list last scrolled to during a real run.
     pub(super) followed_item: Option<usize>,
-    /// Drives the running file's animation.
-    #[cfg_attr(not(feature = "driver"), allow(dead_code))]
-    pub(super) clock: f64,
     pub(super) log: LogBook,
     pub(super) log_open: bool,
     pub(super) path_display: PathDisplay,
@@ -176,7 +173,6 @@ impl Shredder {
             deletion: None,
             follow_deletion: false,
             followed_item: None,
-            clock: 0.,
             log: LogBook::new(),
             log_open: false,
             path_display,
@@ -236,12 +232,6 @@ impl Shredder {
                 Some(run.progress * self.selection.files as f64)
             }
         }
-    }
-
-    /// The file being processed, or the last one processed.
-    pub(super) fn current_file(&self) -> u64 {
-        let front = self.front().unwrap_or(0.) as u64;
-        front.min(self.selection.files.saturating_sub(1))
     }
 
     pub(super) fn preset_name(&self, preset: usize) -> SharedString {

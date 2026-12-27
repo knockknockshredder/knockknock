@@ -177,7 +177,6 @@ async fn protection_off_refuses_while_deletion_runs(cx: &mut TestAppContext) {
         view.modal = Some(Modal::ProtectionOff(super::ProtectionOffDialog::new(cx)));
         view.mode = crate::ui::run::Mode::Running(crate::ui::run::Run {
             progress: 0.0,
-            last_frame: std::time::Instant::now(),
             stopped: false,
         });
     });
@@ -199,7 +198,6 @@ async fn deletion_group_is_disabled_during_deletion(cx: &mut TestAppContext) {
     app.update(cx, |view, _, cx| {
         view.mode = crate::ui::run::Mode::Running(crate::ui::run::Run {
             progress: 0.0,
-            last_frame: std::time::Instant::now(),
             stopped: false,
         });
         view.show(Page::Settings, cx);

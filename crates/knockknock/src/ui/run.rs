@@ -1,8 +1,6 @@
 //! What the screen shows of a run: its state and its counts. Nothing in the app
 //! starts one yet; the self-check of a `driver` build moves a made-up one.
 
-use std::time::Instant;
-
 use gpui_kit::{Context, ScrollStrategy, Window};
 
 use super::app::Shredder;
@@ -15,12 +13,11 @@ use super::model::Outcome;
 pub struct Run {
     /// From 0 to 1.
     pub(super) progress: f64,
-    pub(super) last_frame: Instant,
     pub(super) stopped: bool,
 }
 
 #[derive(Clone, Copy)]
-#[cfg_attr(not(feature = "driver"), allow(dead_code))]
+#[allow(dead_code)]
 pub enum Mode {
     Ready,
     Running(Run),
@@ -81,28 +78,10 @@ impl Shredder {
 
     fn step_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         self.frame_requested = false;
-        #[allow(unused_mut)]
-        let mut more = self.light.step(self.reduce_motion);
-        #[cfg(feature = "driver")]
-        if let Mode::Running(run) = self.mode {
-            more |= self.step_run(run, cx);
-        }
+        let more = self.light.step(self.reduce_motion);
         cx.notify();
         if more {
             self.request_frame(window, cx);
-        }
-    }
-
-    /// Keeps the current item and the newest log line in view.
-    #[cfg_attr(not(feature = "driver"), allow(dead_code))]
-    pub(super) fn follow_run(&mut self) {
-        let item = self.selection.item_of_file(self.current_file());
-        if let Some(n) = self.rows.iter().position(|row| *row == Row::Item(item)) {
-            self.list_scroll.scroll_to_item(n, ScrollStrategy::Center);
-        }
-        // Leave the log alone once the user has scrolled up in it.
-        if self.log_open && self.log_scroll.is_scrolled_to_end() != Some(false) {
-            self.log_scroll.scroll_to_bottom();
         }
     }
 
@@ -130,5 +109,20 @@ impl Shredder {
         if let Some(n) = self.rows.iter().position(|row| *row == Row::Item(item)) {
             self.list_scroll.scroll_to_item(n, ScrollStrategy::Center);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{Mode, Run};
+
+    #[test]
+    fn mode_variants_remain_constructible_until_removed() {
+        let run = Run {
+            progress: 0.0,
+            stopped: false,
+        };
+        assert!(matches!(Mode::Running(run), Mode::Running(_)));
+        assert!(matches!(Mode::Done(run), Mode::Done(_)));
     }
 }

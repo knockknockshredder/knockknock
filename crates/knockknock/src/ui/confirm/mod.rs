@@ -249,6 +249,28 @@ impl Shredder {
         self.ask_to_delete(window, cx);
     }
 
+    /// Progress for the items the selection holds now, in the same order the
+    /// run will report them.
+    pub(super) fn progress_from_selection(&self) -> RunProgress {
+        RunProgress::new(self.selection.entries.iter().map(|entry| {
+            let item = &self.presets[entry.preset].items[entry.item];
+            ProgressItem {
+                path: match item {
+                    crate::core::vault::Item::Path { path, .. } => {
+                        Some(std::path::PathBuf::from(path))
+                    }
+                    crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
+                        Some(std::path::PathBuf::from(profile_path))
+                    }
+                    crate::core::vault::Item::RecycleBin => None,
+                },
+                kind: entry.kind,
+                files: entry.files,
+                covered: matches!(entry.note, Some(super::model::Note::Inside(_))),
+            }
+        }))
+    }
+
     /// The real click, and Enter in a complete PIN field. The only place that
     /// builds the consents and starts a run.
     pub(super) fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -295,23 +317,7 @@ impl Shredder {
         };
         confirm.starting = true;
 
-        let progress = RunProgress::new(self.selection.entries.iter().map(|entry| {
-            let item = &self.presets[entry.preset].items[entry.item];
-            ProgressItem {
-                path: match item {
-                    crate::core::vault::Item::Path { path, .. } => {
-                        Some(std::path::PathBuf::from(path))
-                    }
-                    crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
-                        Some(std::path::PathBuf::from(profile_path))
-                    }
-                    crate::core::vault::Item::RecycleBin => None,
-                },
-                kind: entry.kind,
-                files: entry.files,
-                covered: matches!(entry.note, Some(super::model::Note::Inside(_))),
-            }
-        }));
+        let progress = self.progress_from_selection();
         let (events, received) = channel::<RunEvent>();
         let (answer, returned) = channel();
         let stopper = runner.clone();

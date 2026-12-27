@@ -553,7 +553,7 @@ impl Selection {
     }
 
     /// The entry that file number `n` of the whole selection belongs to.
-    #[cfg_attr(not(any(test, feature = "driver")), allow(dead_code))]
+    #[cfg(test)]
     pub fn item_of_file(&self, n: u64) -> usize {
         self.before.partition_point(|&b| b <= n).saturating_sub(1)
     }

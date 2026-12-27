@@ -378,7 +378,6 @@ async fn presets_are_locked_during_a_run(cx: &mut TestAppContext) {
     app.update(cx, |view, _, _| {
         view.mode = Mode::Running(Run {
             progress: 0.,
-            last_frame: Instant::now(),
             stopped: false,
         });
     });

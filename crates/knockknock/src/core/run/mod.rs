@@ -38,8 +38,9 @@ use knockknock_engine::browser::cleanup::execute_roots_while_closed;
 use knockknock_engine::shredder::cancel::{begin_global_operation, CancellationToken};
 use knockknock_engine::shredder::journal::JournalStore;
 use knockknock_engine::shredder::recovery::Recovered;
+pub use knockknock_engine::shredder::root_execution::types::TargetKind;
 use knockknock_engine::shredder::root_execution::types::{
-    BatchRootResult, ExecuteRootRequest, ExecuteRootsRequest, TargetKind,
+    BatchRootResult, ExecuteRootRequest, ExecuteRootsRequest,
 };
 use knockknock_engine::shredder::types::DeletionPolicy;
 use knockknock_engine::shredder::{execute_roots_core, ProgressReporter};

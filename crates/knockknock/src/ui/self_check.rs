@@ -9,7 +9,7 @@ use gpui_kit::profiler::FrameDurationSnapshot;
 use gpui_kit::{AnyWindowHandle, App, AsyncApp, Context, Entity, ScrollStrategy, Task, Window};
 use serde_json::{json, Value};
 
-use super::app::{Mode, Shredder};
+use super::app::Shredder;
 use super::model::{key, Shown};
 use crate::core::scan::{Detail, ItemScan, Kind, State, Tally};
 use crate::core::vault::{Item, Preset};
@@ -120,12 +120,13 @@ impl Request {
             this.log_open = true;
             this.start_run(window, cx);
         })?;
-        while update(window, &view, cx, |this, _, _| {
-            matches!(this.mode, Mode::Running(_))
-        })? {
+        while update(window, &view, cx, |this, _, _| this.deleting())? {
             timer.timer(STEP).await;
         }
         let running = frames(draws(window, cx)?, &before)?;
+
+        // The idle measurement needs the normal page, not the report.
+        update(window, &view, cx, |this, _, cx| this.close_report(cx))?;
 
         timer.timer(SETTLE).await;
         let before = draws(window, cx)?;
@@ -149,7 +150,7 @@ impl Request {
             "first_frame_ms": first_frame.as_secs_f64() * 1000.,
             "rows": rows,
             "scroll": scrolling,
-            "fake_run": running,
+            "made_up_run": running,
             "idle_seconds": IDLE.as_secs(),
             "idle_frames": idle,
         }))
