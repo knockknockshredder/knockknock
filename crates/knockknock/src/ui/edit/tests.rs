@@ -32,14 +32,14 @@ struct App_ {
 
 /// A session without a PIN and with no real browser or Trash behind it.
 fn session(dir: &Path, computer: Computer) -> Session {
-    let mut session = Session::new(DataDir::new(dir.join("data")));
+    let session = Session::on(DataDir::new(dir.join("data")), computer);
     session.presets.start_without_pin(NoPinConfirmed).unwrap();
-    session.computer = computer;
     session
 }
 
-fn empty_computer() -> Computer {
-    Computer::standing_in(Vec::new(), Vec::new())
+/// `dir` in place of this computer.
+fn empty_computer(dir: &Path) -> Computer {
+    Computer::standing_in(dir, Vec::new(), Vec::new()).unwrap()
 }
 
 fn file(dir: &Path, name: &str) -> PathBuf {
@@ -157,7 +157,7 @@ impl App_ {
 #[gpui_kit::test]
 async fn a_preset_is_created_only_by_create_and_is_selected(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
-    let session = session(dir.path(), empty_computer());
+    let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Sources", Vec::new());
     let app = open(session, cx).await;
 
@@ -186,7 +186,7 @@ async fn a_preset_is_created_only_by_create_and_is_selected(cx: &mut TestAppCont
 async fn rename_and_remove_touch_no_file(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let kept = file(dir.path(), "court.txt");
-    let session = session(dir.path(), empty_computer());
+    let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Archive", Vec::new());
     preset(&session, "Sources", vec![path_item(&kept, PathKind::File)]);
     let app = open(session, cx).await;
@@ -226,7 +226,7 @@ async fn rename_and_remove_touch_no_file(cx: &mut TestAppContext) {
 async fn a_drop_goes_into_the_shown_preset_and_a_refusal_is_said(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let dropped = file(dir.path(), "court.txt");
-    let session = session(dir.path(), empty_computer());
+    let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Sources", Vec::new());
     preset(&session, "Archive", Vec::new());
     let app = open(session, cx).await;
@@ -265,7 +265,7 @@ async fn a_drop_goes_into_the_shown_preset_and_a_refusal_is_said(cx: &mut TestAp
 async fn a_drop_without_presets_makes_one(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let paths = [file(dir.path(), "court.txt")];
-    let app = open(session(dir.path(), empty_computer()), cx).await;
+    let app = open(session(dir.path(), empty_computer(dir.path())), cx).await;
 
     app.update(cx, |view, _, cx| view.dropped(&paths, cx));
 
@@ -277,7 +277,7 @@ async fn a_drop_without_presets_makes_one(cx: &mut TestAppContext) {
 async fn the_answer_of_the_file_dialog_is_added(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let paths = vec![file(dir.path(), "one.txt"), file(dir.path(), "two.txt")];
-    let session = session(dir.path(), empty_computer());
+    let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Sources", Vec::new());
     let app = open(session, cx).await;
     let dest = app.read(cx, |view| Dest::Preset(view.presets[0].id.clone()));
@@ -305,7 +305,7 @@ async fn an_item_in_two_shown_presets_counts_once(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let shared = path_item(&file(dir.path(), "court.txt"), PathKind::File);
     let other = path_item(&file(dir.path(), "other.txt"), PathKind::File);
-    let session = session(dir.path(), empty_computer());
+    let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Sources", vec![shared.clone()]);
     preset(&session, "Archive", vec![shared, other]);
     let app = open(session, cx).await;
@@ -323,8 +323,7 @@ async fn a_failed_save_keeps_the_change_and_can_be_repeated(cx: &mut TestAppCont
     let dir = tempfile::tempdir().unwrap();
     let paths = [file(dir.path(), "court.txt")];
     let data = dir.path().join("data");
-    let mut session = Session::new(DataDir::new(&data));
-    session.computer = empty_computer();
+    let session = Session::on(DataDir::new(&data), empty_computer(dir.path()));
     session
         .presets
         .turn_on(Pin::new("123456".to_owned()).unwrap())
@@ -355,7 +354,7 @@ async fn a_failed_save_keeps_the_change_and_can_be_repeated(cx: &mut TestAppCont
 async fn presets_are_locked_during_a_run(cx: &mut TestAppContext) {
     let dir = tempfile::tempdir().unwrap();
     let paths = [file(dir.path(), "court.txt")];
-    let session = session(dir.path(), empty_computer());
+    let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Sources", Vec::new());
     let app = open(session, cx).await;
     app.update(cx, |view, _, _| {
@@ -424,7 +423,7 @@ async fn a_folder_that_cannot_be_read_never_looks_empty(cx: &mut TestAppContext)
     let dir = tempfile::tempdir().unwrap();
     let folder = dir.path().join("court");
     file(&folder, "one.txt");
-    let session = session(dir.path(), empty_computer());
+    let session = session(dir.path(), empty_computer(dir.path()));
     preset(
         &session,
         "Sources",
@@ -469,7 +468,8 @@ fn made_up(dir: &Path) -> (Computer, PathBuf) {
             unreadable: 0,
         }],
     };
-    (Computer::standing_in(vec![browser], vec![bin]), profile)
+    let computer = Computer::standing_in(dir, vec![browser], vec![bin]);
+    (computer.unwrap(), profile)
 }
 
 #[gpui_kit::test]

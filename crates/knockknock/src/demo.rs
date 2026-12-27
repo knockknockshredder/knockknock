@@ -2,8 +2,8 @@
 //! with files and presets of its own, so that checks and screenshots never read
 //! the user's browsers, Trash or files. Only built with the `driver` feature.
 //!
-//! Its browsers and Trash are folders inside it, and no preset holds them from
-//! the start: review and deletion would use the computer's own.
+//! The folder also stands in for the computer: the browsers and the Trash are
+//! folders inside it, and nothing outside it is deleted.
 //!
 //! With `--start <screen>` it opens one of the screens before the presets
 //! instead, from a folder of that screen's own inside the demo folder.
@@ -57,12 +57,13 @@ pub fn start_on(folder: &Path, screen: &str) -> Result<Result<Session, Failure>,
             fs::remove_file(path).map_err(io)?;
         }
     }
+    let computer = Computer::standing_in(&folder, Vec::new(), Vec::new()).map_err(io)?;
     let dir = DataDir::new(&folder);
     let pin = |digits: &str| Pin::new(digits.to_owned()).map_err(|error| error.to_string());
     match screen {
         "first" => {}
         "locked" | "wait" | "list" | "damaged" => {
-            let session = Session::new(dir.clone());
+            let session = Session::on(dir.clone(), computer.clone());
             session
                 .presets
                 .turn_on(pin(PIN)?)
@@ -91,7 +92,7 @@ pub fn start_on(folder: &Path, screen: &str) -> Result<Result<Session, Failure>,
         "unreadable" => fs::create_dir(folder.join("pin.json")).map_err(io)?,
         _ => return Err(format!("--start takes {SCREENS}")),
     }
-    Ok(Ok(Session::new(dir)))
+    Ok(Ok(Session::on(dir, computer)))
 }
 
 pub struct Demo {
@@ -118,8 +119,8 @@ impl Demo {
         }
         lock_folder(&files.join("Documents").join("Drafts").join("sealed")).map_err(io)?;
 
-        let mut session = Session::new(DataDir::new(&folder));
-        session.computer = computer(&folder).map_err(io)?;
+        let computer = computer(&folder).map_err(io)?;
+        let session = Session::on(DataDir::new(&folder), computer);
         open(&session)?;
         if session.presets.mode() == Mode::MemoryOnly {
             fill(&session.presets, &files).map_err(|error| error.to_string())?;
@@ -307,7 +308,7 @@ fn computer(folder: &Path) -> io::Result<Computer> {
         error: None,
         entries,
     }];
-    Ok(Computer::standing_in(browsers, bins))
+    Computer::standing_in(folder, browsers, bins)
 }
 
 /// The presets of the design, without what the demo cannot make.

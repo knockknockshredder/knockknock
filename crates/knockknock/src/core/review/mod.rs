@@ -20,6 +20,8 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use knockknock_engine::shredder::review::BrowserToClose;
 use knockknock_engine::shredder::types::DeletionPolicy;
 
+#[cfg(any(test, feature = "driver"))]
+use super::computer::StandIns;
 use super::scan::{FailureReason, TrashBin, TrashReason};
 use super::vault::{Item, Mark, PresetId, PresetStore};
 use super::{DataDir, DeletionMethod, WriteCheck};
@@ -294,7 +296,8 @@ pub struct Pending {
 }
 
 impl Reviews {
-    pub fn new(dir: DataDir, presets: PresetStore) -> Self {
+    /// Of this computer. The interface gets it from [`super::computer::Computer`].
+    pub(in crate::core) fn new(dir: DataDir, presets: PresetStore) -> Self {
         Self::with(dir, presets, Surroundings::system())
     }
 
@@ -305,6 +308,16 @@ impl Reviews {
             surroundings,
             latest: Mutex::default(),
         }))
+    }
+
+    /// A folder in place of this computer.
+    #[cfg(any(test, feature = "driver"))]
+    pub(in crate::core) fn standing_in_folder(
+        dir: DataDir,
+        presets: PresetStore,
+        stand_ins: &Arc<StandIns>,
+    ) -> Self {
+        Self::with(dir, presets, Surroundings::demo(stand_ins))
     }
 
     /// Temporary folders in place of the bins and the browser profiles.

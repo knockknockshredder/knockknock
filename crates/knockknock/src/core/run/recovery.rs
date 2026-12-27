@@ -99,7 +99,7 @@ impl Runner {
         Ok(recovery::unfinished(journal, &protection, recovered)?)
     }
 
-    fn recovered(&self) -> MutexGuard<'_, Option<Recovered>> {
+    pub(super) fn recovered(&self) -> MutexGuard<'_, Option<Recovered>> {
         self.0
             .recovery
             .lock()

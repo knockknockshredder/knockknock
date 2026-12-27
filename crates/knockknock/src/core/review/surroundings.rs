@@ -3,14 +3,20 @@
 
 use std::path::{Path, PathBuf};
 
+#[cfg(any(test, feature = "driver"))]
+use knockknock_engine::browser::paths::browser_by_id;
 use knockknock_engine::browser::process::has_running_processes;
 use knockknock_engine::drive::{detect_drive_info, DriveType};
 use knockknock_engine::shredder::cancel::CancellationToken;
-#[cfg(test)]
-use knockknock_engine::shredder::review::BrowserToClose;
 use knockknock_engine::shredder::review::{review_deletion, DeletionReview, ReviewRequest};
+#[cfg(any(test, feature = "driver"))]
+use knockknock_engine::shredder::review::{BlockedItem, BrowserToClose};
 
 use crate::core::browser_data::{system_folders, DataFolders};
+#[cfg(any(test, feature = "driver"))]
+use crate::core::computer::{Running as State, StandIns};
+#[cfg(any(test, feature = "driver"))]
+use crate::core::scan::FailureReason;
 use crate::core::scan::{detected_profiles, ListedBin, Protection, TrashReason, TrashReport};
 
 type Trash = Box<dyn Fn() -> Result<TrashReport, TrashReason> + Send + Sync>;
@@ -48,6 +54,64 @@ impl Surroundings {
             review: Box::new(review_deletion),
             data: Box::new(system_folders),
             running: Box::new(has_running_processes),
+        }
+    }
+}
+
+#[cfg(any(test, feature = "driver"))]
+impl Surroundings {
+    /// What a folder that stands in for this computer answers. Nothing here
+    /// lists bins or processes of this computer.
+    pub fn demo(stand_ins: &std::sync::Arc<StandIns>) -> Self {
+        let (trash, listed, profiles) = (stand_ins.clone(), stand_ins.clone(), stand_ins.clone());
+        let (engine, data, running) = (stand_ins.clone(), stand_ins.clone(), stand_ins.clone());
+        Self {
+            trash: Box::new(move || {
+                Ok(TrashReport {
+                    bins: super::build::report(&trash.listing()),
+                })
+            }),
+            listed: Box::new(move || Ok(listed.listing())),
+            profiles: Box::new(move |browser| profiles.profiles(browser)),
+            magnetic: Box::new(|_| false),
+            review: Box::new(move |request, protection| {
+                // The engine would list the real bins and processes, and judge
+                // targets anywhere.
+                let (inside, outside): (Vec<String>, Vec<String>) = request
+                    .targets
+                    .iter()
+                    .cloned()
+                    .partition(|path| engine.holds(path.as_ref()));
+                let mut review = review_deletion(
+                    &ReviewRequest {
+                        targets: inside,
+                        ..Default::default()
+                    },
+                    protection,
+                );
+                review
+                    .blocked
+                    .extend(outside.into_iter().map(|path| BlockedItem {
+                        path,
+                        reason: FailureReason::ProtectedSystem,
+                    }));
+                // Offered so that the consent can be tried: nothing is trimmed.
+                review.cleanup.free_space = true;
+                review.cleanup.restart_to_finish = false;
+                review.browsers_to_close = request
+                    .browsers
+                    .iter()
+                    .filter(|browser| engine.running(&browser.browser_id) == State::Open)
+                    .filter_map(|browser| browser_by_id(&browser.browser_id))
+                    .map(|browser| BrowserToClose {
+                        browser_id: browser.id.to_owned(),
+                        name: browser.name.to_owned(),
+                    })
+                    .collect();
+                review
+            }),
+            data: Box::new(move |browser| data.data_folders(browser)),
+            running: Box::new(move |browser, _| running.running(browser) == State::Open),
         }
     }
 }

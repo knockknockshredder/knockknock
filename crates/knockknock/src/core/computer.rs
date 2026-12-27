@@ -1,7 +1,15 @@
-//! What the screens that add things look at on this computer: the browsers, and
-//! what lies inside a profile. A test or a demo puts its own browsers and bins
-//! in their place, so that it never reads the real ones. Those stand in for
-//! counting and showing only.
+//! The computer a session works on, chosen here and nowhere else: this one, or
+//! the folder of a test or a demo. What reads or changes the computer beyond the
+//! data folder comes from a [`Computer`]: the browsers, the review, the run and
+//! the restart as administrator.
+//!
+//! - `stand_ins`: the folder of a test or a demo and what stands in it for this
+//!   computer's browsers, Trash, processes, drives and cleanup.
+
+#[cfg(any(test, feature = "driver"))]
+mod stand_ins;
+#[cfg(test)]
+mod tests;
 
 use std::path::{Path, PathBuf};
 
@@ -9,12 +17,18 @@ use knockknock_engine::browser::cleanup::profile_files;
 use knockknock_engine::browser::paths::{browser_running_state, BROWSER_PATHS};
 use knockknock_engine::browser::types::BrowserRunningStatus;
 
+use super::elevation::Elevation;
+use super::review::Reviews;
+use super::run::Runner;
 #[cfg(any(test, feature = "driver"))]
 use super::scan::ListedBin;
 use super::scan::{
     check_root, detected_profiles, protection, EntryKind, FailureReason, Places, PROFILE_PARTS,
 };
+use super::vault::PresetStore;
 use super::DataDir;
+#[cfg(any(test, feature = "driver"))]
+pub(in crate::core) use stand_ins::StandIns;
 
 /// Whether the browser using a profile runs. It is closed only if that is sure.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -44,28 +58,67 @@ pub struct ProfileFile {
     pub bytes: u64,
 }
 
-/// One per session.
-#[derive(Clone, Default)]
+/// One per session. There is no default: who builds a session says which
+/// computer it works on.
+#[derive(Clone)]
 pub struct Computer {
-    /// Browsers and Trash in place of the real ones.
+    /// A folder in place of this computer.
     #[cfg(any(test, feature = "driver"))]
-    stand_ins: Option<std::sync::Arc<(Vec<Browser>, Vec<ListedBin>)>>,
+    stand_ins: Option<std::sync::Arc<StandIns>>,
 }
 
 impl Computer {
-    /// Temporary folders in place of the browsers and of the Trash.
-    #[cfg(any(test, feature = "driver"))]
-    pub fn standing_in(browsers: Vec<Browser>, bins: Vec<ListedBin>) -> Self {
+    pub fn system() -> Self {
         Self {
-            stand_ins: Some(std::sync::Arc::new((browsers, bins))),
+            #[cfg(any(test, feature = "driver"))]
+            stand_ins: None,
         }
+    }
+
+    /// `folder` in place of this computer, with these browsers and bins in it.
+    /// Nothing outside it is deleted, and nothing of this computer is asked to
+    /// close, list, trim or restart. Fails if a profile or a bin entry is not
+    /// inside.
+    #[cfg(any(test, feature = "driver"))]
+    pub fn standing_in(
+        folder: &Path,
+        browsers: Vec<Browser>,
+        bins: Vec<ListedBin>,
+    ) -> std::io::Result<Self> {
+        let stand_ins = StandIns::new(folder, browsers, bins)?;
+        Ok(Self {
+            stand_ins: Some(std::sync::Arc::new(stand_ins)),
+        })
+    }
+
+    /// The review and the run of this computer.
+    pub fn core(&self, dir: &DataDir, presets: &PresetStore) -> (Reviews, Runner) {
+        #[cfg(any(test, feature = "driver"))]
+        if let Some(stand_ins) = &self.stand_ins {
+            let reviews = Reviews::standing_in_folder(dir.clone(), presets.clone(), stand_ins);
+            let runner =
+                Runner::standing_in_folder(dir.clone(), presets.clone(), &reviews, stand_ins);
+            return (reviews, runner);
+        }
+        let reviews = Reviews::new(dir.clone(), presets.clone());
+        let runner = Runner::new(dir.clone(), presets.clone(), reviews.clone());
+        (reviews, runner)
+    }
+
+    /// The restart as administrator, which a folder does not have.
+    pub fn elevation(&self, runner: Runner) -> Elevation {
+        #[cfg(any(test, feature = "driver"))]
+        if self.stand_ins.is_some() {
+            return Elevation::with(runner, Box::new(stand_ins::NoRestart));
+        }
+        Elevation::new(runner)
     }
 
     /// Looks at the disk and at lock files, so call it off the interface thread.
     pub fn browsers(&self) -> Vec<Browser> {
         #[cfg(any(test, feature = "driver"))]
         if let Some(stand_ins) = &self.stand_ins {
-            return stand_ins.0.clone();
+            return stand_ins.browsers();
         }
         BROWSER_PATHS
             .iter()
@@ -94,12 +147,11 @@ impl Computer {
     pub fn places(&self, dir: &DataDir) -> Result<Places, FailureReason> {
         #[cfg(any(test, feature = "driver"))]
         if let Some(stand_ins) = &self.stand_ins {
-            let (browsers, bins) = stand_ins.as_ref();
-            let profiles = browsers.iter().flat_map(|browser| {
-                let paths = browser.profiles.iter().map(|profile| profile.path.clone());
-                paths.map(|path| (browser.id.clone(), path))
+            let profiles = stand_ins.browsers().into_iter().flat_map(|browser| {
+                let paths = browser.profiles.into_iter().map(|profile| profile.path);
+                paths.map(move |path| (browser.id.clone(), path))
             });
-            return Places::with_stand_ins(dir, profiles.collect(), bins.clone());
+            return Places::with_stand_ins(dir, profiles.collect(), stand_ins.listing());
         }
         Places::system(dir)
     }

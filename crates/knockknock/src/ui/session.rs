@@ -2,7 +2,6 @@
 
 use crate::core::computer::Computer;
 use crate::core::pin::{FileError, PinStore, Protection};
-use crate::core::review::Reviews;
 use crate::core::run::{Runner, Unfinished, UnfinishedError};
 use crate::core::scan::Scanner;
 use crate::core::vault::{Mode, PresetStore};
@@ -79,14 +78,21 @@ pub struct Session {
 }
 
 impl Session {
+    /// On this computer.
     pub fn new(dir: DataDir) -> Self {
+        Self::on(dir, Computer::system())
+    }
+
+    /// On `computer`: what looks beyond the data folder or deletes comes from
+    /// there.
+    pub fn on(dir: DataDir, computer: Computer) -> Self {
         let presets = PresetStore::new(dir.clone());
-        let reviews = Reviews::new(dir.clone(), presets.clone());
+        let (_, runner) = computer.core(&dir, &presets);
         Self {
             pins: PinStore::new(dir.clone()),
-            runner: Runner::new(dir.clone(), presets.clone(), reviews),
+            runner,
             scanner: Scanner::default(),
-            computer: Computer::default(),
+            computer,
             presets,
             dir,
             unfinished: None,

@@ -18,6 +18,8 @@
 
 mod browsers;
 mod cleanup;
+#[cfg(any(test, feature = "driver"))]
+mod demo;
 mod events;
 mod outcome;
 mod recovery;
@@ -108,6 +110,18 @@ type Engine = Box<
         + Sync,
 >;
 
+/// The engine as it is.
+fn system_engine() -> Engine {
+    Box::new(
+        |request, policy, protection, progress, cancel, journal, closed| match closed {
+            Some(closed) => execute_roots_while_closed(
+                request, policy, protection, progress, cancel, journal, closed,
+            ),
+            None => execute_roots_core(request, policy, protection, progress, cancel, journal),
+        },
+    )
+}
+
 struct Active {
     run: u64,
     /// Kept from every other run of the data folder.
@@ -162,19 +176,20 @@ impl Drop for Slot<'_> {
 }
 
 impl Runner {
-    pub fn new(dir: DataDir, presets: PresetStore, reviews: Reviews) -> Self {
-        let engine: Engine = Box::new(
-            |request, policy, protection, progress, cancel, journal, closed| match closed {
-                Some(closed) => execute_roots_while_closed(
-                    request, policy, protection, progress, cancel, journal, closed,
-                ),
-                None => execute_roots_core(request, policy, protection, progress, cancel, journal),
-            },
-        );
+    /// Of this computer. The interface gets it from [`super::computer::Computer`].
+    pub(in crate::core) fn new(dir: DataDir, presets: PresetStore, reviews: Reviews) -> Self {
         let trash = Trash::system();
         let browsers = Browsers::system();
         let clean = cleanup::system();
-        Self::with(dir, presets, reviews, engine, browsers, trash, clean)
+        Self::with(
+            dir,
+            presets,
+            reviews,
+            system_engine(),
+            browsers,
+            trash,
+            clean,
+        )
     }
 
     fn with(

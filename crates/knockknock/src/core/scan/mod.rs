@@ -78,8 +78,7 @@ impl Places {
 #[cfg(any(test, feature = "driver"))]
 impl Places {
     /// For a test or the demo: these profiles by browser id and these bins in
-    /// place of the computer's, with its protection rules. Only counting looks
-    /// here; review and deletion still use the computer's own.
+    /// place of the computer's, with its protection rules.
     pub(in crate::core) fn with_stand_ins(
         dir: &DataDir,
         profiles: Vec<(String, PathBuf)>,

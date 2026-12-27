@@ -115,7 +115,7 @@ pub struct Elevation {
 }
 
 impl Elevation {
-    pub fn new(runner: Runner) -> Self {
+    pub(in crate::core) fn new(runner: Runner) -> Self {
         #[cfg(windows)]
         let system = Box::new(windows::Windows);
         #[cfg(not(windows))]
