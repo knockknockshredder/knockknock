@@ -1,4 +1,4 @@
-"""Opens the built app on made-up data and checks that it opens, draws and reacts.
+"""Opens the built app on demo data and checks that it opens, draws and reacts.
 
     python check.py --system windows|macos|x11|wayland --exe <app> --out <folder>
 
@@ -31,11 +31,18 @@ def button_center(system, button):
     return system.width() - BUTTONS[button], 20
 
 
+def demo_folder(out):
+    """The app's data folder for these checks, with the files it makes. Beside
+    the results, not in them: the results are uploaded."""
+    return str(out.resolve().parent / f"{out.name}-demo")
+
+
 def self_check(exe, out):
     report_path = out / "self-check.json"
     report_path.unlink(missing_ok=True)
-    # The app gives up by itself after 60 s; the margin covers a slow start.
-    result = subprocess.run([exe, "--self-check", str(report_path)], capture_output=True, text=True, timeout=180)
+    # The app first makes its demo files, then gives up by itself after 60 s.
+    command = [exe, "--demo", demo_folder(out), "--self-check", str(report_path)]
+    result = subprocess.run(command, capture_output=True, text=True, timeout=180)
     (out / "self-check.log").write_text(result.stdout + result.stderr)
     if not report_path.exists():
         raise RuntimeError(f"no report (exit {result.returncode}): {result.stderr[-2000:]}")
@@ -82,7 +89,8 @@ class Session:
             RUST_LOG="warn",
         )
         self.log = open(out / "app.log", "ab")
-        self.process = subprocess.Popen([exe], env=environment, stdout=self.log, stderr=self.log)
+        command = [exe, "--demo", demo_folder(out)]
+        self.process = subprocess.Popen(command, env=environment, stdout=self.log, stderr=self.log)
         # A call into a hung app would otherwise block until the job is killed.
         self.watchdog = threading.Timer(300, self.process.kill)
         self.watchdog.start()
