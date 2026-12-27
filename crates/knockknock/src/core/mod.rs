@@ -26,7 +26,7 @@ pub mod scan;
 pub mod settings;
 mod steps;
 #[cfg(test)]
-mod test_dir;
+pub(crate) mod test_dir;
 pub mod vault;
 
 pub use data_dir::{DataDir, DataDirError, LockError};

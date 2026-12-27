@@ -22,6 +22,7 @@ use super::{Dest, Refused};
 use crate::core::computer::{Browser, Computer, Profile, Running};
 use crate::core::pin::{NoPinConfirmed, Pin};
 use crate::core::scan::{ListedBin, ListedEntry};
+use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind};
 use crate::core::DataDir;
 
@@ -172,7 +173,7 @@ impl App_ {
 
 #[gpui_kit::test]
 async fn a_preset_is_created_only_by_create_and_is_selected(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Sources", Vec::new());
     let app = open(session, cx).await;
@@ -200,7 +201,7 @@ async fn a_preset_is_created_only_by_create_and_is_selected(cx: &mut TestAppCont
 
 #[gpui_kit::test]
 async fn rename_and_remove_touch_no_file(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let kept = file(dir.path(), "court.txt");
     let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Archive", Vec::new());
@@ -240,7 +241,7 @@ async fn rename_and_remove_touch_no_file(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn a_drop_goes_into_the_shown_preset_and_a_refusal_is_said(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let dropped = file(dir.path(), "court.txt");
     let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Sources", Vec::new());
@@ -279,7 +280,7 @@ async fn a_drop_goes_into_the_shown_preset_and_a_refusal_is_said(cx: &mut TestAp
 
 #[gpui_kit::test]
 async fn a_drop_without_presets_makes_one(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let paths = [file(dir.path(), "court.txt")];
     let app = open(session(dir.path(), empty_computer(dir.path())), cx).await;
 
@@ -291,7 +292,7 @@ async fn a_drop_without_presets_makes_one(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn the_answer_of_the_file_dialog_is_added(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let paths = vec![file(dir.path(), "one.txt"), file(dir.path(), "two.txt")];
     let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Sources", Vec::new());
@@ -318,7 +319,7 @@ async fn the_answer_of_the_file_dialog_is_added(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn an_item_in_two_shown_presets_counts_once(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let shared = path_item(&file(dir.path(), "court.txt"), PathKind::File);
     let other = path_item(&file(dir.path(), "other.txt"), PathKind::File);
     let session = session(dir.path(), empty_computer(dir.path()));
@@ -336,7 +337,7 @@ async fn an_item_in_two_shown_presets_counts_once(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn a_failed_save_keeps_the_change_and_can_be_repeated(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let paths = [file(dir.path(), "court.txt")];
     let data = dir.path().join("data");
     let session = Session::on(DataDir::new(&data), empty_computer(dir.path()));
@@ -368,7 +369,7 @@ async fn a_failed_save_keeps_the_change_and_can_be_repeated(cx: &mut TestAppCont
 
 #[gpui_kit::test]
 async fn presets_are_locked_during_a_run(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let paths = [file(dir.path(), "court.txt")];
     let session = session(dir.path(), empty_computer(dir.path()));
     preset(&session, "Sources", Vec::new());
@@ -436,7 +437,7 @@ fn lock(folder: &Path) -> Unlock {
 
 #[gpui_kit::test]
 async fn a_folder_that_cannot_be_read_never_looks_empty(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let folder = dir.path().join("court");
     file(&folder, "one.txt");
     let session = session(dir.path(), empty_computer(dir.path()));
@@ -490,7 +491,7 @@ fn made_up(dir: &Path) -> (Computer, PathBuf) {
 
 #[gpui_kit::test]
 async fn a_profile_and_the_trash_are_ticked_and_expanded(cx: &mut TestAppContext) {
-    let dir = tempfile::tempdir().unwrap();
+    let dir = temp_dir();
     let (computer, profile) = made_up(dir.path());
     let session = session(dir.path(), computer);
     preset(&session, "Sources", Vec::new());

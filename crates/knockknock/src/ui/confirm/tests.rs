@@ -15,6 +15,7 @@ use super::super::session::Session;
 use super::Stage;
 use crate::core::computer::Computer;
 use crate::core::pin::Pin;
+use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
 use crate::core::DataDir;
 
@@ -30,7 +31,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let dir = tempfile::tempdir().unwrap();
+        let dir = temp_dir();
         let chosen = [
             file(dir.path(), "files/a.txt"),
             file(dir.path(), "files/b.txt"),
@@ -305,7 +306,7 @@ async fn the_delete_button_stays_clear_at(screen: (f32, f32), cx: &mut TestAppCo
     let session = session(fixture.dir.path(), fixture.computer.clone());
     preset(&session, &"W".repeat(40), fixture.items());
     let app = open_sized(session, screen, cx).await;
-    app.wait(cx, |view| view.selection.files > 0);
+    app.wait(cx, |view| view.selection.files == 2);
 
     let main = bounds(&app, cx, "main-button");
     assert_eq!(main.size, size(px(300.), px(60.)));
