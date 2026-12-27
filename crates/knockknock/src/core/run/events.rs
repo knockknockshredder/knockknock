@@ -17,6 +17,7 @@ pub use knockknock_engine::shredder::root_execution::types::{
 };
 pub use knockknock_engine::shredder::types::{FileOutcome, RecoverableReason, WriteCheckOutcome};
 
+use super::Cleanup;
 use crate::core::review::{LeftOut, Retry};
 use crate::core::scan::{EntryName, FailureReason};
 
@@ -73,6 +74,9 @@ pub enum RunEvent {
     Item(RootResultDto),
     /// A Stop was accepted.
     Stopping,
+    /// The deletion is over and the free-space cleanup begins. An
+    /// administrator prompt may be waiting.
+    CleaningUp,
     /// The last event, sent exactly once after `Started`.
     Finished(Box<Finished>),
 }
@@ -80,13 +84,15 @@ pub enum RunEvent {
 #[derive(Debug)]
 pub struct Finished {
     pub end: End,
-    /// A Stop was accepted during the run.
+    /// A Stop was accepted while the run was deleting.
     pub stopped: bool,
     /// What the review held and the run did not take.
     pub left_out: Vec<LeftOut>,
     /// The entries of the Trash not known to be gone for good: not deleted, or
     /// perhaps recoverable. The Trash itself is one item of `end`.
     pub trash: Vec<TrashEntry>,
+    /// Apart from `end`: it never changes a deletion result.
+    pub cleanup: Cleanup,
     /// A new review of what is not known to be deleted.
     pub retry: Option<Retry>,
 }

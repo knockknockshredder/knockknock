@@ -13,10 +13,11 @@ use knockknock_engine::browser::paths::{browser_by_id, get_browser_base_paths};
 use knockknock_engine::browser::process::{close_browser, closed_check, CloseResult};
 use knockknock_engine::browser::types::BrowserShredRequest;
 use knockknock_engine::shredder::cancel::CancellationToken;
-use knockknock_engine::shredder::cleanup_run;
 use knockknock_engine::shredder::root_execution::types::TargetKind;
 
-use super::{add_up, blank, FileFailureDto, Halt, Phase, RootResultDto, RootStatus, RunEvent};
+use super::{
+    add_up, blank, FileFailureDto, Halt, Phase, Removed, RootResultDto, RootStatus, RunEvent,
+};
 use crate::core::review::{LeftOutReason, ProfileTarget, Run};
 use crate::core::scan::{check_root, EntryKind, FailureReason, PROFILE_PARTS};
 
@@ -55,7 +56,7 @@ impl Phase<'_> {
     /// Every profile of the run ends up in `items`, with an `Item` event, or in
     /// `run.left_out`. They are filled as it goes, so that a panic loses
     /// nothing that is known.
-    pub fn delete(&self, run: &mut Run, items: &mut Vec<RootResultDto>, run_ids: &mut Vec<String>) {
+    pub fn delete(&self, run: &mut Run, items: &mut Vec<RootResultDto>, removed: &mut Removed) {
         let mut asked = HashSet::new();
         for target in run.profiles.clone() {
             if self.halt(run, &target.holders).is_none()
@@ -64,7 +65,7 @@ impl Phase<'_> {
             {
                 self.close(run, &target.browser_id);
             }
-            let result = match self.profile(run, &target, run_ids) {
+            let result = match self.profile(run, &target, removed) {
                 Ok(result) => result,
                 Err(Halt::Stopped) => entry(&target, RootStatus::NotStarted),
                 Err(Halt::Removed) => {
@@ -96,7 +97,7 @@ impl Phase<'_> {
         &self,
         run: &Run,
         target: &ProfileTarget,
-        run_ids: &mut Vec<String>,
+        removed: &mut Removed,
     ) -> Result<RootResultDto, Halt> {
         let path = Path::new(&target.profile_path);
         let profiles = [path.to_path_buf()];
@@ -141,12 +142,7 @@ impl Phase<'_> {
             Ok(batch) => {
                 // Empty when nothing ran.
                 if !batch.run_id.is_empty() {
-                    // Without a cleanup record only the free-space offer is
-                    // lost.
-                    let _ = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-                        knockknock_engine::cleanup::store_run(cleanup_run(&batch));
-                    }));
-                    run_ids.push(batch.run_id);
+                    removed.add(&batch);
                 }
                 combined(target, batch.roots)
             }

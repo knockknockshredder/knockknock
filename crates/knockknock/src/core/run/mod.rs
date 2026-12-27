@@ -1,14 +1,17 @@
 //! The only way to start a deletion and to stop one.
 //!
 //! - `browsers`: the browser profiles of a run.
+//! - `cleanup`: the free-space cleanup at the end of a run.
 //! - `events`: what a run tells the interface.
 //! - `trash`: the Recycle Bin or Trash of a run.
 //!
 //! One run at a time. It takes its items from a frozen review and nowhere else,
 //! and asks for the PIN itself, whatever a view does. Files and folders go
-//! first, then the browser profiles, then the Trash.
+//! first, then the browser profiles, then the Trash, then, with consent, the
+//! free-space cleanup.
 
 mod browsers;
+mod cleanup;
 mod events;
 #[cfg(test)]
 mod tests;
@@ -28,11 +31,13 @@ use knockknock_engine::shredder::root_execution::types::{
     BatchRootResult, ExecuteRootsRequest, TargetKind,
 };
 use knockknock_engine::shredder::types::DeletionPolicy;
-use knockknock_engine::shredder::{cleanup_run, execute_roots_core, ProgressReporter};
+use knockknock_engine::shredder::{execute_roots_core, ProgressReporter};
 
+pub use cleanup::{Cleanup, CleanupStatus, CleanupStepDto, Consents};
 pub use events::*;
 
 use browsers::Browsers;
+use cleanup::{Clean, Removed};
 use trash::Trash;
 
 use super::pin::{CheckError, Pin, PinStore};
@@ -107,6 +112,7 @@ struct Shared {
     engine: Engine,
     browsers: Browsers,
     trash: Trash,
+    clean: Clean,
     /// What the one recovery of this app start did.
     recovery: Mutex<Option<Recovered>>,
     state: Mutex<State>,
@@ -137,7 +143,9 @@ impl Runner {
     pub fn new(dir: DataDir, presets: PresetStore, reviews: Reviews) -> Self {
         let engine = Box::new(execute_roots_core);
         let trash = Trash::system();
-        Self::with(dir, presets, reviews, engine, Browsers::system(), trash)
+        let browsers = Browsers::system();
+        let clean = cleanup::system();
+        Self::with(dir, presets, reviews, engine, browsers, trash, clean)
     }
 
     fn with(
@@ -147,6 +155,7 @@ impl Runner {
         engine: Engine,
         browsers: Browsers,
         trash: Trash,
+        clean: Clean,
     ) -> Self {
         Self(Arc::new(Shared {
             pins: PinStore::new(dir.clone()),
@@ -156,6 +165,7 @@ impl Runner {
             engine,
             browsers,
             trash,
+            clean,
             recovery: Mutex::default(),
             state: Mutex::default(),
         }))
@@ -164,12 +174,14 @@ impl Runner {
     /// Delete what the review holds and the presets selected now still hold.
     /// Returns when the run is over, so call it off the interface thread. An
     /// error means that no run began; otherwise `events` got `Started` and, last,
-    /// `Finished`.
+    /// `Finished`. `consents` are those given in the confirmation of this
+    /// review.
     pub fn start(
         &self,
         review: ReviewId,
         selected: &[PresetId],
         pin: Option<Pin>,
+        consents: Consents,
         events: Sender<RunEvent>,
     ) -> Result<(), StartError> {
         let shared = &*self.0;
@@ -185,7 +197,7 @@ impl Runner {
         self.finish_recovery(&journal)?;
         // Last before the first deletion, so that it sees the latest presets.
         let run = shared.reviews.take(review, selected)?;
-        self.execute(&slot, run, &journal, events);
+        self.execute(&slot, run, consents, &journal, events);
         Ok(())
     }
 
@@ -269,13 +281,14 @@ impl Runner {
         &self,
         slot: &Slot<'_>,
         mut run: Run,
+        consents: Consents,
         journal: &JournalStore,
         events: Sender<RunEvent>,
     ) {
         self.announce(&run, &events);
         let reporter: Arc<dyn ProgressReporter> = Arc::new(Reporter::new(events.clone()));
         let mut items = Vec::new();
-        let mut run_ids = Vec::new();
+        let mut removed = Removed::default();
         let mut unknown = Vec::new();
         if !run.roots.roots.is_empty() {
             let request = run.roots.clone();
@@ -289,7 +302,7 @@ impl Runner {
                     journal,
                 )
             })) {
-                Ok(batch) => report(batch, &events, &mut items, &mut run_ids),
+                Ok(batch) => report(batch, &events, &mut items, &mut removed),
                 Err(_) => unknown = broke(&run),
             }
         }
@@ -305,7 +318,7 @@ impl Runner {
         };
         if unknown.is_empty() {
             let done = catch_unwind(AssertUnwindSafe(|| {
-                phase.delete(&mut run, &mut items, &mut run_ids)
+                phase.delete(&mut run, &mut items, &mut removed)
             }));
             if done.is_err() {
                 unknown = unreported(&run, &items);
@@ -320,7 +333,7 @@ impl Runner {
         }
         if unknown.is_empty() {
             let done = catch_unwind(AssertUnwindSafe(|| {
-                phase.delete_trash(&mut run, &mut items, &mut run_ids, &mut entries)
+                phase.delete_trash(&mut run, &mut items, &mut removed, &mut entries)
             }));
             if let (Err(_), Some(target)) = (done, &run.trash_target) {
                 unknown.push(UnknownItem {
@@ -334,8 +347,9 @@ impl Runner {
             let _ = events.send(RunEvent::Item(result.clone()));
             items.push(result);
         }
-        // Free-space cleanup (2j) and elevation (2j2) join here, each after a
-        // look at `slot.cancel`.
+        // A Stop from here on is one of the cleanup: the deletion is over.
+        // Elevation (2j2) joins before this, after its own look at `slot.cancel`.
+        let stopped = slot.cancel.is_cancelled();
 
         // Stable, so items of one status keep their order.
         items.sort_by_key(|item| Reverse(item.status));
@@ -346,6 +360,8 @@ impl Runner {
             .chain(unknown.iter().map(|item| item.target_id.as_str()))
             .collect();
         let retry = (!unfinished.is_empty()).then(|| run.retry(&unfinished));
+        let consented = consents.free_space_cleanup && run.free_space_offered;
+        let (run_ids, cleanup) = removed.trim(&self.0.clean, consented, &slot.cancel, &events);
         let end = if unknown.is_empty() {
             End::Reported { run_ids, items }
         } else {
@@ -361,9 +377,10 @@ impl Runner {
         state.active = None;
         let _ = events.send(RunEvent::Finished(Box::new(Finished {
             end,
-            stopped: slot.cancel.is_cancelled(),
+            stopped,
             left_out: run.left_out,
             trash: entries,
+            cleanup,
             retry,
         })));
     }
@@ -472,18 +489,14 @@ fn report(
     mut batch: BatchRootResult,
     events: &Sender<RunEvent>,
     items: &mut Vec<RootResultDto>,
-    run_ids: &mut Vec<String>,
+    removed: &mut Removed,
 ) {
-    // Without a cleanup record only the free-space offer is lost.
-    let _ = catch_unwind(AssertUnwindSafe(|| {
-        knockknock_engine::cleanup::store_run(cleanup_run(&batch));
-    }));
+    removed.add(&batch);
     // Stable, so items of one status keep their order.
     batch.roots.sort_by_key(|root| Reverse(root.status));
     for root in &batch.roots {
         let _ = events.send(RunEvent::Item(root.clone()));
     }
-    run_ids.push(batch.run_id);
     items.append(&mut batch.roots);
 }
 

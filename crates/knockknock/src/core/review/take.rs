@@ -71,6 +71,7 @@ pub(in crate::core) struct Run {
     /// deletion reports.
     pub trash_unfinished: Vec<BinSelection>,
     pub policy: DeletionPolicy,
+    pub free_space_offered: bool,
     pub protection: Protection,
     pub left_out: Vec<LeftOut>,
     /// The browsers the review said would be closed.
@@ -162,6 +163,7 @@ impl Reviews {
             trash_holders: Vec::new(),
             trash_unfinished: Vec::new(),
             policy: frozen.policy,
+            free_space_offered: frozen.free_space,
             protection: Protection {
                 locations: ProtectedLocations::detect()
                     .map_err(|error| TakeError::Protection(error.failure_reason()))?,

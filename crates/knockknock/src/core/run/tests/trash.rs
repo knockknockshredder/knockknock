@@ -3,12 +3,15 @@
 //! are stood in for, deleting what is found is the engine's.
 
 use std::ffi::OsString;
+use std::sync::atomic::Ordering;
 
 use knockknock_engine::shredder::root_execution::types::ExecuteRootRequest;
 use knockknock_engine::trash::item_key;
 
 use super::*;
 use crate::core::scan::{EntryName, ListedBin, ListedEntry, TrashReason};
+use crate::core::settings::SettingsStore;
+use crate::core::{DeletionMethod, WriteCheck};
 
 const DRIVE: &str = "C:";
 
@@ -22,9 +25,10 @@ pub(super) struct FakeTrash {
     delete_error: Option<TrashReason>,
     /// Called once, when the run lists the bin.
     on_list: Option<Box<dyn FnMut() + Send>>,
-    panic_on_delete: bool,
+    pub panic_on_delete: bool,
     /// The ids each deletion was asked for.
     asked: Vec<Vec<String>>,
+    policies: Vec<DeletionPolicy>,
 }
 
 impl FakeTrash {
@@ -97,6 +101,7 @@ pub(super) fn stand_in(trash: &Arc<Mutex<FakeTrash>>, hooks: &Arc<Hooks>) -> Tra
                     let ids = selection.iter().flat_map(|bin| bin.items.clone());
                     let ids = ids.collect();
                     trash.asked.push(ids);
+                    trash.policies.push(policy);
                     (trash.listed(), trash.delete_error, trash.panic_on_delete)
                 };
                 assert!(!panics, "a fault in the Trash");
@@ -475,4 +480,29 @@ fn a_key_leaves_out_only_the_change_time() {
     assert_eq!(item_key("home:12.99.5:6e"), "home:12:6e");
     assert_eq!(item_key("item::6e"), "item::6e");
     assert_ne!(item_key("home:12.99.5:6e"), item_key("home:13.99.5:6e"));
+}
+
+#[test]
+fn the_reviewed_method_and_write_check_reach_the_trash() {
+    let fixture = Fixture::new();
+    fixture.drives.magnetic.store(true, Ordering::Relaxed);
+    let mut settings = SettingsStore::load(fixture.dir.clone());
+    settings
+        .set_overwrite_method(DeletionMethod::LegacyThreePass)
+        .unwrap();
+    settings.set_write_check(WriteCheck::Full).unwrap();
+    filled(&fixture, &["one"]);
+    let review = fixture.review();
+    // Changed after the review: the run keeps what was reviewed.
+    settings
+        .set_overwrite_method(DeletionMethod::Automatic)
+        .unwrap();
+    settings.set_write_check(WriteCheck::Off).unwrap();
+
+    fixture.run(&review, None);
+
+    let policies = &fixture.trash.lock().unwrap().policies;
+    assert_eq!(policies.len(), 1);
+    assert_eq!(policies[0].method, DeletionMethod::LegacyThreePass);
+    assert_eq!(policies[0].write_check, WriteCheck::Full);
 }

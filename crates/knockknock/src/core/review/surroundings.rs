@@ -44,13 +44,25 @@ impl Surroundings {
     }
 }
 
+/// What a test says about the drives below its temporary folders.
+#[cfg(test)]
+#[derive(Default)]
+pub(in crate::core) struct Drives {
+    pub magnetic: std::sync::atomic::AtomicBool,
+    /// Whether a review offers free-space cleanup.
+    pub trim_offered: std::sync::atomic::AtomicBool,
+}
+
 #[cfg(test)]
 impl Surroundings {
     pub fn standing_in(
         listed: impl Fn() -> Vec<ListedBin> + Send + Sync + 'static,
         profiles: Vec<PathBuf>,
         open: impl Fn(&str) -> bool + Send + Sync + 'static,
+        drives: std::sync::Arc<Drives>,
     ) -> Self {
+        use std::sync::atomic::Ordering::Relaxed;
+        let offers = drives.clone();
         let listed = std::sync::Arc::new(listed);
         let again = listed.clone();
         Self {
@@ -61,7 +73,7 @@ impl Surroundings {
             }),
             listed: Box::new(move || Ok(again())),
             profiles: Box::new(move |_| profiles.clone()),
-            magnetic: Box::new(|_| false),
+            magnetic: Box::new(move |_| drives.magnetic.load(Relaxed)),
             // The engine would list the real bins to find the entries, and the
             // real processes to find open browsers.
             review: Box::new(move |request, protection| {
@@ -71,6 +83,8 @@ impl Surroundings {
                     ..request.clone()
                 };
                 let mut review = review_deletion(&without, protection);
+                // Not what the drive of the temporary folder can do.
+                review.cleanup.free_space = offers.trim_offered.load(Relaxed);
                 review.browsers_to_close = request
                     .browsers
                     .iter()

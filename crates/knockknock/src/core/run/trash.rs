@@ -7,11 +7,9 @@
 
 use std::cmp::Reverse;
 use std::collections::{HashMap, HashSet};
-use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::Arc;
 
 use knockknock_engine::shredder::cancel::CancellationToken;
-use knockknock_engine::shredder::cleanup_run;
 use knockknock_engine::shredder::journal::JournalStore;
 use knockknock_engine::shredder::root_execution::types::{BatchRootResult, TargetKind};
 use knockknock_engine::shredder::types::DeletionPolicy;
@@ -19,7 +17,8 @@ use knockknock_engine::shredder::ProgressReporter;
 use knockknock_engine::trash::{delete, list, BinSelection};
 
 use super::{
-    add_up, blank, FileFailureDto, Halt, Phase, RootResultDto, RootStatus, RunEvent, TrashEntry,
+    add_up, blank, FileFailureDto, Halt, Phase, Removed, RootResultDto, RootStatus, RunEvent,
+    TrashEntry,
 };
 use crate::core::review::{LeftOutReason, Run};
 use crate::core::scan::{trash_failure, EntryName, ListedBin, Protection, TrashReason};
@@ -69,13 +68,13 @@ impl Phase<'_> {
         &self,
         run: &mut Run,
         items: &mut Vec<RootResultDto>,
-        run_ids: &mut Vec<String>,
+        removed: &mut Removed,
         entries: &mut Vec<TrashEntry>,
     ) {
         let Some(target_id) = run.trash_target.clone() else {
             return;
         };
-        let result = match self.emptied(run, &target_id, run_ids, entries) {
+        let result = match self.emptied(run, &target_id, removed, entries) {
             Ok(result) => result,
             Err(Halt::Stopped) => item(&target_id, RootStatus::NotStarted),
             Err(Halt::Removed) => {
@@ -92,7 +91,7 @@ impl Phase<'_> {
         &self,
         run: &mut Run,
         target_id: &str,
-        run_ids: &mut Vec<String>,
+        removed: &mut Removed,
         entries: &mut Vec<TrashEntry>,
     ) -> Result<RootResultDto, Halt> {
         if let Some(halt) = self.halt(run, &run.trash_holders) {
@@ -121,11 +120,7 @@ impl Phase<'_> {
             Err(reason) => return Ok(unlisted(target_id, reason)),
         };
         if !batch.run_id.is_empty() {
-            // Without a cleanup record only the free-space offer is lost.
-            let _ = catch_unwind(AssertUnwindSafe(|| {
-                knockknock_engine::cleanup::store_run(cleanup_run(&batch));
-            }));
-            run_ids.push(batch.run_id);
+            removed.add(&batch);
         }
         run.trash_unfinished = unfinished(&batch.roots);
         let status = batch.roots.iter().map(|root| root.status).max();

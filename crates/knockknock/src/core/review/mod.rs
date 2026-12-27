@@ -24,6 +24,8 @@ use super::scan::{FailureReason, TrashBin, TrashReason};
 use super::vault::{Item, Mark, PresetId, PresetStore};
 use super::{DataDir, DeletionMethod, WriteCheck};
 
+#[cfg(test)]
+pub(in crate::core) use surroundings::Drives;
 use surroundings::Surroundings;
 pub use take::{LeftOut, LeftOutReason, Retry, TakeError};
 pub(in crate::core) use take::{ProfileTarget, Run};
@@ -303,11 +305,12 @@ impl Reviews {
         listed: impl Fn() -> Vec<super::scan::ListedBin> + Send + Sync + 'static,
         profiles: Vec<std::path::PathBuf>,
         open: impl Fn(&str) -> bool + Send + Sync + 'static,
+        drives: Arc<Drives>,
     ) -> Self {
         Self::with(
             dir,
             presets,
-            Surroundings::standing_in(listed, profiles, open),
+            Surroundings::standing_in(listed, profiles, open, drives),
         )
     }
 
@@ -317,9 +320,9 @@ impl Reviews {
         let mut latest = self.0.latest();
         latest.asked += 1;
         latest.ready = None;
-        // Records of earlier runs can no longer be cleaned up once another
-        // confirmation begins.
-        knockknock_engine::cleanup::discard_runs();
+        // There are no cleanup records to drop here: a run holds its own and
+        // hands them over only to clean up, so that this cannot take them from
+        // a run in progress.
         Pending {
             shared: self.0.clone(),
             id: ReviewId(latest.asked),

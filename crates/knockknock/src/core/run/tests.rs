@@ -16,12 +16,13 @@ use knockknock_engine::shredder::{FileStep, ProgressReporter};
 use super::*;
 use crate::core::faults::{fail, Step as FaultStep};
 use crate::core::pin::{AfterWrong, NoPinConfirmed};
-use crate::core::review::{Review, Source};
+use crate::core::review::{Drives, Review, Source};
 use crate::core::scan::{Event, Places, Scanner};
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind};
 
 mod browsers;
+mod cleanup;
 mod stop;
 mod trash;
 
@@ -186,6 +187,8 @@ struct Fixture {
     hooks: Arc<Hooks>,
     browsers: Arc<Mutex<OpenBrowsers>>,
     trash: Arc<Mutex<trash::FakeTrash>>,
+    cleanup: Arc<Mutex<cleanup::FakeCleanup>>,
+    drives: Arc<Drives>,
     id: PresetId,
 }
 
@@ -220,12 +223,15 @@ impl Fixture {
         let open = browsers.clone();
         let trash = Arc::new(Mutex::new(trash::FakeTrash::below(&root)));
         let listed = trash.clone();
+        let drives = Arc::new(Drives::default());
+        let cleanup = Arc::default();
         let reviews = Reviews::standing_in(
             dir.clone(),
             presets.clone(),
             move || listed.lock().unwrap().listed(),
             profiles,
             move |browser| open.lock().unwrap().open.contains(browser),
+            drives.clone(),
         );
         let hooks = Arc::new(Hooks::default());
         let runner = Runner::with(
@@ -235,6 +241,7 @@ impl Fixture {
             tapped(&hooks),
             stand_ins(&browsers, root.clone()),
             trash::stand_in(&trash, &hooks),
+            cleanup::stand_in(&cleanup),
         );
         let (id, _) = presets.create("list").unwrap();
         fs::write(root.join("neighbour.txt"), b"not selected").unwrap();
@@ -248,6 +255,8 @@ impl Fixture {
             hooks,
             browsers,
             trash,
+            cleanup,
+            drives,
             id,
         }
     }
@@ -283,9 +292,20 @@ impl Fixture {
         review: &Review,
         pin: Option<Pin>,
     ) -> (Result<(), StartError>, Receiver<RunEvent>) {
+        self.start_with(review, pin, Consents::default())
+    }
+
+    fn start_with(
+        &self,
+        review: &Review,
+        pin: Option<Pin>,
+        consents: Consents,
+    ) -> (Result<(), StartError>, Receiver<RunEvent>) {
         let (events, received) = channel();
         let selected = [self.id.clone()];
-        let result = self.runner.start(review.id(), &selected, pin, events);
+        let result = self
+            .runner
+            .start(review.id(), &selected, pin, consents, events);
         (result, received)
     }
 
@@ -565,7 +585,7 @@ fn a_receiver_that_is_gone_does_not_stop_the_run() {
     let review = fixture.review();
     fixture
         .runner
-        .start(review.id(), &selected, None, events)
+        .start(review.id(), &selected, None, Consents::default(), events)
         .unwrap();
     assert!(!file.exists());
 }
@@ -635,7 +655,7 @@ fn a_run_first_finishes_what_an_earlier_one_left() {
     let (events, _received) = channel();
     let selected = [fixture.id.clone()];
     restarted
-        .start(review.id(), &selected, None, events)
+        .start(review.id(), &selected, None, Consents::default(), events)
         .unwrap();
 
     assert_eq!(fs::read_dir(folder).unwrap().count(), 0);

@@ -2,8 +2,11 @@
 //! browser is open is made up; collecting, checking and deleting are real.
 
 use std::collections::BTreeMap;
+use std::sync::atomic::Ordering;
 
 use super::*;
+use crate::core::settings::SettingsStore;
+use crate::core::{DeletionMethod, WriteCheck};
 
 const PARTS: [&str; 3] = ["Cache/data", "Cookies", "History"];
 const KEPT: [&str; 3] = ["Bookmarks", "Extensions/extension", "Local Storage/leveldb"];
@@ -595,4 +598,57 @@ fn a_panic_among_the_files_leaves_the_profiles_not_started() {
     assert_eq!(unknown[0].path, file.to_str().unwrap());
     assert_not_started(finished, &path, &before);
     assert!(fixture.browsers().asked_to_close.is_empty());
+}
+
+#[test]
+fn the_reviewed_write_check_reaches_a_profile() {
+    let fixture = Fixture::new();
+    let mut settings = SettingsStore::load(fixture.dir.clone());
+    settings.set_write_check(WriteCheck::Full).unwrap();
+    chrome(&fixture);
+    let review = fixture.review();
+    // Changed after the review: the run keeps what was reviewed.
+    settings.set_write_check(WriteCheck::Off).unwrap();
+
+    let events = fixture.run(&review, None);
+
+    let checks: Vec<bool> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunEvent::Step {
+                step: Step::Checking { sample, .. },
+                ..
+            } => Some(*sample),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(checks, [false; PARTS.len()]);
+}
+
+/// Three passes exist only on a magnetic disk. Elsewhere the engine refuses
+/// them, which shows as well that the method arrived.
+#[test]
+fn the_reviewed_method_reaches_a_profile() {
+    let fixture = Fixture::new();
+    fixture.drives.magnetic.store(true, Ordering::Relaxed);
+    let mut settings = SettingsStore::load(fixture.dir.clone());
+    settings
+        .set_overwrite_method(DeletionMethod::LegacyThreePass)
+        .unwrap();
+    let path = chrome(&fixture);
+    // Large enough for the engine to report progress, which names the passes.
+    fs::write(path.join("History"), vec![7; 2 * 1024 * 1024]).unwrap();
+    let review = fixture.review();
+    settings
+        .set_overwrite_method(DeletionMethod::Automatic)
+        .unwrap();
+
+    let events = fixture.run(&review, None);
+
+    let three_passes = events
+        .iter()
+        .any(|event| matches!(event, RunEvent::Progress { passes: 3, .. }));
+    let refused =
+        reasons(result_of(finished(&events), &path)).contains(&FailureReason::UnsupportedMethod);
+    assert!(three_passes || refused, "{events:?}");
 }
