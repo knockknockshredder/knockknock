@@ -1,7 +1,8 @@
 use super::*;
+use crate::core::test_dir::temp_dir;
 
 fn folder() -> (tempfile::TempDir, DataDir) {
-    let temp = tempfile::tempdir().expect("temporary directory");
+    let temp = temp_dir();
     let dir = DataDir::new(temp.path());
     (temp, dir)
 }

@@ -2,6 +2,7 @@ use std::path::PathBuf;
 
 use super::*;
 use crate::core::faults::{fail, Step};
+use crate::core::test_dir::temp_dir;
 
 mod attempts;
 
@@ -19,7 +20,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().expect("temporary directory");
+        let temp = temp_dir();
         let store = PinStore::new(DataDir::new(temp.path()));
         Self { temp, store }
     }

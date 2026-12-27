@@ -10,6 +10,7 @@ use crate::core::faults::{crash_at, fail, fail_all, Step};
 use crate::core::pin::{
     Authorized, CheckError, ForgotPinConfirmed, NoPinConfirmed, Pin, PinStore, Protection, ResetBy,
 };
+use crate::core::test_dir::temp_dir;
 use crate::core::DataDir;
 
 mod change;
@@ -53,9 +54,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        Self {
-            temp: tempfile::tempdir().unwrap(),
-        }
+        Self { temp: temp_dir() }
     }
 
     fn dir(&self) -> DataDir {
@@ -145,7 +144,7 @@ impl Fixture {
     /// A second name for a file's content, to see what happens to it after the
     /// file's own name has moved on.
     fn witness(&self, name: &str) -> Witness {
-        let outside = tempfile::tempdir().unwrap();
+        let outside = temp_dir();
         let path = outside.path().join("witness");
         fs::hard_link(self.path(name), &path).unwrap();
         Witness {

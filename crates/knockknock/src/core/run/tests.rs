@@ -16,6 +16,7 @@ use crate::core::faults::{fail, Step as FaultStep};
 use crate::core::pin::{AfterWrong, NoPinConfirmed};
 use crate::core::review::{Review, Source};
 use crate::core::scan::TrashBin;
+use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind};
 
 mod stop;
@@ -133,7 +134,7 @@ impl Fixture {
     }
 
     fn with(bins: Vec<TrashBin>, profiles: Vec<&str>, protect: Option<Pin>) -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = temp_dir();
         // Deletion refuses links above an item; macOS keeps temporary files
         // behind one.
         #[cfg(unix)]

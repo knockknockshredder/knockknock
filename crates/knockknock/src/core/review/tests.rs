@@ -11,6 +11,7 @@ use super::*;
 use crate::core::pin::NoPinConfirmed;
 use crate::core::scan::TrashReport;
 use crate::core::settings::{ProtectionOffConfirmed, SettingsStore};
+use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
 
 mod freeze;
@@ -48,7 +49,7 @@ struct Fixture {
 
 impl Fixture {
     fn new() -> Self {
-        let temp = tempfile::tempdir().unwrap();
+        let temp = temp_dir();
         // Deletion refuses links above an item; macOS keeps temporary files
         // behind one.
         #[cfg(unix)]

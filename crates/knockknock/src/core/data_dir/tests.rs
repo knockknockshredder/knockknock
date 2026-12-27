@@ -2,6 +2,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::core::test_dir::temp_dir;
 
 /// The folder the stand-in process locks.
 const LOCK_FOLDER: &str = "KNOCKKNOCK_TEST_LOCK_FOLDER";
@@ -9,7 +10,7 @@ const HOLDING: &str = "holding";
 
 #[test]
 fn a_second_copy_is_refused_until_the_first_closes() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = temp_dir();
     let first = DataDir::new(temp.path());
     first.lock().unwrap();
 
@@ -22,7 +23,7 @@ fn a_second_copy_is_refused_until_the_first_closes() {
 
 #[test]
 fn clones_share_one_lock_and_keep_it() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = temp_dir();
     let first = DataDir::new(temp.path());
     let clone = first.clone();
     first.lock().unwrap();
@@ -38,7 +39,7 @@ fn clones_share_one_lock_and_keep_it() {
 
 #[test]
 fn a_folder_that_cannot_be_locked_is_refused() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = temp_dir();
     let file = temp.path().join("not-a-folder");
     std::fs::write(&file, b"").unwrap();
 
@@ -62,7 +63,7 @@ fn lock_holder() {
 
 #[test]
 fn a_killed_copy_leaves_the_folder_free() {
-    let temp = tempfile::tempdir().unwrap();
+    let temp = temp_dir();
     let mut holder = Command::new(std::env::current_exe().unwrap())
         .args(["core::data_dir::tests::lock_holder", "--exact", "--ignored"])
         .env(LOCK_FOLDER, temp.path())

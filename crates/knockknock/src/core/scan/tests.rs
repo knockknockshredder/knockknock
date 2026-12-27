@@ -7,6 +7,7 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use super::*;
+use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
 
 struct Temp {
@@ -15,14 +16,8 @@ struct Temp {
 }
 
 fn temp() -> Temp {
-    let dir = tempfile::tempdir().unwrap();
-    // Deletion refuses a link above an item, and the macOS temporary folder is
-    // reached through one.
-    let root = if cfg!(unix) {
-        fs::canonicalize(dir.path()).unwrap()
-    } else {
-        dir.path().to_path_buf()
-    };
+    let dir = temp_dir();
+    let root = dir.path().to_path_buf();
     Temp { _dir: dir, root }
 }
 
