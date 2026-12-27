@@ -355,6 +355,45 @@ fn a_profile_is_counted_only_when_detection_finds_it() {
 }
 
 #[test]
+fn a_profile_counts_only_what_deleting_it_takes() {
+    let temp = temp();
+    let profile = temp.root.join("Default");
+    for (name, size) in [
+        ("Cookies", 6),
+        ("Network/Cookies", 1),
+        ("History", 7),
+        ("Login Data", 2),
+        ("Cache/data", 3),
+        ("Code Cache/js/data", 4),
+        // Not among the chosen parts.
+        ("Extensions/extension", 100),
+        ("Bookmarks", 100),
+        ("Local Storage/leveldb", 100),
+    ] {
+        write(&profile.join(name), size);
+    }
+    let found = profile.clone();
+    let places = Places {
+        profiles: Box::new(move |_| vec![found.clone()]),
+        ..places()
+    };
+
+    let scan = scan_one(&profile_item(&profile), &places);
+
+    assert_eq!(scan.state, State::Found);
+    assert_eq!(scan.tally, tally(6, 23));
+    // The entries of the folder are not what would be deleted.
+    assert!(matches!(scan.detail, Detail::None));
+}
+
+fn profile_item(path: &Path) -> Item {
+    Item::BrowserProfile {
+        browser_id: "chrome".to_string(),
+        profile_path: path.to_str().unwrap().to_string(),
+    }
+}
+
+#[test]
 fn the_trash_is_counted_by_drive_and_an_unreadable_bin_is_said() {
     let bin = |drive: &str, error, items: &[&str], bytes| TrashBin {
         drive: drive.to_string(),
@@ -617,4 +656,29 @@ fn case_is_ignored_on_windows_only() {
     };
 
     assert_eq!(shares(&[&items])[0], expected);
+}
+
+#[test]
+fn a_profile_neither_takes_what_is_inside_it_nor_stands_for_its_folder() {
+    let path = std::env::temp_dir().join("Default");
+    let presets: [&[Item]; 1] = [&[
+        profile_item(&path),
+        file(&path.join("History")),
+        folder(&path),
+        profile_item(&path),
+    ]];
+
+    assert_eq!(
+        shares(&presets),
+        [vec![
+            Share::Counts,
+            Share::Inside(at(0, 2)),
+            Share::Counts,
+            Share::SameAs(at(0, 0)),
+        ]]
+    );
+    assert_eq!(
+        shares(&[&[profile_item(&path), file(&path.join("History"))]]),
+        [vec![Share::Counts, Share::Counts]]
+    );
 }

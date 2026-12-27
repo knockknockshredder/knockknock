@@ -5,6 +5,7 @@ use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
+use knockknock_engine::browser::cleanup::profile_files;
 use knockknock_engine::shredder::cancel::CancellationToken;
 use knockknock_engine::shredder::policy::check_target;
 use knockknock_engine::shredder::validation::is_network_drive;
@@ -12,7 +13,7 @@ use knockknock_engine::shredder::validation::is_network_drive;
 use super::walk::{entry_kind, walk};
 use super::{
     exact, io_reason, Detail, EntryKind, FailureReason, ItemScan, Kind, Places, Protection, State,
-    Tally, TrashReason,
+    Tally, TrashReason, PROFILE_PARTS,
 };
 use crate::core::vault::{Item, PathKind};
 
@@ -135,7 +136,7 @@ pub(super) fn scan(
                 return Some(ItemScan::new(kind, State::Missing));
             }
             match check_root(path, &places.protection) {
-                Ok((_, EntryKind::Folder)) => scan_folder(path, kind, places, cancel, progress),
+                Ok((_, EntryKind::Folder)) => Some(scan_profile(path)),
                 Ok(_) => Some(ItemScan::new(
                     kind,
                     State::Refused(FailureReason::KindMismatch),
@@ -203,6 +204,25 @@ fn scan_folder(
     let mut result = counted(tally);
     result.detail = Detail::Folders(Arc::new(folders));
     Some(result)
+}
+
+/// Only what deletion takes of a profile, listed by the engine itself. It is
+/// not listed one level at a time: the other entries of the folder stay.
+fn scan_profile(path: &Path) -> ItemScan {
+    let kind = Kind::BrowserProfile;
+    // Deletion takes none of a profile whose parts cannot all be listed.
+    let Ok(files) = profile_files(path, &PROFILE_PARTS) else {
+        return ItemScan::new(kind, State::Refused(FailureReason::Io));
+    };
+    let mut result = ItemScan::new(kind, State::Found);
+    for file in files {
+        // One that is gone meanwhile has nothing to delete.
+        if let Ok(metadata) = std::fs::symlink_metadata(exact(&file)) {
+            result.tally.files += 1;
+            result.tally.bytes = result.tally.bytes.saturating_add(metadata.len());
+        }
+    }
+    result
 }
 
 fn scan_trash(places: &Places) -> ItemScan {

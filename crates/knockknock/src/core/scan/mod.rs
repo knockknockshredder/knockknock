@@ -17,6 +17,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use knockknock_engine::browser::paths::{browser_by_id, find_browser_profiles};
+use knockknock_engine::browser::types::BrowserDataType;
 use knockknock_engine::shredder::cancel::CancellationToken;
 use knockknock_engine::shredder::policy::ProtectedLocations;
 
@@ -70,6 +71,15 @@ impl Places {
     }
 }
 
+/// What is deleted of a browser profile: what 0.7.1 deletes of one, which
+/// offers no choice.
+pub(in crate::core) const PROFILE_PARTS: [BrowserDataType; 4] = [
+    BrowserDataType::Cache,
+    BrowserDataType::Cookies,
+    BrowserDataType::History,
+    BrowserDataType::Passwords,
+];
+
 /// The profiles `detect_browsers` lists, without its size estimate.
 pub(in crate::core) fn detected_profiles(browser_id: &str) -> Vec<PathBuf> {
     let Some(browser) = browser_by_id(browser_id) else {
@@ -90,7 +100,8 @@ pub enum Kind {
     Trash,
 }
 
-/// What would be deleted. Folders themselves are not counted.
+/// What would be deleted. Folders themselves are not counted. Of a browser
+/// profile, only the files of the parts that are deleted.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Tally {
     /// For the Trash, its entries: a deleted folder is one.

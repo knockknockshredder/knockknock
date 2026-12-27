@@ -21,13 +21,16 @@ pub enum Share {
     Counts,
     /// The same thing is counted at this place.
     SameAs(Place),
-    /// Counted as part of the folder or profile at this place.
+    /// Counted as part of the folder at this place.
     Inside(Place),
 }
 
 #[derive(PartialEq, Eq, Hash)]
 enum Key {
     Path(Vec<OsString>),
+    /// Only some of a profile is deleted, so it is not the same thing as its
+    /// folder.
+    Profile(Vec<OsString>),
     Trash,
 }
 
@@ -35,7 +38,7 @@ fn key(item: &Item) -> Key {
     match item {
         Item::Path { path, .. } => Key::Path(folded_path_key(Path::new(path))),
         Item::BrowserProfile { profile_path, .. } => {
-            Key::Path(folded_path_key(Path::new(profile_path)))
+            Key::Profile(folded_path_key(Path::new(profile_path)))
         }
         Item::RecycleBin => Key::Trash,
     }
@@ -47,11 +50,12 @@ fn holds_others(item: &Item) -> bool {
         Item::Path {
             kind: PathKind::Directory | PathKind::UnknownLegacy,
             ..
-        } | Item::BrowserProfile { .. }
+        }
     )
 }
 
 /// For each item of each preset, given in preset order, whether it counts.
+/// A file chosen inside a profile counts on its own, as in the review.
 ///
 /// Of several places naming one thing, the first counts: the earliest preset,
 /// and in it the earliest item. An item inside a counted folder is part of the
@@ -91,7 +95,7 @@ pub fn overlap(presets: &[&[Item]], usable: impl Fn(Place) -> bool) -> Vec<Vec<S
         .collect();
     for (place, _, key, _) in &entries {
         let outer = match key {
-            Key::Path(parts) => {
+            Key::Path(parts) | Key::Profile(parts) => {
                 (1..parts.len()).find_map(|length| folders.get(&parts[..length]).copied())
             }
             Key::Trash => None,
