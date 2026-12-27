@@ -9,9 +9,9 @@ use gpui_kit::{
 };
 
 use super::format;
+use super::model::Outcome;
 use super::shimmer::{self, Light};
 use super::theme;
-use crate::fake::Outcome;
 
 /// What the map needs to know about one item.
 #[derive(Clone, Copy, Debug)]
@@ -72,11 +72,15 @@ pub fn layout(
     labels: bool,
 ) -> Layout {
     let label_height = if labels { LABEL_HEIGHT } else { 0. };
-    let parts: Vec<&Range<usize>> = parts.iter().filter(|part| !part.is_empty()).collect();
-    let totals: Vec<u64> = parts
+    // A part with no files yet, or none at all, gets no panel.
+    let (parts, totals): (Vec<&Range<usize>>, Vec<u64>) = parts
         .iter()
-        .map(|part| squares[(*part).clone()].iter().map(|s| s.files).sum())
-        .collect();
+        .map(|part| {
+            let files: u64 = squares[part.clone()].iter().map(|s| s.files).sum();
+            (part, files)
+        })
+        .filter(|(_, files)| *files > 0)
+        .unzip();
     let panel_count = parts.len().max(1) as f32;
     let cells_width = (width - (panel_count - 1.) * GAP - panel_count * PADDING * 2.).max(1.);
     let cells_height = (height - label_height - PADDING * 2.).max(MIN_CELL);

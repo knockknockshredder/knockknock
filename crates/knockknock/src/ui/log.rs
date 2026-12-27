@@ -2,6 +2,7 @@
 //! File lines are computed from their number, so a long run costs no memory.
 
 use std::ops::Range;
+use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
 use std::time::Instant;
 
 use gpui_kit::component::scroll::Scrollbar;
@@ -12,8 +13,8 @@ use gpui_kit::{
 
 use super::app::{Mode, Shredder};
 use super::format;
+use super::model::{Kind, Outcome};
 use super::theme;
-use crate::fake::Outcome;
 
 /// What a run did, in words. File lines sit between `run_at` and the rest.
 pub struct Log {
@@ -75,6 +76,7 @@ impl Log {
     }
 
     /// File lines of the run that starts now go after the events so far.
+    #[cfg_attr(not(feature = "driver"), allow(dead_code))]
     pub fn start_run(&mut self) {
         self.run_at = self.events.len();
     }
@@ -119,11 +121,20 @@ impl Shredder {
     fn file_line(&self, n: u64, now: bool, short: bool) -> Line {
         let selection = &self.selection;
         let i = selection.item_of_file(n);
-        let item = selection.item(&self.presets, i);
-        let mut name = item.path_of(n - selection.files_before(i));
+        let item = selection.entry(i);
+        let mut name = item.path();
+        if item.kind != Kind::File {
+            // Which file of the item: a run will name it.
+            let k = n - selection.files_before(i) + 1;
+            name = format!("{name}{MAIN_SEPARATOR}{k}");
+        }
         if short {
-            let parts: Vec<&str> = name.rsplit('\\').take(2).collect();
-            name = parts.into_iter().rev().collect::<Vec<_>>().join("\\");
+            let parts: Vec<&str> = name.rsplit(MAIN_SEPARATOR).take(2).collect();
+            name = parts
+                .into_iter()
+                .rev()
+                .collect::<Vec<_>>()
+                .join(MAIN_SEPARATOR_STR);
         }
         let number = format::count(n + 1).into();
         if now {

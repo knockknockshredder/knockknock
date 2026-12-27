@@ -8,16 +8,22 @@ mod commands;
 mod filter_bar;
 mod footer;
 mod format;
+mod gate;
 mod head;
 mod list;
 mod log;
 mod map;
 mod map_view;
+mod model;
 mod run;
+pub mod session;
 mod shimmer;
 mod sidebar;
 pub mod theme;
 mod title_bar;
+mod work;
 
 #[cfg(feature = "driver")]
 pub mod self_check;
+#[cfg(feature = "driver")]
+mod sim_run;

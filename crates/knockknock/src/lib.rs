@@ -1,18 +1,51 @@
 mod assets;
 pub mod core;
-mod fake;
+#[cfg(feature = "driver")]
+mod demo;
 mod system;
 mod ui;
 
+use crate::core::DataDir;
+use crate::ui::session::{Failure, Session};
 use gpui_kit::component::TitleBar;
 use gpui_kit::{px, size, App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions};
 
 /// The identifier of the 0.7 app, kept so the system treats both as one app.
 const APP_ID: &str = "org.knockknockapp.shredder";
 
+fn portable_start() -> Result<Session, Failure> {
+    DataDir::portable().map(Session::new).map_err(Failure::from)
+}
+
+/// With `--demo <folder>` the app uses that folder instead of its own, and a
+/// self-check only runs that way, so that it never reads the user's data.
+#[cfg(feature = "driver")]
+fn driver_start() -> (Result<Session, Failure>, Option<ui::self_check::Request>) {
+    let demo = demo::folder(std::env::args_os().skip(1));
+    let checking = std::env::args_os().any(|arg| arg == "--self-check");
+    let Some(folder) = demo else {
+        if checking {
+            eprintln!("--self-check needs --demo <folder>");
+            std::process::exit(2);
+        }
+        return (portable_start(), None);
+    };
+    let demo = demo::Demo::prepare(&folder).unwrap_or_else(|error| {
+        eprintln!("demo: {error}");
+        std::process::exit(1);
+    });
+    // Parsed after the demo files are made, so that they are not timed.
+    let check = ui::self_check::Request::from_args(std::env::args_os().skip(1), demo.large);
+    (Ok(demo.session), check)
+}
+
 pub fn run() {
+    // The data folder comes before the window: a second copy gets none, and with
+    // it nothing it could save or delete with.
     #[cfg(feature = "driver")]
-    let self_check = ui::self_check::Request::from_args(std::env::args_os().skip(1));
+    let (start, self_check) = driver_start();
+    #[cfg(not(feature = "driver"))]
+    let start = portable_start();
 
     gpui_kit::application()
         .with_assets(assets::Assets)
@@ -37,7 +70,7 @@ pub fn run() {
                 titlebar.title = Some("KnockKnock".into());
             }
             let window = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ui::app::Shredder::new(window, cx))
+                cx.new(|cx| ui::app::Shredder::new(start, window, cx))
             });
 
             #[cfg(feature = "driver")]

@@ -48,12 +48,12 @@ impl Shredder {
             };
         }
         if let Some(i) = self.hovered {
-            let item = self.selection.item(&self.presets, i);
-            let size = item.bytes.map(|b| format!(", {}", format::size(b)));
+            let entry = self.selection.entry(i);
+            let size = entry.bytes.map(|b| format!(", {}", format::size(b)));
             return format!(
                 "{}, {}{}",
-                item.name,
-                format::files(item.files),
+                entry.name,
+                format::files(entry.files),
                 size.unwrap_or_default()
             );
         }
@@ -68,7 +68,7 @@ impl Shredder {
             self.selection
                 .parts
                 .iter()
-                .filter(|part| !part.items.is_empty())
+                .filter(|part| part.files > 0)
                 .map(|part| (self.preset_name(part.preset), part.files))
                 .collect()
         } else {
@@ -148,7 +148,7 @@ impl Shredder {
                             this.selection
                                 .parts
                                 .iter()
-                                .filter(|p| !p.items.is_empty())
+                                .filter(|p| p.files > 0)
                                 .position(|p| p.items.contains(&i))
                         });
                         if (item, panel) != (this.hovered, this.hovered_panel) {

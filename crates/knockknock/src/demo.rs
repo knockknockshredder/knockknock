@@ -1,0 +1,215 @@
+//! `--demo <folder>`: the app uses that folder as its data folder and fills it
+//! with files and presets of its own, so that checks and screenshots never read
+//! the user's browsers, Trash or files. Only built with the `driver` feature.
+//!
+//! It has no browser profile and no Trash: the core would look for those on the
+//! computer itself.
+
+use std::ffi::OsString;
+use std::fs::{self, File};
+use std::io::{self, Write as _};
+use std::path::{Path, PathBuf};
+
+use crate::core::pin::{NoPinConfirmed, Protection};
+use crate::core::vault::{Item, Mode, PathKind, PresetStore};
+use crate::core::DataDir;
+use crate::ui::session::{self, Gate, Session};
+
+/// Rows of the preset the frame times are measured with, as before.
+const LARGE: u64 = 100_000;
+/// Made when the files are complete.
+const DONE: &str = "files.done";
+
+pub fn folder(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
+    args.find(|arg| arg == "--demo")?;
+    args.next().map(PathBuf::from)
+}
+
+pub struct Demo {
+    pub session: Session,
+    /// The items of the large preset. No files stand behind them: the
+    /// self-check gives their counts itself.
+    pub large: Vec<Item>,
+}
+
+impl Demo {
+    pub fn prepare(folder: &Path) -> Result<Self, String> {
+        let io = |error: io::Error| error.to_string();
+        fs::create_dir_all(folder).map_err(io)?;
+        // Deletion refuses links above an item, and macOS has some.
+        let folder = if cfg!(unix) {
+            fs::canonicalize(folder).map_err(io)?
+        } else {
+            std::path::absolute(folder).map_err(io)?
+        };
+        let files = folder.join("files");
+        if !folder.join(DONE).exists() {
+            generate(&files).map_err(io)?;
+            fs::write(folder.join(DONE), "").map_err(io)?;
+        }
+        lock_folder(&files.join("Documents").join("Drafts").join("sealed")).map_err(io)?;
+
+        let session = Session::new(DataDir::new(&folder));
+        open(&session)?;
+        if session.presets.mode() == Mode::MemoryOnly {
+            fill(&session.presets, &files).map_err(|error| error.to_string())?;
+        }
+        let large = (0..LARGE)
+            .map(|i| {
+                let path = files.join("Large").join(format!("file-{i:06}.txt"));
+                item(&path, PathKind::File)
+            })
+            .collect();
+        Ok(Self { session, large })
+    }
+}
+
+/// Opens the folder without a PIN, choosing that the first time. A folder with
+/// a PIN is left alone and shows the PIN screen.
+fn open(session: &Session) -> Result<(), String> {
+    match session.pins.protection() {
+        Ok(Protection::NeverChosen) => session
+            .presets
+            .start_without_pin(NoPinConfirmed)
+            .map_err(|error| error.to_string()),
+        Ok(_) => match session::gate(&session.pins, &session.presets) {
+            Gate::Failed(failure) => Err(failure.text().to_owned()),
+            _ => Ok(()),
+        },
+        Err(error) => Err(error.to_string()),
+    }
+}
+
+fn item(path: &Path, kind: PathKind) -> Item {
+    Item::Path {
+        path: path.to_string_lossy().into_owned(),
+        kind,
+    }
+}
+
+fn write(path: &Path, bytes: u64) -> io::Result<()> {
+    let mut file = File::create(path)?;
+    io::copy(&mut io::Read::take(io::repeat(b'0'), bytes), &mut file)?;
+    file.flush()
+}
+
+/// Folders of the design's presets: name, extension, number of files.
+const FOLDERS: [(&str, &str, u64); 7] = [
+    ("Documents/Interviews", "m4a", 120),
+    ("Documents/Court documents", "pdf", 70),
+    ("Documents/Mail archive", "eml", 60),
+    ("Documents/Drafts", "docx", 24),
+    ("Documents/Chat export", "html", 80),
+    ("Pictures/Photos", "jpg", 90),
+    ("Downloads/Forms", "pdf", 30),
+];
+
+const NAMES: [&str; 8] = [
+    "meeting",
+    "contact",
+    "transcript",
+    "invoice",
+    "route",
+    "statement",
+    "notes",
+    "letter",
+];
+const EXTENSIONS: [&str; 5] = ["docx", "xlsx", "txt", "pdf", "jpg"];
+const LOOSE_DIRS: [&str; 3] = ["Desktop", "Downloads", "Documents"];
+const LOOSE: u64 = 200;
+
+fn loose(files: &Path, i: u64) -> PathBuf {
+    let name = NAMES[(i % 8) as usize];
+    let extension = EXTENSIONS[((i / 3) % 5) as usize];
+    files
+        .join(LOOSE_DIRS[(i % 3) as usize])
+        .join(format!("{name}-{}.{extension}", 100 + i))
+}
+
+/// Some hundred files of a few KB each.
+fn generate(files: &Path) -> io::Result<()> {
+    for (folder, extension, count) in FOLDERS {
+        let folder = files.join(folder);
+        fs::create_dir_all(&folder)?;
+        for i in 0..count {
+            write(
+                &folder.join(format!("{i:04}.{extension}")),
+                2_000 + (i * 977) % 30_000,
+            )?;
+        }
+    }
+    let sealed = files.join("Documents/Drafts/sealed");
+    fs::create_dir_all(&sealed)?;
+    write(&sealed.join("sealed.txt"), 100)?;
+    for dir in LOOSE_DIRS {
+        fs::create_dir_all(files.join(dir))?;
+    }
+    for i in 0..LOOSE {
+        write(&loose(files, i), 1_000 + (i * 7_919) % 90_000)?;
+    }
+    Ok(())
+}
+
+/// Makes a folder unreadable for this run of the app, so that its parent is
+/// shown as partly unreadable.
+#[cfg(windows)]
+fn lock_folder(folder: &Path) -> io::Result<()> {
+    use std::os::windows::fs::OpenOptionsExt as _;
+    /// Asked of Windows to open a folder.
+    const BACKUP_SEMANTICS: u32 = 0x0200_0000;
+    let held = File::options()
+        .read(true)
+        .share_mode(0)
+        .custom_flags(BACKUP_SEMANTICS)
+        .open(folder)?;
+    // Open without sharing until the process ends.
+    std::mem::forget(held);
+    Ok(())
+}
+
+#[cfg(unix)]
+fn lock_folder(folder: &Path) -> io::Result<()> {
+    use std::os::unix::fs::PermissionsExt as _;
+    fs::set_permissions(folder, fs::Permissions::from_mode(0))
+}
+
+/// The presets of the design, without what the demo cannot make.
+fn fill(store: &PresetStore, files: &Path) -> Result<(), crate::core::vault::EditError> {
+    let folder = |path: &str| item(&files.join(path), PathKind::Directory);
+    let mut sources = vec![
+        folder("Documents/Interviews"),
+        folder("Pictures/Photos"),
+        folder("Documents/Court documents"),
+        folder("Documents/Mail archive"),
+        folder("Documents/Drafts"),
+        folder("Documents/Old backup"),
+    ];
+    sources.extend((0..LOOSE).map(|i| item(&loose(files, i), PathKind::File)));
+    let presets = [
+        ("Sources", sources),
+        (
+            "Archive",
+            vec![
+                folder("Documents/Mail archive"),
+                folder("Documents/Court documents"),
+            ],
+        ),
+        (
+            "Travel laptop",
+            vec![
+                folder("Downloads/Forms"),
+                folder("Documents/Chat export"),
+                item(&files.join("Desktop/passport.pdf"), PathKind::File),
+            ],
+        ),
+    ];
+    for (name, items) in presets {
+        if store.presets().iter().any(|preset| preset.name == name) {
+            continue;
+        }
+        let (id, _) = store.create(name)?;
+        // Without a PIN there is nothing to write.
+        let _ = store.add(&id, items)?;
+    }
+    Ok(())
+}

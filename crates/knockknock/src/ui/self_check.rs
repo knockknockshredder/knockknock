@@ -10,9 +10,10 @@ use gpui_kit::{AnyWindowHandle, App, AsyncApp, Context, Entity, ScrollStrategy, 
 use serde_json::{json, Value};
 
 use super::app::{Mode, Shredder};
-use crate::fake;
+use super::model::{key, Shown};
+use crate::core::scan::{Detail, ItemScan, Kind, State, Tally};
+use crate::core::vault::{Item, Preset};
 
-const ROWS: u64 = 100_000;
 /// Steps that take the list from its top to its end.
 const SCROLL_STEPS: u64 = 250;
 /// About one frame at 60 Hz.
@@ -28,16 +29,19 @@ const LIMIT: Duration = Duration::from_secs(60);
 pub struct Request {
     out: PathBuf,
     started: Instant,
+    /// The items of the large preset, one row each.
+    large: Vec<Item>,
 }
 
 type Opened = Task<gpui_kit::Result<(AnyWindowHandle, Entity<Shredder>)>>;
 
 impl Request {
-    pub fn from_args(mut args: impl Iterator<Item = OsString>) -> Option<Self> {
+    pub fn from_args(mut args: impl Iterator<Item = OsString>, large: Vec<Item>) -> Option<Self> {
         args.find(|arg| arg == "--self-check")?;
         Some(Self {
             out: args.next()?.into(),
             started: Instant::now(),
+            large,
         })
     }
 
@@ -89,16 +93,19 @@ impl Request {
             timer.timer(STEP).await;
         };
 
-        update(window, &view, cx, |this, _, cx| {
-            this.presets.push(fake::large_preset(ROWS));
-            this.select_only(this.presets.len() - 1, cx);
-        })?;
+        let count = self.large.len() as u64;
+        wait_for(window, &view, cx, |this| {
+            this.counting.is_none() && !this.presets.is_empty()
+        })
+        .await?;
+        let large = self.large.clone();
+        update(window, &view, cx, |this, _, cx| this.show_large(large, cx))?;
         timer.timer(SETTLE).await;
         let rows = update(window, &view, cx, |this, _, _| this.rows.len())?;
 
         let before = draws(window, cx)?;
         for step in 0..=SCROLL_STEPS {
-            let row = (step * (ROWS - 1) / SCROLL_STEPS) as usize;
+            let row = (step * (count - 1) / SCROLL_STEPS) as usize;
             update(window, &view, cx, |this, _, cx| {
                 this.list_scroll
                     .scroll_to_item_strict(row, ScrollStrategy::Top);
@@ -147,6 +154,58 @@ impl Request {
             "idle_frames": idle,
         }))
     }
+}
+
+impl Shredder {
+    /// Shows one preset of very many files, each counted as one file of its
+    /// own. Neither the store nor the scan is asked: with this many items they
+    /// take minutes, and it is drawing that is measured here.
+    fn show_large(&mut self, items: Vec<Item>, cx: &mut Context<Self>) {
+        let Some(session) = self.session_mut() else {
+            return;
+        };
+        let Ok((id, _)) = session.presets.create("Large") else {
+            return;
+        };
+        for item in &items {
+            self.scans.put(key(item), counted_file(), true);
+        }
+        let preset = Preset {
+            id,
+            name: "Large".into(),
+            items,
+        };
+        self.counting = None;
+        self.presets.push(Shown::new(preset, &self.scans));
+        self.selected = vec![self.presets.len() - 1];
+        self.reselect(cx);
+    }
+}
+
+fn counted_file() -> ItemScan {
+    ItemScan {
+        kind: Kind::File,
+        state: State::Found,
+        tally: Tally {
+            files: 1,
+            bytes: 200_000,
+            ..Tally::default()
+        },
+        detail: Detail::None,
+    }
+}
+
+async fn wait_for(
+    window: AnyWindowHandle,
+    view: &Entity<Shredder>,
+    cx: &mut AsyncApp,
+    ready: impl Fn(&Shredder) -> bool,
+) -> gpui_kit::Result<()> {
+    let timer = cx.background_executor().clone();
+    while !update(window, view, cx, |this, _, _| ready(this))? {
+        timer.timer(STEP).await;
+    }
+    Ok(())
 }
 
 fn update<R>(

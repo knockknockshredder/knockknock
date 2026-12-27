@@ -1,7 +1,7 @@
 //! The heading, the summary line and the Add menu.
 
 use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::Icon;
+use gpui_kit::component::{Disableable as _, Icon};
 use gpui_kit::{div, prelude::*, px, Context, FontFeatures, FontWeight, IntoElement};
 
 use super::app::Shredder;
@@ -15,14 +15,20 @@ impl Shredder {
         let (heading, sub, red): (String, String, bool) = match self.mode {
             Mode::Ready => {
                 let selection = &self.selection;
-                let sub = if selection.items.is_empty() {
+                let sub = if selection.entries.is_empty() {
                     "This preset is empty".into()
                 } else {
                     format!(
-                        "{}, {}, {}",
-                        format::plural(selection.items.len() as u64, "item"),
+                        "{}, {}, {}{}",
+                        format::plural(selection.entries.len() as u64, "item"),
                         format::files(selection.files),
-                        format::size(selection.bytes)
+                        format::size(selection.bytes),
+                        // Numbers that still grow say so.
+                        if self.counting.is_some() {
+                            ", counting"
+                        } else {
+                            ""
+                        }
                     )
                 };
                 (self.selected_names(), sub, false)
@@ -95,12 +101,12 @@ impl Shredder {
                     let single = self.selected.len() == 1 && !matches!(mode, Mode::Running(_));
                     let view = cx.entity().downgrade();
                     this.when(single, |this| {
-                        // Renaming a preset comes with the dialogs.
+                        // Renaming a preset comes with the dialogs of stage 3c.
                         this.child(
                             framed("rename", cx)
                                 .w(px(44.))
                                 .accessibility_label("Rename preset")
-                                .tooltip("Rename preset")
+                                .disabled(true)
                                 .child(Icon::empty().path("icons/pencil.svg").size(px(18.))),
                         )
                     })

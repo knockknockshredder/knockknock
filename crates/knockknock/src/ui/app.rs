@@ -2,21 +2,25 @@
 //! title bar draw their parts in their own modules.
 
 use std::cell::RefCell;
+use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
+use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
     div, prelude::*, px, Context, Entity, ExternalPaths, FontWeight, IntoElement, MouseMoveEvent,
-    Pixels, Point, Render, ScrollStrategy, SharedString, Subscription, UniformListScrollHandle,
-    Window,
+    Pixels, Point, Render, ScrollStrategy, SharedString, Subscription, Task,
+    UniformListScrollHandle, Window,
 };
 
-use super::list::{rows, Filter, Row, Selection};
+use super::list::{rows, Filter, Row};
 use super::log::Log;
 use super::map_view::MapCache;
+use super::model::{Key, Scans, Selection, Shown};
+use super::session::{Failure, Gate, Session};
 use super::shimmer::Light;
 use super::theme;
-use crate::fake::{self, Preset};
+use crate::core::scan::{FailureReason, Listing};
 use crate::system;
 
 pub use super::run::Mode;
@@ -27,16 +31,31 @@ pub enum Page {
     Settings,
 }
 
+/// What an expanded folder holds, once it has been read.
+pub type Listings = HashMap<usize, Result<Arc<Listing>, FailureReason>>;
+
 pub struct Shredder {
+    pub(super) gate: Gate,
+    pub(super) session: Option<Session>,
     pub(super) page: Page,
-    pub(super) presets: Vec<Preset>,
+    pub(super) presets: Vec<Shown>,
+    /// What has been counted, by item.
+    pub(super) scans: Scans,
+    /// The count under way; dropping it stops listening.
+    pub(super) counting: Option<Task<()>>,
+    /// Keys that items of any preset stand for; see [`Shown::holders`].
+    pub(super) holders: HashSet<Key>,
     /// Indexes of the checked presets, in order. Never empty while presets exist.
     pub(super) selected: Vec<usize>,
     /// Presets whose parts show in the sidebar.
     pub(super) unfolded: Vec<usize>,
-    pub(super) selection: Rc<Selection>,
-    /// Grows with every new selection, to invalidate the map's layout.
+    pub(super) selection: Arc<Selection>,
+    /// Grows with every change of the selection, to invalidate the map's layout.
     pub(super) version: u64,
+    /// Grows when the rows stand for other items, so that a listing that
+    /// arrives late is dropped.
+    pub(super) generation: u64,
+    pub(super) listings: Listings,
     pub(super) filter: Filter,
     pub(super) rows: Vec<Row>,
     pub(super) hovered: Option<usize>,
@@ -58,7 +77,12 @@ pub struct Shredder {
 }
 
 impl Shredder {
-    pub fn new(window: &mut Window, cx: &mut Context<Self>) -> Self {
+    /// `start` is the core of this copy of the app, or why there is none.
+    pub fn new(
+        start: Result<Session, Failure>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
         let find = cx.new(|cx| InputState::new(window, cx).placeholder("Find"));
         let subscriptions = vec![
             cx.subscribe(&find, |this, find, event: &InputEvent, cx| {
@@ -75,20 +99,31 @@ impl Shredder {
                 }
             }),
         ];
+        let (gate, session) = match start {
+            Ok(session) => (Gate::Opening, Some(session)),
+            Err(failure) => (Gate::Failed(failure), None),
+        };
         let mut this = Self {
+            gate,
+            session,
             page: Page::Files,
-            presets: fake::presets(),
-            selected: vec![0],
+            presets: Vec::new(),
+            scans: Scans::default(),
+            counting: None,
+            holders: HashSet::new(),
+            selected: Vec::new(),
             unfolded: Vec::new(),
-            selection: Rc::default(),
+            selection: Arc::default(),
             version: 0,
+            generation: 0,
+            listings: Listings::new(),
             filter: Filter::default(),
             rows: Vec::new(),
             hovered: None,
             hovered_panel: None,
             mode: Mode::Ready,
             clock: 0.,
-            log: Log::new("Found 4 browsers with 5 profiles. Google Chrome is open"),
+            log: Log::new("Counting files"),
             log_open: false,
             light: Light::default(),
             pointer: None,
@@ -101,7 +136,7 @@ impl Shredder {
             _subscriptions: subscriptions,
         };
         this.follow_motion_setting(cx);
-        this.reselect(cx);
+        this.begin(cx);
         this
     }
 
@@ -110,18 +145,8 @@ impl Shredder {
         cx.set_reduce_motion(self.reduce_motion);
     }
 
-    /// Recomputes everything that follows from the checked presets.
-    pub(super) fn reselect(&mut self, cx: &mut Context<Self>) {
-        self.selection = Rc::new(Selection::new(&self.presets, &self.selected));
-        self.version += 1;
-        self.hovered = None;
-        // Item numbers change with the selection.
-        self.filter.expanded.clear();
-        self.rebuild_rows(cx);
-    }
-
     pub(super) fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
-        self.rows = rows(&self.selection, &self.presets, &self.filter);
+        self.rows = rows(&self.selection, &self.filter, &self.listings);
         cx.notify();
     }
 
@@ -179,7 +204,7 @@ impl Shredder {
     }
 
     fn render_files(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.selection.items.is_empty();
+        let empty = self.selection.entries.is_empty();
         div()
             .flex_1()
             .min_h_0()
@@ -200,6 +225,19 @@ impl Shredder {
 
 impl Render for Shredder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let root = div()
+            .id("root")
+            .size_full()
+            .flex()
+            .flex_col()
+            .bg(theme::BLACK)
+            .text_color(theme::TEXT)
+            .line_height(gpui_kit::relative(1.3));
+        if self.gate != Gate::Open {
+            return root
+                .child(self.render_title_bar(cx))
+                .child(self.render_gate());
+        }
         let short = window.viewport_size().height < theme::SHORT_WINDOW;
         let main = div()
             .flex_1()
@@ -225,28 +263,20 @@ impl Render for Shredder {
                 ),
             });
 
-        div()
-            .id("root")
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme::BLACK)
-            .text_color(theme::TEXT)
-            .line_height(gpui_kit::relative(1.3))
-            .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                this.pointer_moved(event.position, window, cx);
-            }))
-            .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-                this.add_paths(paths.paths(), cx);
-            }))
-            .child(self.render_title_bar(cx))
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(self.render_sidebar(short, cx))
-                    .child(main),
-            )
+        root.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+            this.pointer_moved(event.position, window, cx);
+        }))
+        .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
+            this.add_paths(paths.paths(), cx);
+        }))
+        .child(self.render_title_bar(cx))
+        .child(
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .child(self.render_sidebar(short, cx))
+                .child(main),
+        )
     }
 }

@@ -7,6 +7,7 @@ use gpui_kit::{
 };
 
 use super::app::{Page, Shredder};
+use super::session::Gate;
 use super::theme;
 
 /// What a window button does. Windows handles the pointer itself through the
@@ -94,6 +95,8 @@ fn window_button(
 impl Shredder {
     pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
         let settings = self.page == Page::Settings;
+        // Before the presets are open there is nothing to switch to.
+        let open = self.gate == Gate::Open;
         let (flip_label, flip_icon) = if settings {
             ("Back to files", "icons/x.svg")
         } else {
@@ -127,24 +130,28 @@ impl Shredder {
                         window.prevent_default();
                         cx.stop_propagation();
                     })
-                    .on_click(cx.listener(|this, _, _, cx| this.show(Page::Files, cx)))
+                    .when(open, |this| {
+                        this.on_click(cx.listener(|this, _, _, cx| this.show(Page::Files, cx)))
+                    })
                     .child("KnockKnock"),
             )
             .child(
                 div()
                     .flex()
-                    .child(
-                        bar_button("flip-page", flip_label, flip_icon, 18.)
-                            .mr(px(8.))
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                let page = if settings {
-                                    Page::Files
-                                } else {
-                                    Page::Settings
-                                };
-                                this.show(page, cx);
-                            })),
-                    )
+                    .when(open, |this| {
+                        this.child(
+                            bar_button("flip-page", flip_label, flip_icon, 18.)
+                                .mr(px(8.))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    let page = if settings {
+                                        Page::Files
+                                    } else {
+                                        Page::Settings
+                                    };
+                                    this.show(page, cx);
+                                })),
+                        )
+                    })
                     .when(!cfg!(target_os = "macos"), |this| {
                         this.child(window_button(
                             "minimize",

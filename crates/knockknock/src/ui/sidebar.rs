@@ -7,8 +7,9 @@ use super::app::{Page, Shredder};
 use super::button::ghost;
 use super::check::ShimmerCheck;
 use super::format;
+use super::model::{several_profiles, Entry};
 use super::theme;
-use crate::fake::Kind;
+use crate::core::vault::{Item, PathKind};
 
 impl Shredder {
     // Drawing.
@@ -58,7 +59,7 @@ impl Shredder {
         let checked = self.selected.contains(&p);
         let open = !short && self.unfolded.contains(&p);
         let name = self.preset_name(p);
-        let files = self.presets[p].items.iter().map(|item| item.files).sum();
+        let files = self.presets[p].files;
         let view = cx.entity();
         div()
             .flex_none()
@@ -150,21 +151,24 @@ impl Shredder {
 
     /// Folders and profiles by name, then the loose files as one line.
     fn render_parts(&self, p: usize, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
-        let items = &self.presets[p].items;
-        let size = |bytes: Option<u64>| bytes.map(format::size).unwrap_or_default();
-        let mut parts: Vec<(usize, String, String)> = items
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.kind != Kind::File)
-            .map(|(i, item)| (i, item.name.replace("Google ", ""), size(item.bytes)))
-            .collect();
-        let loose: Vec<usize> = (0..items.len())
-            .filter(|&i| items[i].kind == Kind::File)
-            .collect();
-        if let Some(&first) = loose.first() {
-            let bytes = loose.iter().filter_map(|&i| items[i].bytes).sum();
-            let name = format::files(loose.len() as u64);
-            parts.push((first, name, format::size(bytes)));
+        let preset = &self.presets[p];
+        let several = several_profiles(&self.presets);
+        let counted = |i: usize| self.scans.get(&preset.keys[i]).map(|r| r.tally);
+        let mut parts = Vec::new();
+        let (mut first_file, mut loose, mut loose_bytes) = (None, 0, 0);
+        for (i, item) in preset.items.iter().enumerate() {
+            if matches!(item, Item::Path { kind, .. } if *kind != PathKind::Directory) {
+                first_file.get_or_insert(i);
+                loose += 1;
+                loose_bytes += counted(i).map_or(0, |tally| tally.bytes);
+            } else {
+                let name = Entry::new(p, i, item, &several, None).name;
+                let size = counted(i).map(|tally| format::size(tally.bytes));
+                parts.push((i, name.replace("Google ", ""), size.unwrap_or_default()));
+            }
+        }
+        if let Some(first) = first_file {
+            parts.push((first, format::files(loose), format::size(loose_bytes)));
         }
         parts
             .into_iter()

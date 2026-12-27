@@ -1,4 +1,4 @@
-//! What the selected presets hold, and the virtualized list that shows it.
+//! The virtualized list of what the selected presets hold.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -10,88 +10,12 @@ use gpui_kit::{
     SharedString,
 };
 
-use super::app::{Mode, Shredder};
+use super::app::{Listings, Mode, Shredder};
 use super::button::ghost;
 use super::format;
-use super::map::Square;
+use super::model::{reason_text, Browser, Kind, Note, Outcome, Selection};
 use super::theme;
-use crate::fake::{Browser, Item, Kind, Note, Outcome, Preset};
-
-#[derive(Clone, Copy)]
-pub struct ItemRef {
-    pub preset: usize,
-    pub index: usize,
-}
-
-/// The items one selected preset contributes.
-pub struct Part {
-    pub preset: usize,
-    pub items: Range<usize>,
-    pub files: u64,
-    pub bytes: u64,
-}
-
-/// The selected presets as one list, with everything counted once.
-#[derive(Default)]
-pub struct Selection {
-    pub items: Vec<ItemRef>,
-    pub squares: Vec<Square>,
-    /// Files before each item.
-    before: Vec<u64>,
-    pub parts: Vec<Part>,
-    pub files: u64,
-    pub bytes: u64,
-    pub noted: u64,
-}
-
-impl Selection {
-    pub fn new(presets: &[Preset], selected: &[usize]) -> Self {
-        let mut all = Self::default();
-        let mut seen = HashSet::new();
-        for &preset in selected {
-            let start = all.items.len();
-            let (mut files, mut bytes) = (0, 0);
-            for (index, item) in presets[preset].items.iter().enumerate() {
-                if !seen.insert(item.key()) {
-                    continue;
-                }
-                all.items.push(ItemRef { preset, index });
-                all.before.push(all.files + files);
-                all.squares.push(Square {
-                    files: item.files,
-                    outcome: item.outcome,
-                    single_file: item.kind == Kind::File,
-                });
-                files += item.files;
-                bytes += item.bytes.unwrap_or(0);
-                all.noted += u64::from(item.note.is_some());
-            }
-            all.files += files;
-            all.bytes += bytes;
-            all.parts.push(Part {
-                preset,
-                items: start..all.items.len(),
-                files,
-                bytes,
-            });
-        }
-        all
-    }
-
-    pub fn item<'a>(&self, presets: &'a [Preset], i: usize) -> &'a Item {
-        let at = self.items[i];
-        &presets[at.preset].items[at.index]
-    }
-
-    pub fn files_before(&self, i: usize) -> u64 {
-        self.before[i]
-    }
-
-    /// The item that file number `n` of the whole selection belongs to.
-    pub fn item_of_file(&self, n: u64) -> usize {
-        self.before.partition_point(|&b| b <= n).saturating_sub(1)
-    }
-}
+use crate::core::scan::EntryKind;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
@@ -105,8 +29,10 @@ pub enum Row {
     /// The heading of one preset's items, when several are selected.
     Section(usize),
     Item(usize),
-    /// One made-up file inside an expanded item.
-    Child(usize, u64),
+    /// One entry inside an expanded folder.
+    Child(usize, usize),
+    /// Why an expanded folder does not show all it holds.
+    Unread(usize),
 }
 
 #[derive(Default)]
@@ -119,9 +45,9 @@ pub struct Filter {
 }
 
 /// The rows the list shows, in order.
-pub fn rows(selection: &Selection, presets: &[Preset], filter: &Filter) -> Vec<Row> {
+pub fn rows(selection: &Selection, filter: &Filter, listings: &Listings) -> Vec<Row> {
     let headed = filter.tab == Tab::All && filter.query.is_empty() && selection.parts.len() > 1;
-    let mut rows = Vec::with_capacity(selection.items.len() + selection.parts.len());
+    let mut rows = Vec::with_capacity(selection.entries.len() + selection.parts.len());
     for part in &selection.parts {
         if headed {
             rows.push(Row::Section(part.preset));
@@ -130,16 +56,27 @@ pub fn rows(selection: &Selection, presets: &[Preset], filter: &Filter) -> Vec<R
             }
         }
         for i in part.items.clone() {
-            let item = selection.item(presets, i);
-            if filter.tab == Tab::CheckFirst && item.note.is_none() {
+            let entry = selection.entry(i);
+            if filter.tab == Tab::CheckFirst && !entry.to_check() {
                 continue;
             }
-            if !filter.query.is_empty() && !item.matches(&filter.query) {
+            if !filter.query.is_empty() && !entry.matches(&filter.query) {
                 continue;
             }
             rows.push(Row::Item(i));
-            if item.has_children() && filter.expanded.contains(&i) {
-                rows.extend((0..item.files).map(|k| Row::Child(i, k)));
+            if !filter.expanded.contains(&i) {
+                continue;
+            }
+            match listings.get(&i) {
+                Some(Ok(listing)) => {
+                    rows.extend((0..listing.children.len()).map(|k| Row::Child(i, k)));
+                    if listing.unreadable > 0 {
+                        rows.push(Row::Unread(i));
+                    }
+                }
+                Some(Err(_)) => rows.push(Row::Unread(i)),
+                // Still being read.
+                None => {}
             }
         }
     }
@@ -161,6 +98,7 @@ fn icon_path(kind: Kind) -> &'static str {
         Kind::Profile(Browser::Firefox) => "browsers/firefox.svg",
         Kind::Profile(Browser::Edge) => "browsers/edge.svg",
         Kind::Profile(Browser::Brave) => "browsers/brave.svg",
+        Kind::Profile(Browser::Other) => "icons/folder.svg",
         Kind::Bin => "icons/trash.svg",
         Kind::Folder => "icons/folder.svg",
         Kind::File => "icons/file.svg",
@@ -174,14 +112,6 @@ const BROWSER_TINT: Rgba = Rgba {
     b: 240. / 255.,
     a: 1.,
 };
-
-fn note_text(note: Note) -> &'static str {
-    match note {
-        Note::WillClose => "Will close",
-        Note::ReadOnly => "Read-only",
-        Note::MayStayRecoverable => "May stay recoverable",
-    }
-}
 
 fn row_shell(indent: f32) -> gpui_kit::Div {
     div()
@@ -214,7 +144,7 @@ impl Shredder {
             return Status::Idle;
         };
         let before = self.selection.files_before(i) as f64;
-        let item = self.selection.item(&self.presets, i);
+        let item = self.selection.entry(i);
         if front < before + item.files as f64 - 0.001 {
             if front > before && matches!(self.mode, Mode::Running(_)) {
                 Status::Now
@@ -233,7 +163,7 @@ impl Shredder {
         open: bool,
         label: String,
         cx: &mut Context<Self>,
-        toggle: impl Fn(&mut Self) + 'static,
+        toggle: impl Fn(&mut Self, &mut Context<Self>) + 'static,
     ) -> impl IntoElement {
         let icon = if open {
             "icons/chevron-down.svg"
@@ -246,10 +176,7 @@ impl Shredder {
                 .mx(px(-13.))
                 .accessibility_label(label)
                 .child(Icon::empty().path(icon).size(px(14.)))
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    toggle(this);
-                    this.rebuild_rows(cx);
-                })),
+                .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx))),
         )
     }
 
@@ -258,6 +185,7 @@ impl Shredder {
             Row::Section(preset) => self.render_section(preset, cx).into_any_element(),
             Row::Item(i) => self.render_item(i, cx).into_any_element(),
             Row::Child(i, k) => self.render_child(i, k).into_any_element(),
+            Row::Unread(i) => self.render_unread(i).into_any_element(),
         }
     }
 
@@ -274,10 +202,11 @@ impl Shredder {
         row_shell(0.)
             .bg(theme::SECTION)
             .child(
-                self.chevron(usize::MAX - preset, open, label, cx, move |this| {
+                self.chevron(usize::MAX - preset, open, label, cx, move |this, cx| {
                     if !this.filter.folded.remove(&preset) {
                         this.filter.folded.insert(preset);
                     }
+                    this.rebuild_rows(cx);
                 }),
             )
             .child(
@@ -294,32 +223,32 @@ impl Shredder {
     }
 
     fn render_item(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
-        let item = self.selection.item(&self.presets, i);
+        let item = self.selection.entry(i);
         let status = self.status(i);
         let gone = status == Status::Done(Outcome::Overwritten);
         let failed = status == Status::Done(Outcome::NotDeleted);
         let open = self.filter.expanded.contains(&i);
 
-        let (mut note, mut note_color) = match item.note {
-            Some(n) => (note_text(n), theme::SOFT),
-            None => ("", theme::SOFT),
+        let mut note: SharedString = item
+            .note
+            .as_ref()
+            .map(|note| note.text().into())
+            .unwrap_or_default();
+        let mut note_color = if matches!(item.note, Some(Note::Inside(_))) {
+            theme::MUTED
+        } else {
+            theme::SOFT
         };
-        if item.note == Some(Note::MayStayRecoverable) {
-            note_color = theme::MAY_REMAIN_TEXT;
-        }
+        let mut say = |text: &'static str, color| (note, note_color) = (text.into(), color);
         match status {
-            Status::Done(Outcome::Overwritten) => {
-                (note, note_color) = ("Overwritten", theme::MUTED)
-            }
-            Status::Done(Outcome::NotDeleted) => {
-                (note, note_color) = ("In use by another program", theme::ERROR);
-            }
+            Status::Done(Outcome::Overwritten) => say("Overwritten", theme::MUTED),
+            Status::Done(Outcome::NotDeleted) => say("In use by another program", theme::ERROR),
             Status::Done(Outcome::MayBeRecoverable) => {
-                (note, note_color) = ("May be recoverable", theme::MAY_REMAIN_TEXT);
+                say("May be recoverable", theme::MAY_REMAIN_TEXT)
             }
-            Status::Now => (note, note_color) = ("Overwriting", theme::TEXT),
+            Status::Now => say("Overwriting", theme::TEXT),
             Status::Waiting if matches!(self.mode, Mode::Done(_)) => {
-                (note, note_color) = ("Not started", theme::SOFT);
+                say("Not started", theme::SOFT)
             }
             Status::Idle | Status::Waiting => {}
         }
@@ -340,12 +269,10 @@ impl Shredder {
         }
 
         let calm = matches!(self.mode, Mode::Ready);
-        let bytes = item.bytes.map(format::size).unwrap_or_default();
-        let count = if item.has_children() {
-            format::files(item.files)
-        } else {
-            String::new()
-        };
+        let bytes = item.size_text();
+        let count = item.count_text();
+        // Only a counted folder has what showing its content needs.
+        let expands = item.folders.is_some() && !matches!(item.note, Some(Note::Inside(_)));
 
         row_shell(0.)
             .id(("row", i))
@@ -356,16 +283,14 @@ impl Shredder {
                     cx.notify();
                 }
             }))
-            .child(if item.has_children() {
+            .child(if expands {
                 let label = format!(
                     "{} files in {}",
                     if open { "Hide" } else { "Show" },
                     item.name
                 );
-                self.chevron(i, open, label, cx, move |this| {
-                    if !this.filter.expanded.remove(&i) {
-                        this.filter.expanded.insert(i);
-                    }
+                self.chevron(i, open, label, cx, move |this, cx| {
+                    this.toggle_content(i, cx)
                 })
                 .into_any_element()
             } else {
@@ -425,19 +350,38 @@ impl Shredder {
             }))
     }
 
-    fn render_child(&self, i: usize, k: u64) -> impl IntoElement {
-        let item = self.selection.item(&self.presets, i);
-        let bytes = item
-            .bytes
-            .map(|b| format::size(b / item.files.max(1)))
+    fn render_child(&self, i: usize, k: usize) -> impl IntoElement {
+        let child = self
+            .listings
+            .get(&i)
+            .and_then(|listing| listing.as_ref().ok())
+            .and_then(|listing| listing.children.get(k));
+        let Some(child) = child else {
+            return row_shell(26.);
+        };
+        let folder = child.kind == EntryKind::Folder;
+        let count = child
+            .tally
+            .filter(|_| folder)
+            .map(|tally| format::files(tally.files))
             .unwrap_or_default();
+        let bytes = child
+            .tally
+            .map(|tally| format::size(tally.bytes))
+            .unwrap_or_default();
+        // A link is deleted itself; what it points to is not.
+        let note = match child.kind {
+            EntryKind::Link => "A link",
+            EntryKind::Other => "Special file",
+            EntryKind::File | EntryKind::Folder => "",
+        };
         row_shell(26.)
             .child(div().flex_none().w(px(18.)))
             .child(
                 svg()
                     .flex_none()
                     .size(px(19.))
-                    .path("icons/file.svg")
+                    .path(icon_path(if folder { Kind::Folder } else { Kind::File }))
                     .text_color(theme::SOFT),
             )
             .child(
@@ -447,11 +391,32 @@ impl Shredder {
                     .truncate()
                     .text_size(px(16.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child(item.child_name(k)),
+                    .child(child.name.to_string_lossy().into_owned()),
             )
-            .child(column(88., ""))
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(14.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(theme::SOFT)
+                    .child(note),
+            )
+            .child(column(88., count))
             .child(column(70., bytes))
             .child(div().flex_none().w(px(21.)))
+    }
+
+    fn render_unread(&self, i: usize) -> impl IntoElement {
+        let text = match self.listings.get(&i) {
+            Some(Ok(listing)) => format!("{} unreadable", listing.unreadable),
+            Some(Err(reason)) => format!("Can't show the content: {}", reason_text(*reason)),
+            None => String::new(),
+        };
+        row_shell(26.)
+            .text_size(px(14.))
+            .text_color(theme::MUTED)
+            .child(div().flex_none().w(px(18.)))
+            .child(text)
     }
 
     /// The scrolling list, or a word when a filter leaves nothing.
@@ -487,47 +452,5 @@ impl Shredder {
                         .child("Nothing here"),
                 )
             })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::fake;
-
-    #[test]
-    fn the_design_presets_count_shared_items_once() {
-        let presets = fake::presets();
-        let one = Selection::new(&presets, &[0]);
-        assert_eq!((one.items.len(), one.files, one.noted), (214, 12_700, 9));
-        let two = Selection::new(&presets, &[0, 2]);
-        assert_eq!((two.items.len(), two.files), (217, 15_385));
-    }
-
-    #[test]
-    fn search_and_expansion_change_the_rows() {
-        let presets = fake::presets();
-        let selection = Selection::new(&presets, &[0]);
-        let mut filter = Filter {
-            query: "court".into(),
-            ..Filter::default()
-        };
-        let found = rows(&selection, &presets, &filter);
-        assert_eq!(found.len(), 1);
-        let Row::Item(i) = found[0] else {
-            panic!("expected an item");
-        };
-        filter.expanded.insert(i);
-        assert_eq!(rows(&selection, &presets, &filter).len(), 1 + 1_404);
-    }
-
-    #[test]
-    fn file_numbers_map_back_to_their_item() {
-        let presets = fake::presets();
-        let selection = Selection::new(&presets, &[0]);
-        assert_eq!(selection.item_of_file(0), 0);
-        assert_eq!(selection.item_of_file(1839), 0);
-        assert_eq!(selection.item_of_file(1840), 1);
-        assert_eq!(selection.item_of_file(12_699), 213);
     }
 }

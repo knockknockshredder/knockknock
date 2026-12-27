@@ -29,13 +29,13 @@ impl Shredder {
                     n => format!("Delete {}", format::plural(n as u64, "preset")),
                 };
                 let view = cx.entity();
-                Some(ShimmerButton::new(
-                    label,
-                    self.light,
-                    move |_, window, cx| {
-                        view.update(cx, |this, cx| this.start_run(window, cx));
-                    },
-                ))
+                Some(ShimmerButton::new(label, self.light, move |_, _, cx| {
+                    // Stage 3d connects the confirmation; until then it says so.
+                    view.update(cx, |this, cx| {
+                        this.log.say("Deleting is not connected yet");
+                        cx.notify();
+                    });
+                }))
             }
             Mode::Running(_) => {
                 let view = cx.entity();
