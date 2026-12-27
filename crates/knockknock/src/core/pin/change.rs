@@ -62,6 +62,11 @@ pub(in crate::core) fn change(
     rekey: impl FnOnce() -> Result<bool, VaultError>,
 ) -> Result<Changed, NotChanged> {
     let new_hash = hash(new).ok_or(NotChanged::Hash)?;
+    // A save that stopped half way can have left the list as a temporary file
+    // only. Without this it would stay under the old PIN.
+    if !vault.exists()? {
+        vault.recover()?;
+    }
     let Some(salt) = vault.salt()? else {
         return change_without_list(dir, new_hash);
     };

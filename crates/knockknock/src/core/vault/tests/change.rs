@@ -402,3 +402,56 @@ fn a_check_and_a_save_wait_for_a_running_change() {
     assert!(waiting.into_iter().all(|thread| thread.join().unwrap()));
     f.assert_only(PIN, NEW, &["first", "second"]);
 }
+
+/// A save that lost the old list and could not rename the new one leaves only
+/// the temporary file, under the PIN of then. That is still the saved list.
+#[test]
+fn a_change_restores_a_list_that_is_only_a_temporary_file_first() {
+    let (f, store) = Fixture::with_list();
+    let authorized = f.authorize(PIN).unwrap();
+    let lost = fail_all(&[(Step::LoseOld, VAULT), (Step::Rename, VAULT)]);
+    assert!(store.create("second").unwrap().1.save().is_err());
+    drop(lost);
+    assert!(!f.path(VAULT).exists());
+
+    // The list cannot be restored: nothing changes.
+    let fault = fail(Step::Rename, VAULT);
+    let refused = store.change_pin(authorized, &pin(PIN), pin(NEW));
+    drop(fault);
+    assert!(
+        matches!(
+            refused,
+            Err(ChangePinError::NotChanged(NotChanged::List(_)))
+        ),
+        "{refused:?}"
+    );
+    assert!(!is_unfinished(&f));
+
+    // It can be restored, but the new one cannot be written.
+    let fault = fail(Step::Create, VAULT);
+    let failed = change(&f, &store);
+    drop(fault);
+    assert!(failed.is_err(), "{failed:?}");
+    f.assert_only(PIN, NEW, &["first", "second"]);
+}
+
+/// What cannot be read may be the list.
+#[test]
+fn a_change_is_refused_while_a_temporary_list_cannot_be_read() {
+    let (f, store) = Fixture::with_list();
+    let authorized = f.authorize(PIN).unwrap();
+    fs::remove_file(f.path(VAULT)).unwrap();
+    fs::create_dir(f.path(TEMPORARY)).unwrap();
+    let before = f.read(PIN_FILE);
+
+    let refused = store.change_pin(authorized, &pin(PIN), pin(NEW));
+
+    assert!(
+        matches!(
+            refused,
+            Err(ChangePinError::NotChanged(NotChanged::List(_)))
+        ),
+        "{refused:?}"
+    );
+    assert_eq!(f.read(PIN_FILE), before);
+}

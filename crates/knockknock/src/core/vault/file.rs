@@ -170,15 +170,7 @@ impl VaultFile {
         // A complete temporary file without a saved list is a save that stopped
         // before its rename: it may be the only copy.
         if !self.exists()? {
-            let newest = leftovers
-                .iter()
-                .enumerate()
-                .filter(|(_, path)| {
-                    !erase::is_erase_name(path, &self.path) && matches!(read(path), Ok(Some(_)))
-                })
-                .max_by_key(|(_, path)| fs::metadata(path).and_then(|m| m.modified()).ok())
-                .map(|(index, _)| index);
-            if let Some(index) = newest {
+            if let Some(index) = self.newest_complete(&leftovers)? {
                 rename(&leftovers[index], &self.path)
                     .map_err(io_error("restore an unfinished save"))?;
                 leftovers.remove(index);
@@ -189,6 +181,29 @@ impl VaultFile {
             }
         }
         Ok(erase_all(&leftovers))
+    }
+
+    /// The newest temporary file that holds a complete list. An error means one
+    /// cannot be read: it may be the list, so nothing may be erased.
+    fn newest_complete(&self, leftovers: &[PathBuf]) -> Result<Option<usize>, VaultError> {
+        let mut newest = None;
+        for (index, path) in leftovers.iter().enumerate() {
+            if erase::is_erase_name(path, &self.path) {
+                continue;
+            }
+            match read(path) {
+                Ok(Some(_)) => {
+                    let modified = fs::metadata(path).and_then(|m| m.modified()).ok();
+                    if newest.is_none_or(|(_, latest)| modified >= latest) {
+                        newest = Some((index, modified));
+                    }
+                }
+                // Half written.
+                Ok(None) | Err(VaultError::Damaged) => {}
+                Err(error) => return Err(error),
+            }
+        }
+        Ok(newest.map(|(index, _)| index))
     }
 
     fn leftovers(&self) -> Result<Vec<PathBuf>, VaultError> {
