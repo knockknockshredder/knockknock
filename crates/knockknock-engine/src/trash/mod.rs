@@ -24,6 +24,7 @@ use crate::shredder::journal::JournalStore;
 use crate::shredder::policy::Protection;
 use crate::shredder::progress::NoopProgressReporter;
 use crate::shredder::root_execution::types::{BatchRootResult, ExecuteRootsRequest, TargetKind};
+use crate::shredder::root_execution::MAX_DEPTH;
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::DeletionPolicy;
 use serde::{Deserialize, Serialize};
@@ -209,6 +210,7 @@ fn kind_of(metadata: &Metadata) -> TargetKind {
 
 /// Logical size of an entry, and how much inside it could not be read. Links
 /// are never followed; a link counts as itself. A cancel cuts the walk short.
+/// A folder deeper than the engine goes counts as unreadable, not as empty.
 fn logical_size(path: &Path, metadata: &Metadata, cancel: &CancellationToken) -> (u64, u64) {
     if cancel.is_cancelled() {
         return (0, 0);
@@ -218,26 +220,36 @@ fn logical_size(path: &Path, metadata: &Metadata, cancel: &CancellationToken) ->
     }
     // What is gone meanwhile holds nothing.
     let missed = |error: io::Error| u64::from(error.kind() != io::ErrorKind::NotFound);
-    let entries = match std::fs::read_dir(path) {
-        Ok(entries) => entries,
-        Err(error) => return (0, missed(error)),
-    };
     let (mut bytes, mut unreadable) = (0_u64, 0);
-    for entry in entries {
-        if cancel.is_cancelled() {
-            break;
+    // A list instead of recursion: a deep tree must not overflow the stack.
+    let mut folders = vec![(path.to_path_buf(), 0)];
+    while let Some((folder, depth)) = folders.pop() {
+        if depth >= MAX_DEPTH {
+            unreadable += 1;
+            continue;
         }
-        let found = entry.and_then(|entry| {
-            let path = entry.path();
-            Ok((std::fs::symlink_metadata(&path)?, path))
-        });
-        match found {
-            Ok((metadata, path)) => {
-                let inside = logical_size(&path, &metadata, cancel);
-                bytes = bytes.saturating_add(inside.0);
-                unreadable += inside.1;
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) => {
+                unreadable += missed(error);
+                continue;
             }
-            Err(error) => unreadable += missed(error),
+        };
+        for entry in entries {
+            if cancel.is_cancelled() {
+                return (bytes, unreadable);
+            }
+            let found = entry.and_then(|entry| {
+                let path = entry.path();
+                Ok((std::fs::symlink_metadata(&path)?, path))
+            });
+            match found {
+                Ok((metadata, path)) if !is_link_metadata(&metadata) && metadata.is_dir() => {
+                    folders.push((path, depth + 1));
+                }
+                Ok((metadata, _)) => bytes = bytes.saturating_add(metadata.len()),
+                Err(error) => unreadable += missed(error),
+            }
         }
     }
     (bytes, unreadable)
@@ -417,6 +429,25 @@ mod tests {
         let bin = Bin::new("B".to_string(), Err(TrashReason::PermissionDenied)).report();
         assert_eq!(bin.error, Some(TrashReason::PermissionDenied));
         assert!(bin.items.is_empty());
+    }
+
+    #[test]
+    fn what_lies_deeper_than_the_engine_goes_is_unreadable_not_empty() {
+        let bin = tempfile::tempdir().unwrap();
+        let mut folder = bin.path().join("item");
+        std::fs::create_dir(&folder).unwrap();
+        for _ in 0..MAX_DEPTH {
+            std::fs::write(folder.join("f"), [0; 1]).unwrap();
+            folder.push("d");
+            std::fs::create_dir(&folder).unwrap();
+        }
+        std::fs::write(folder.join("too-deep"), [0; 100]).unwrap();
+        let item = bin.path().join("item");
+        let metadata = std::fs::symlink_metadata(&item).unwrap();
+
+        let found = logical_size(&item, &metadata, &CancellationToken::new());
+
+        assert_eq!(found, (MAX_DEPTH as u64, 1));
     }
 
     #[test]
