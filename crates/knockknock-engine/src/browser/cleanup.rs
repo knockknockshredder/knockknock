@@ -21,7 +21,7 @@ use std::time::Duration;
 /// runners, freshly started browsers that honoured the request were gone within
 /// 5.1 s, and this is about twice that. A browser may ignore it, as Firefox on
 /// Windows once did, and is then ended.
-const QUIT_WAIT: Duration = Duration::from_secs(10);
+pub const QUIT_WAIT: Duration = Duration::from_secs(10);
 
 fn still_running(browser_name: &str) -> String {
     format!("Browser {browser_name} is currently running. Close it before deleting browser data.")
@@ -102,11 +102,55 @@ fn shred_while_closed(
     journal: &JournalStore,
     closed: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<BatchRootResult, String> {
+    if let Some(refusal) = check_profile(&request, bases)? {
+        return Ok(refusal);
+    }
     let profile_path = PathBuf::from(&request.profile_path);
 
-    // 1. The profile must exist and be a real directory. A profile path that
-    // is a filesystem link (Unix symlink / Windows reparse point) would let
-    // cleanup escape the selected profile — refuse it (M9).
+    // Safety gate: close the selected browser. There is no override — if it
+    // cannot be confirmed closed, its data is not touched.
+    let closing = close_browser(
+        &request.browser_id,
+        std::slice::from_ref(&profile_path),
+        QUIT_WAIT,
+        cancel,
+    );
+    if let Some(result) = close_refusal(closing, &request, &profile_path)? {
+        return Ok(result);
+    }
+
+    delete_while_closed(request, protection, progress, cancel, journal, closed)
+}
+
+/// `shred_browser_core` for a caller that does the closing itself, or must not
+/// close anything: no process is asked or ended. `closed` is asked before each
+/// file is written, and once it says no nothing more is touched. `bases` are
+/// the browser's data folders; a profile outside them is refused.
+pub fn shred_closed_browser(
+    request: BrowserShredRequest,
+    bases: &[PathBuf],
+    protection: &Protection,
+    progress: Arc<dyn ProgressReporter>,
+    cancel: &CancellationToken,
+    journal: &JournalStore,
+    closed: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<BatchRootResult, String> {
+    if let Some(refusal) = check_profile(&request, Some(bases))? {
+        return Ok(refusal);
+    }
+    delete_while_closed(request, protection, progress, cancel, journal, closed)
+}
+
+/// The profile must exist, be a real directory and lie in the browser's data
+/// folders; `Some` is the refusal.
+fn check_profile(
+    request: &BrowserShredRequest,
+    bases: Option<&[PathBuf]>,
+) -> Result<Option<BatchRootResult>, String> {
+    let profile_path = PathBuf::from(&request.profile_path);
+
+    // A profile path that is a filesystem link (Unix symlink / Windows reparse
+    // point) would let cleanup escape the selected profile — refuse it (M9).
     let profile_metadata = std::fs::symlink_metadata(&profile_path).map_err(|error| {
         format!(
             "Profile path does not exist or cannot be inspected: {} ({error})",
@@ -130,34 +174,31 @@ fn shred_while_closed(
             content_overwritten: false,
             detail: format!("not in a data folder of {}", request.browser_id),
         };
-        return Ok(browser_profile_result(
-            &request,
+        return Ok(Some(browser_profile_result(
+            request,
             RootStatus::Failed,
             vec![failure],
-        ));
+        )));
     }
+    Ok(None)
+}
 
-    // 2. Safety gate: close the selected browser. There is no override — if it
-    // cannot be confirmed closed, its data is not touched.
-    let closing = close_browser(
-        &request.browser_id,
-        std::slice::from_ref(&profile_path),
-        QUIT_WAIT,
-        cancel,
-    );
-    if let Some(result) = close_refusal(closing, &request, &profile_path)? {
-        return Ok(result);
-    }
+fn delete_while_closed(
+    request: BrowserShredRequest,
+    protection: &Protection,
+    progress: Arc<dyn ProgressReporter>,
+    cancel: &CancellationToken,
+    journal: &JournalStore,
+    closed: &(dyn Fn() -> bool + Send + Sync),
+) -> Result<BatchRootResult, String> {
+    let profile_path = PathBuf::from(&request.profile_path);
 
-    // 3. Collect files to shred based on selected data types. Collection
-    // failures are surfaced, never silently swallowed (M9).
-    let mut files_to_shred = Vec::new();
-    for data_type in &request.data_types {
-        match collect_browser_data_files(&profile_path, data_type, &mut files_to_shred) {
-            Ok(()) => {}
-            Err(error) => return browser_collection_error_result(&request, error),
-        }
-    }
+    // Collect files to shred based on selected data types. Collection failures
+    // are surfaced, never silently swallowed (M9).
+    let mut files_to_shred = match collect(&profile_path, &request.data_types) {
+        Ok(files) => files,
+        Err(error) => return browser_collection_error_result(&request, error),
+    };
     if files_to_shred.is_empty() {
         return Err("No browser data files found to shred".to_string());
     }
@@ -168,7 +209,7 @@ fn shred_while_closed(
         files_to_shred.len()
     );
 
-    // 4. Secure root execution with the request's policy. Each candidate is
+    // Secure root execution with the request's policy. Each candidate is
     // an independent File root (the batch layer owns per-file lifecycles,
     // journaling, and rename/unlink through the trusted adapters).
     let roots = files_to_shred
@@ -200,6 +241,26 @@ fn shred_while_closed(
 /// would stop the run, so it goes after everything else.
 fn lock_file_last(files: &mut [PathBuf]) {
     files.sort_by_key(|file| file.file_name() == Some(std::ffi::OsStr::new(".parentlock")));
+}
+
+/// The files deleting these data types from a profile takes, for a caller that
+/// counts before it deletes.
+pub fn profile_files(
+    profile_path: &Path,
+    data_types: &[BrowserDataType],
+) -> Result<Vec<PathBuf>, String> {
+    collect(profile_path, data_types).map_err(|error| error.into_shred_error().to_string())
+}
+
+fn collect(
+    profile_path: &Path,
+    data_types: &[BrowserDataType],
+) -> Result<Vec<PathBuf>, BrowserCollectionError> {
+    let mut files = Vec::new();
+    for data_type in data_types {
+        collect_browser_data_files(profile_path, data_type, &mut files)?;
+    }
+    Ok(files)
 }
 
 /// Collect files for a specific browser data type into `files`.
@@ -546,15 +607,11 @@ mod tests {
     use std::path::Path;
 
     /// Collects the given data types from `profile_path` into a sorted list.
-    fn collect(
+    fn collected(
         profile_path: &Path,
         data_types: &[BrowserDataType],
     ) -> Result<Vec<PathBuf>, String> {
-        let mut files = Vec::new();
-        for data_type in data_types {
-            collect_browser_data_files(profile_path, data_type, &mut files)
-                .map_err(|error| error.into_shred_error().to_string())?;
-        }
+        let mut files = profile_files(profile_path, data_types)?;
         files.sort();
         Ok(files)
     }
@@ -584,7 +641,7 @@ mod tests {
         std::fs::create_dir(profile.join("Extensions")).expect("create extensions dir");
         write(&profile.join("Extensions/extension.txt"), b"extension");
 
-        let files = collect(&profile, &[BrowserDataType::Profile]).expect("collect");
+        let files = collected(&profile, &[BrowserDataType::Profile]).expect("collect");
 
         let expected = [
             profile.join("real.txt"),
@@ -643,6 +700,75 @@ mod tests {
             assert!(!is_below(&base.join("../elsewhere"), &bases));
             assert!(!is_below(&tmp.path().join("base-2"), &bases));
         }
+    }
+
+    /// No process is involved: the caller says the browser is not closed, so
+    /// nothing may be written.
+    #[test]
+    fn a_profile_cleaned_without_closing_keeps_its_files_unless_confirmed_closed() {
+        let (tmp, profile, _outside) = profile_fixture();
+        // macOS reaches its temporary directory through a link.
+        let profile = if cfg!(windows) {
+            profile
+        } else {
+            std::fs::canonicalize(&profile).expect("real path")
+        };
+        write(&profile.join("Cookies"), b"cookies");
+        let journal_directory = tempfile::tempdir().expect("temporary journal directory");
+        let journal = crate::shredder::journal::JournalStore::at(
+            journal_directory.path().join("journal.json"),
+        );
+        let bases = [profile.parent().expect("profile parent").to_path_buf()];
+
+        let result = shred_closed_browser(
+            request(&profile, vec![BrowserDataType::Cookies]),
+            &bases,
+            &Protection {
+                locations: Default::default(),
+                protect_system_files: true,
+            },
+            Arc::new(crate::shredder::progress::NoopProgressReporter),
+            &crate::shredder::cancel::CancellationToken::new(),
+            &journal,
+            &|| false,
+        )
+        .expect("a structured refusal");
+
+        assert_eq!(result.roots[0].status, RootStatus::Failed);
+        assert_eq!(
+            result.roots[0].failures[0].reason,
+            crate::shredder::types::FailureReason::BrowserNotClosed
+        );
+        assert_eq!(
+            std::fs::read(profile.join("Cookies")).expect("still there"),
+            b"cookies"
+        );
+        drop(tmp);
+    }
+
+    #[test]
+    fn the_files_of_a_profile_are_those_of_the_chosen_parts() {
+        let (_tmp, profile, _outside) = profile_fixture();
+        std::fs::create_dir_all(profile.join("Cache")).expect("cache");
+        std::fs::create_dir_all(profile.join("Extensions")).expect("extensions");
+        for name in [
+            "Cache/data",
+            "Cookies",
+            "History",
+            "Extensions/x",
+            "Bookmarks",
+        ] {
+            write(&profile.join(name), b"x");
+        }
+
+        let mut files = profile_files(
+            &profile,
+            &[BrowserDataType::Cache, BrowserDataType::Cookies],
+        )
+        .expect("collect");
+        files.sort();
+
+        assert_eq!(files, [profile.join("Cache/data"), profile.join("Cookies")]);
     }
 
     #[test]
@@ -753,7 +879,7 @@ mod tests {
         write(&outside.join("secret.txt"), b"secret payload");
         std::os::unix::fs::symlink(&outside, profile.join("link_dir")).expect("create symlink");
 
-        let files = collect(&profile, &[BrowserDataType::Profile]).expect("collect");
+        let files = collected(&profile, &[BrowserDataType::Profile]).expect("collect");
 
         assert_eq!(files, vec![profile.join("real.txt")]);
         assert!(
@@ -782,7 +908,7 @@ mod tests {
         write(&locked.join("inside.txt"), b"inside");
         std::fs::set_permissions(&locked, std::fs::Permissions::from_mode(0o000)).expect("chmod 0");
 
-        let error = collect(&profile, &[BrowserDataType::Profile]).expect_err("must fail");
+        let error = collected(&profile, &[BrowserDataType::Profile]).expect_err("must fail");
         assert!(
             error.contains("browser data collection failed"),
             "unexpected error: {error}"
@@ -813,7 +939,7 @@ mod tests {
             "the fixed-name symlink must be skipped"
         );
 
-        let files = collect(&profile, &[BrowserDataType::Cookies]).expect("collect");
+        let files = collected(&profile, &[BrowserDataType::Cookies]).expect("collect");
 
         let mut expected = vec![profile.join("Cookies"), profile.join("Network/Cookies")];
         expected.sort();

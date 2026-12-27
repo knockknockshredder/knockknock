@@ -106,7 +106,7 @@ fn has_processes(system: &mut impl System) -> bool {
 /// asks or ends anything, and an unknown state counts as not closed. The first
 /// call looks at every process, so a renamed program is still noticed; later
 /// calls open only what the installation's file names allow.
-pub(crate) fn closed_check<'a>(
+pub fn closed_check<'a>(
     browser_id: &str,
     profiles: &'a [PathBuf],
 ) -> impl Fn() -> bool + Send + Sync + 'a {
