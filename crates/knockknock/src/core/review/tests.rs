@@ -225,3 +225,22 @@ fn roots(run: &Run) -> Vec<&str> {
         .map(|root| root.path.as_str())
         .collect()
 }
+
+/// Prints how long the review of items chosen one by one takes.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn many_items_in_one_review() {
+    const FILES: usize = 8_000;
+    let fixture = Fixture::new();
+    let items: Vec<Item> = (0..FILES)
+        .map(|number| fixture.file(&format!("files/{number:06}")))
+        .collect();
+    let id = fixture.preset("many", &items);
+
+    let start = std::time::Instant::now();
+    let review = fixture.review(&[&id]);
+    let reviewed = start.elapsed();
+
+    assert_eq!(review.items().len(), FILES);
+    eprintln!("{FILES} items: reviewed in {reviewed:?}");
+}

@@ -6,7 +6,7 @@ use std::path::Path;
 use knockknock_engine::browser::paths::browser_by_id;
 use knockknock_engine::shredder::policy::ProtectedLocations;
 use knockknock_engine::shredder::review::{
-    BrowserToClose, DeletionReview, ReviewBrowser, ReviewRequest,
+    BrowserToClose, DeletionReview, ForecastItem, ReviewBrowser, ReviewRequest,
 };
 use knockknock_engine::shredder::types::DeletionPolicy;
 use knockknock_engine::trash::{item_key, BinSelection};
@@ -90,11 +90,7 @@ pub(super) fn build(shared: &Shared, id: ReviewId, source: Source) -> Result<Fro
         &protection,
     );
 
-    let verdicts = Verdicts {
-        engine: &engine,
-        profiles: &profiles,
-        trash_empty: selection.is_empty(),
-    };
+    let verdicts = Verdicts::new(&engine, &profiles, selection.is_empty());
     let mut items = entries(&selected, &verdicts);
     for (index, entry) in items.iter_mut().enumerate() {
         entry.target_id = index.to_string();
@@ -132,7 +128,7 @@ pub(super) fn build(shared: &Shared, id: ReviewId, source: Source) -> Result<Fro
                 .map(|item| (&item.path, item.reason)),
         )
         .filter(|(path, _)| {
-            !listed.contains(*path) && !engine.forecast.iter().any(|item| item.path == **path)
+            !listed.contains(*path) && !verdicts.forecast.contains_key(path.as_str())
         })
         .map(|(path, reason)| (path.clone(), reason))
         .collect();
@@ -238,14 +234,14 @@ fn selected(mut presets: Vec<Preset>, source: Source) -> Vec<Preset> {
     match source {
         Source::Presets(ids) => presets.retain(|preset| ids.contains(&preset.id)),
         Source::Retry(retry) => {
+            let again: HashSet<(&PresetId, &Item)> = retry
+                .items
+                .iter()
+                .map(|(from, item)| (from, item))
+                .collect();
             for preset in &mut presets {
                 let id = &preset.id;
-                preset.items.retain(|item| {
-                    retry
-                        .items
-                        .iter()
-                        .any(|(from, again)| from == id && again == item)
-                });
+                preset.items.retain(|item| again.contains(&(id, item)));
             }
         }
     }
@@ -287,25 +283,56 @@ fn refused_profile(
     }
 }
 
-/// What the engine's review and the profile checks say about one item.
+/// What the engine's review and the profile checks say about one item, by path:
+/// searching the report once for each item grows with the square of the
+/// selection. A path reported twice keeps what was said first.
 struct Verdicts<'a> {
-    engine: &'a DeletionReview,
+    blocked: HashMap<&'a str, FailureReason>,
+    forecast: HashMap<&'a str, &'a ForecastItem>,
+    protected: HashMap<&'a str, FailureReason>,
     profiles: &'a [(&'a Item, Option<FailureReason>)],
     trash_empty: bool,
 }
 
-impl Verdicts<'_> {
+/// The values of the first entry for each path.
+fn by_path<'a, V>(found: impl Iterator<Item = (&'a String, V)>) -> HashMap<&'a str, V> {
+    let mut map = HashMap::new();
+    for (path, value) in found {
+        map.entry(path.as_str()).or_insert(value);
+    }
+    map
+}
+
+impl<'a> Verdicts<'a> {
+    fn new(
+        engine: &'a DeletionReview,
+        profiles: &'a [(&'a Item, Option<FailureReason>)],
+        trash_empty: bool,
+    ) -> Self {
+        Verdicts {
+            blocked: by_path(engine.blocked.iter().map(|item| (&item.path, item.reason))),
+            forecast: by_path(engine.forecast.iter().map(|item| (&item.path, item))),
+            protected: by_path(
+                engine
+                    .protected
+                    .iter()
+                    .map(|item| (&item.path, item.reason)),
+            ),
+            profiles,
+            trash_empty,
+        }
+    }
+
     /// The item as a run would take it, or why no run takes it.
     fn of(&self, item: &Item) -> Result<Item, Excluded> {
         match item {
             Item::Path { path, kind } => {
-                if let Some(blocked) = self.engine.blocked.iter().find(|item| item.path == *path) {
-                    return Err(Excluded::Refused(blocked.reason));
+                if let Some(reason) = self.blocked.get(path.as_str()) {
+                    return Err(Excluded::Refused(*reason));
                 }
                 // Only what will be deleted has a forecast; a protected
                 // location without one stays.
-                let Some(forecast) = self.engine.forecast.iter().find(|item| item.path == *path)
-                else {
+                let Some(forecast) = self.forecast.get(path.as_str()) else {
                     let reason = self.protected(item).unwrap_or(FailureReason::Io);
                     return Err(Excluded::Refused(reason));
                 };
@@ -334,11 +361,7 @@ impl Verdicts<'_> {
         let Item::Path { path, .. } = item else {
             return None;
         };
-        self.engine
-            .protected
-            .iter()
-            .find(|protected| protected.path == *path)
-            .map(|protected| protected.reason)
+        self.protected.get(path.as_str()).copied()
     }
 
     fn entry(&self, preset: &PresetId, item: &Item) -> ReviewItem {
@@ -348,10 +371,8 @@ impl Verdicts<'_> {
         };
         let forecast = match item {
             Item::Path { path, .. } if status == Status::Included => self
-                .engine
                 .forecast
-                .iter()
-                .find(|forecast| forecast.path == *path)
+                .get(path.as_str())
                 .and_then(|forecast| forecast.reason),
             _ => None,
         };
@@ -387,18 +408,13 @@ fn entries(selected: &[Preset], verdicts: &Verdicts) -> Vec<ReviewItem> {
         verdicts.of(&others[place.preset][place.item]).is_ok()
     });
 
-    let mut entries: Vec<ReviewItem> = Vec::new();
+    let mut entries = Entries::default();
     let mut at: HashMap<(usize, usize), usize> = HashMap::new();
     // What stands for itself first: what shares with it may be listed earlier.
     for (preset, shares) in shares.iter().enumerate() {
         for (item, share) in shares.iter().enumerate() {
             if *share == Share::Counts {
-                let index = own_entry(
-                    &mut entries,
-                    verdicts,
-                    &selected[preset].id,
-                    &others[preset][item],
-                );
+                let index = entries.own(verdicts, &selected[preset].id, &others[preset][item]);
                 at.insert((preset, item), index);
             }
         }
@@ -416,23 +432,23 @@ fn entries(selected: &[Preset], verdicts: &Verdicts) -> Vec<ReviewItem> {
                     Some(entry)
                         if verdict
                             .as_ref()
-                            .is_ok_and(|item| same_kind(item, &entries[entry].item)) =>
+                            .is_ok_and(|item| same_kind(item, &entries.list[entry].item)) =>
                     {
-                        entries[entry].holders.push((id.clone(), item.clone()));
+                        entries.hold(entry, id, item);
                     }
                     Some(_) => {}
                     None => {
-                        own_entry(&mut entries, verdicts, id, item);
+                        entries.own(verdicts, id, item);
                     }
                 },
                 Share::Inside(outer) => match found(outer) {
                     // What no run takes by itself is said so, not hidden. A
                     // changed kind stops nothing: the folder takes it along.
                     Some(entry) if goes_along(&verdict) => {
-                        entries[entry].covered.push((id.clone(), item.clone()));
+                        entries.list[entry].covered.push((id.clone(), item.clone()));
                     }
                     _ => {
-                        own_entry(&mut entries, verdicts, id, item);
+                        entries.own(verdicts, id, item);
                     }
                 },
             }
@@ -440,31 +456,43 @@ fn entries(selected: &[Preset], verdicts: &Verdicts) -> Vec<ReviewItem> {
     }
     for preset in selected {
         for item in preset.items.iter().filter(is_profile) {
-            own_entry(&mut entries, verdicts, &preset.id, item);
+            entries.own(verdicts, &preset.id, item);
         }
     }
-    entries
+    entries.list
 }
 
-/// The entry of exactly this item, made if there is none. Returns where it is.
-fn own_entry(
-    entries: &mut Vec<ReviewItem>,
-    verdicts: &Verdicts,
-    preset: &PresetId,
-    item: &Item,
-) -> usize {
-    let listed = entries
-        .iter()
-        .position(|entry| entry.holders.iter().any(|(_, held)| held == item));
-    match listed {
-        Some(index) => {
-            entries[index].holders.push((preset.clone(), item.clone()));
-            index
+/// The entries made so far, and the first one that holds each item.
+#[derive(Default)]
+struct Entries {
+    list: Vec<ReviewItem>,
+    held: HashMap<Item, usize>,
+}
+
+impl Entries {
+    /// The entry of exactly this item, made if there is none. Returns where it
+    /// is.
+    fn own(&mut self, verdicts: &Verdicts, preset: &PresetId, item: &Item) -> usize {
+        match self.held.get(item) {
+            Some(&index) => {
+                self.hold(index, preset, item);
+                index
+            }
+            None => {
+                self.list.push(verdicts.entry(preset, item));
+                let index = self.list.len() - 1;
+                self.held.insert(item.clone(), index);
+                index
+            }
         }
-        None => {
-            entries.push(verdicts.entry(preset, item));
-            entries.len() - 1
-        }
+    }
+
+    fn hold(&mut self, index: usize, preset: &PresetId, item: &Item) {
+        self.list[index]
+            .holders
+            .push((preset.clone(), item.clone()));
+        let first = self.held.entry(item.clone()).or_insert(index);
+        *first = index.min(*first);
     }
 }
 
