@@ -21,6 +21,7 @@ use crate::core::scan::{Event, Places, Scanner};
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind};
 
+mod after;
 mod browsers;
 mod cleanup;
 mod recovery;
@@ -386,7 +387,6 @@ fn a_run_deletes_what_was_reviewed_and_reports_each_step() {
     fs::create_dir(fixture.root.join("folder")).unwrap();
     fs::write(&inside, b"content").unwrap();
     fixture.add(item(&fixture.root.join("folder"), PathKind::Directory));
-    let presets = fixture.presets.presets();
 
     let events = fixture.run(&fixture.review(), None);
 
@@ -430,8 +430,8 @@ fn a_run_deletes_what_was_reviewed_and_reports_each_step() {
     let finished = finished(&events);
     assert!(!finished.stopped && finished.retry.is_none() && finished.left_out.is_empty());
     assert!(statuses(finished).into_iter().all(deleted));
-    // Taking finished items out of the presets is not the run's job.
-    assert_eq!(fixture.presets.presets(), presets);
+    // What is gone left the preset.
+    assert!(fixture.presets.presets()[0].items.is_empty());
 }
 
 /// The start was refused: nothing is deleted and the same review still starts.

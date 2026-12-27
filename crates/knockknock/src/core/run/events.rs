@@ -17,7 +17,7 @@ pub use knockknock_engine::shredder::root_execution::types::{
 };
 pub use knockknock_engine::shredder::types::{FileOutcome, RecoverableReason, WriteCheckOutcome};
 
-use super::Cleanup;
+use super::{Cleanup, ListUpdate, Totals};
 use crate::core::review::{LeftOut, Retry};
 use crate::core::scan::{EntryName, FailureReason};
 
@@ -93,6 +93,9 @@ pub struct Finished {
     pub trash: Vec<TrashEntry>,
     /// Apart from `end`: it never changes a deletion result.
     pub cleanup: Cleanup,
+    /// What left the presets. Apart from `end` as well.
+    pub list: ListUpdate,
+    pub totals: Totals,
     /// A new review of what is not known to be deleted.
     pub retry: Option<Retry>,
 }
@@ -122,8 +125,19 @@ pub enum End {
 pub struct TrashEntry {
     /// `None` when it was no longer listed, and for a name list of a bin.
     pub name: Option<EntryName>,
+    pub left: TrashLeft,
     /// The engine's result. Its paths are those in the bin.
     pub result: RootResultDto,
+}
+
+/// What of an entry is not gone for good.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrashLeft {
+    /// Its content: not deleted, or perhaps recoverable.
+    Content,
+    /// The content is gone. A record that holds the deleted name is not, so a
+    /// new review of the Trash does not find the entry again.
+    Record,
 }
 
 /// The `path` of the Trash is empty.

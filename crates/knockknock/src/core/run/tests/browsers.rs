@@ -31,7 +31,7 @@ fn profile_item(browser: &str, path: &Path) -> Item {
     }
 }
 
-fn chrome(fixture: &Fixture) -> PathBuf {
+pub(super) fn chrome(fixture: &Fixture) -> PathBuf {
     profile(fixture, "chrome", "chrome/Default")
 }
 

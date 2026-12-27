@@ -44,6 +44,10 @@ impl FakeTrash {
         }
     }
 
+    pub fn fail_listing(&mut self) {
+        self.list_error = Some(TrashReason::Io);
+    }
+
     fn id(&self, name: &str) -> String {
         let change = u32::from(self.changed.contains(name));
         format!("item:7.{change}:{name}")
@@ -126,12 +130,47 @@ pub(super) fn stand_in(trash: &Arc<Mutex<FakeTrash>>, hooks: &Arc<Hooks>) -> Tra
                     }
                 }
                 let request = ExecuteRootsRequest { roots: requests };
-                let mut batch = engine(request, policy, protection, progress, cancel, journal);
-                for item in batch.roots.iter().filter(|item| item.root_removed) {
-                    let name = Path::new(&item.requested_path).file_name().unwrap();
-                    let mut record = OsString::from(name);
-                    record.push(".trashinfo");
-                    let _ = fs::remove_file(delete.lock().unwrap().info.join(record));
+                let mut batch = engine(
+                    request,
+                    policy,
+                    protection,
+                    progress.clone(),
+                    cancel,
+                    journal,
+                );
+                // The record follows only once the content is gone, and can only
+                // make the result worse.
+                let records = batch.roots.iter().filter(|item| item.root_removed);
+                let records = records
+                    .map(|item| {
+                        let name = Path::new(&item.requested_path).file_name().unwrap();
+                        let mut record = OsString::from(name);
+                        record.push(".trashinfo");
+                        let path = delete.lock().unwrap().info.join(record);
+                        ExecuteRootRequest {
+                            target_id: item.target_id.clone(),
+                            path: path.to_str().unwrap().to_string(),
+                            kind: TargetKind::File,
+                        }
+                    })
+                    .filter(|record| Path::new(&record.path).exists())
+                    .collect();
+                let records = engine(
+                    ExecuteRootsRequest { roots: records },
+                    policy,
+                    protection,
+                    progress,
+                    &CancellationToken::new(),
+                    journal,
+                );
+                for record in records.roots {
+                    let item = batch
+                        .roots
+                        .iter_mut()
+                        .find(|item| item.target_id == record.target_id)
+                        .unwrap();
+                    item.status = item.status.max(record.status);
+                    item.failures.extend(record.failures);
                 }
                 for target_id in gone {
                     let mut item = blank(&target_id, DRIVE, RootStatus::Failed, TargetKind::File);
@@ -151,7 +190,7 @@ pub(super) fn stand_in(trash: &Arc<Mutex<FakeTrash>>, hooks: &Arc<Hooks>) -> Tra
 
 /// An entry of the bin with its record. The stored name differs from the
 /// original one, so that a name is seen to come from the record.
-fn put(fixture: &Fixture, original: &str) -> PathBuf {
+pub(super) fn put(fixture: &Fixture, original: &str) -> PathBuf {
     let trash = fixture.trash.lock().unwrap();
     let stored = format!("stored-{original}");
     let path = trash.files.join(&stored);

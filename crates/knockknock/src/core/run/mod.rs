@@ -3,17 +3,20 @@
 //! - `browsers`: the browser profiles of a run.
 //! - `cleanup`: the free-space cleanup at the end of a run.
 //! - `events`: what a run tells the interface.
+//! - `outcome`: what leaves the presets after a run, and its totals.
 //! - `recovery`: what an earlier start left part way.
 //! - `trash`: the Recycle Bin or Trash of a run.
 //!
 //! One run at a time. It takes its items from a frozen review and nowhere else,
 //! and asks for the PIN itself, whatever a view does. Files and folders go
 //! first, then the browser profiles, then the Trash, then, with consent, the
-//! free-space cleanup.
+//! free-space cleanup. What is gone leaves the presets right after the files
+//! and folders.
 
 mod browsers;
 mod cleanup;
 mod events;
+mod outcome;
 mod recovery;
 #[cfg(test)]
 mod tests;
@@ -36,6 +39,7 @@ use knockknock_engine::shredder::{execute_roots_core, ProgressReporter};
 
 pub use cleanup::{Cleanup, CleanupStatus, CleanupStepDto, Consents};
 pub use events::*;
+pub use outcome::{FileTotals, ListUpdate, Tally, Totals};
 pub use recovery::{Unfinished, UnfinishedError, UnfinishedReason, UnfinishedRecord};
 
 use browsers::Browsers;
@@ -289,7 +293,11 @@ impl Runner {
                 Err(_) => unknown = broke(&run),
             }
         }
+        // Before the browsers and the Trash, so that as little time as possible
+        // lies between a deletion and the saved list that no longer has it.
+        let list = outcome::drop_removed(&self.0.presets, &run, &items);
         let mut entries = Vec::new();
+        let mut trash_tally = None;
         let phase = Phase {
             browsers: &self.0.browsers,
             trash: &self.0.trash,
@@ -316,7 +324,13 @@ impl Runner {
         }
         if unknown.is_empty() {
             let done = catch_unwind(AssertUnwindSafe(|| {
-                phase.delete_trash(&mut run, &mut items, &mut removed, &mut entries)
+                phase.delete_trash(
+                    &mut run,
+                    &mut items,
+                    &mut removed,
+                    &mut entries,
+                    &mut trash_tally,
+                )
             }));
             if let (Err(_), Some(target)) = (done, &run.trash_target) {
                 unknown.push(UnknownItem {
@@ -343,6 +357,7 @@ impl Runner {
             .chain(unknown.iter().map(|item| item.target_id.as_str()))
             .collect();
         let retry = (!unfinished.is_empty()).then(|| run.retry(&unfinished));
+        let totals = Totals::of(&run, &items, &unknown, trash_tally);
         let consented = consents.free_space_cleanup && run.free_space_offered;
         let (run_ids, cleanup) = removed.trim(&self.0.clean, consented, &slot.cancel, &events);
         let end = if unknown.is_empty() {
@@ -364,6 +379,8 @@ impl Runner {
             left_out: run.left_out,
             trash: entries,
             cleanup,
+            list,
+            totals,
             retry,
         })));
     }

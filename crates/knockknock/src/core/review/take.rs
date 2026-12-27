@@ -101,6 +101,19 @@ impl Run {
         }
     }
 
+    /// The paths the deletion of this target takes: its own, and those of the
+    /// selected items inside it.
+    pub fn paths<'a>(&'a self, target_id: &'a str) -> impl Iterator<Item = &'a str> {
+        self.listed
+            .iter()
+            .filter(move |(target, _)| target == target_id)
+            .flat_map(|(_, items)| items)
+            .filter_map(|(_, item)| match item {
+                Item::Path { path, .. } => Some(path.as_str()),
+                _ => None,
+            })
+    }
+
     /// `unfinished`: the target ids that failed or were not started.
     pub fn retry(&self, unfinished: &[&str]) -> Retry {
         let items = self

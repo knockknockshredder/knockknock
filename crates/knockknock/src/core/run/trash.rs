@@ -18,7 +18,7 @@ use knockknock_engine::trash::{delete, list, BinSelection};
 
 use super::{
     add_up, blank, FileFailureDto, Halt, Phase, Removed, RootResultDto, RootStatus, RunEvent,
-    TrashEntry,
+    Tally, TrashEntry, TrashLeft,
 };
 use crate::core::review::{LeftOutReason, Run};
 use crate::core::scan::{trash_failure, EntryName, ListedBin, Protection, TrashReason};
@@ -70,11 +70,12 @@ impl Phase<'_> {
         items: &mut Vec<RootResultDto>,
         removed: &mut Removed,
         entries: &mut Vec<TrashEntry>,
+        tally: &mut Option<Tally>,
     ) {
         let Some(target_id) = run.trash_target.clone() else {
             return;
         };
-        let result = match self.emptied(run, &target_id, removed, entries) {
+        let result = match self.emptied(run, &target_id, removed, entries, tally) {
             Ok(result) => result,
             Err(Halt::Stopped) => item(&target_id, RootStatus::NotStarted),
             Err(Halt::Removed) => {
@@ -93,6 +94,7 @@ impl Phase<'_> {
         target_id: &str,
         removed: &mut Removed,
         entries: &mut Vec<TrashEntry>,
+        tally: &mut Option<Tally>,
     ) -> Result<RootResultDto, Halt> {
         if let Some(halt) = self.halt(run, &run.trash_holders) {
             return Err(halt);
@@ -123,6 +125,7 @@ impl Phase<'_> {
             removed.add(&batch);
         }
         run.trash_unfinished = unfinished(&batch.roots);
+        *tally = Some(Tally::of_entries(&batch.roots, reviewed(&run.bins)));
         let status = batch.roots.iter().map(|root| root.status).max();
         // Without a single report nothing is known to be deleted.
         let mut result = item(target_id, status.unwrap_or(RootStatus::Failed));
@@ -132,6 +135,7 @@ impl Phase<'_> {
             .filter(|root| root.status != RootStatus::Overwritten)
             .map(|root| TrashEntry {
                 name: names.remove(&root.target_id),
+                left: TrashLeft::of(root),
                 result: root.clone(),
             })
             .collect();
@@ -172,6 +176,11 @@ impl Phase<'_> {
         }
         Ok(Some(names))
     }
+}
+
+/// How many entries of the bins a run takes.
+pub(super) fn reviewed(bins: &[BinSelection]) -> usize {
+    bins.iter().map(|bin| bin.items.len()).sum()
 }
 
 /// The Trash that could not be listed: nothing of it was deleted.
