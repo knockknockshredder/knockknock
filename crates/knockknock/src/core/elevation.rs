@@ -36,6 +36,11 @@ pub enum Unavailable {
     /// Only Windows has it.
     NotSupported,
     AlreadyElevated,
+    /// The prompt would start the copy under another account, and that copy
+    /// would work on the other account's bins and browsers.
+    OtherAccount,
+    /// The account the copy would run under cannot be read.
+    AccountUnreadable,
     /// No item of the run failed with permission denied.
     NothingDenied,
 }
@@ -82,9 +87,9 @@ impl From<RestartHoldError> for RestartError {
 
 /// The operating system, so that no test opens a prompt.
 pub(super) trait System: Send + Sync {
-    /// Whether this copy has admin rights; `None` where the app cannot restart
-    /// itself with them.
-    fn elevated(&self) -> Option<bool>;
+    /// Whether the prompt would start a copy with admin rights for this same
+    /// user.
+    fn may_restart(&self) -> Result<(), Unavailable>;
 
     /// Blocks while the prompt is open.
     fn run_as_admin(&self, program: &Path, argument: &str) -> Result<(), RestartError>;
@@ -95,8 +100,8 @@ struct Unsupported;
 
 #[cfg(not(windows))]
 impl System for Unsupported {
-    fn elevated(&self) -> Option<bool> {
-        None
+    fn may_restart(&self) -> Result<(), Unavailable> {
+        Err(Unavailable::NotSupported)
     }
 
     fn run_as_admin(&self, _: &Path, _: &str) -> Result<(), RestartError> {
@@ -124,11 +129,7 @@ impl Elevation {
 
     /// Whether to offer the restart, for the `end` of a finished run.
     pub fn offer(&self, end: &End) -> Result<(), Unavailable> {
-        match self.system.elevated() {
-            None => return Err(Unavailable::NotSupported),
-            Some(true) => return Err(Unavailable::AlreadyElevated),
-            Some(false) => {}
-        }
+        self.system.may_restart()?;
         let (End::Reported { items, .. } | End::Broke { items, .. }) = end;
         let denied = items.iter().any(|item| {
             item.status == RootStatus::Failed

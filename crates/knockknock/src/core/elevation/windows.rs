@@ -4,28 +4,34 @@ use std::ffi::OsStr;
 use std::os::windows::ffi::OsStrExt as _;
 use std::path::Path;
 
-use windows_sys::Win32::Foundation::{CloseHandle, GetLastError, ERROR_CANCELLED, HANDLE};
+use windows_sys::Win32::Foundation::{
+    CloseHandle, GetLastError, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
+};
 use windows_sys::Win32::Security::{
-    GetTokenInformation, TokenElevation, TOKEN_ELEVATION, TOKEN_QUERY,
+    GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeLimited,
+    TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
 };
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
+use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
 use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use super::{RestartError, System};
+use super::{RestartError, System, Unavailable};
 
 pub(super) struct Windows;
 
 impl System for Windows {
-    fn elevated(&self) -> Option<bool> {
-        // An unreadable token counts as not elevated: the offer then only leads
-        // to the prompt of the system.
-        Some(token_is_elevated().unwrap_or(false))
+    fn may_restart(&self) -> Result<(), Unavailable> {
+        may_restart(
+            token_value::<TOKEN_ELEVATION>(TokenElevation).map(|token| token.TokenIsElevated != 0),
+            token_value::<TOKEN_ELEVATION_TYPE>(TokenElevationType),
+            administrator_protection(),
+        )
     }
 
     /// The program is passed as its own string, never as part of a command
@@ -78,32 +84,74 @@ impl System for Windows {
     }
 }
 
+/// The prompt elevates this same user only from the limited half of an
+/// administrator's token. A standard user has to give another account's
+/// password, and under Administrator protection Windows elevates into a hidden
+/// account of its own. What cannot be read is not offered.
+pub(super) fn may_restart(
+    elevated: Option<bool>,
+    kind: Option<TOKEN_ELEVATION_TYPE>,
+    administrator_protection: Option<bool>,
+) -> Result<(), Unavailable> {
+    if elevated == Some(true) {
+        return Err(Unavailable::AlreadyElevated);
+    }
+    match (elevated, kind, administrator_protection) {
+        (Some(_), Some(kind), Some(false)) if kind == TokenElevationTypeLimited => Ok(()),
+        (Some(_), Some(_), Some(_)) => Err(Unavailable::OtherAccount),
+        _ => Err(Unavailable::AccountUnreadable),
+    }
+}
+
+/// Whether Administrator protection is on; `None` if that cannot be read.
+fn administrator_protection() -> Option<bool> {
+    let key = wide(r"SOFTWARE\Microsoft\Windows\CurrentVersion\Policies\System".as_ref());
+    let name = wide("TypeOfAdminApprovalMode".as_ref());
+    let mut mode = 0u32;
+    let mut size = std::mem::size_of::<u32>() as u32;
+    // SAFETY: both strings are NUL terminated, `mode` is writable for `size`,
+    // and only a DWORD is accepted into it.
+    let read = unsafe {
+        RegGetValueW(
+            HKEY_LOCAL_MACHINE,
+            key.as_ptr(),
+            name.as_ptr(),
+            RRF_RT_REG_DWORD,
+            std::ptr::null_mut(),
+            (&raw mut mode).cast(),
+            &mut size,
+        )
+    };
+    match read {
+        // 2 is "Admin Approval Mode with Administrator protection".
+        ERROR_SUCCESS => Some(mode == 2),
+        // Not configured: Windows without the feature.
+        ERROR_FILE_NOT_FOUND => Some(false),
+        _ => None,
+    }
+}
+
 fn wide(text: &OsStr) -> Vec<u16> {
     text.encode_wide().chain([0]).collect()
 }
 
-fn token_is_elevated() -> Option<bool> {
+/// One fixed-size fact of this process's token. `T` must be the plain data type
+/// that `class` returns.
+fn token_value<T: Default>(class: TOKEN_INFORMATION_CLASS) -> Option<T> {
     let mut token: HANDLE = std::ptr::null_mut();
     // SAFETY: the pseudo handle of this process is always valid, and `token` is
     // writable.
     if unsafe { OpenProcessToken(GetCurrentProcess(), TOKEN_QUERY, &mut token) } == 0 {
         return None;
     }
-    let mut elevation = TOKEN_ELEVATION { TokenIsElevated: 0 };
-    let size = std::mem::size_of::<TOKEN_ELEVATION>() as u32;
+    let mut value = T::default();
+    let size = std::mem::size_of::<T>() as u32;
     let mut written = 0;
-    // SAFETY: the buffer is writable for the size passed with it, and it has the
-    // type that TokenElevation returns.
-    let read = unsafe {
-        GetTokenInformation(
-            token,
-            TokenElevation,
-            (&raw mut elevation).cast(),
-            size,
-            &mut written,
-        )
-    };
+    // SAFETY: the buffer is writable for the size passed with it, and the
+    // callers pass the type that their class returns.
+    let read =
+        unsafe { GetTokenInformation(token, class, (&raw mut value).cast(), size, &mut written) };
     // SAFETY: opened above and closed exactly once.
     unsafe { CloseHandle(token) };
-    (read != 0).then_some(elevation.TokenIsElevated != 0)
+    (read != 0).then_some(value)
 }

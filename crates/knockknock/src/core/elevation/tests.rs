@@ -27,13 +27,13 @@ struct Prompt {
 }
 
 struct Windows {
-    elevated: Option<bool>,
+    may: Result<(), Unavailable>,
     prompt: Arc<Prompt>,
 }
 
 impl System for Windows {
-    fn elevated(&self) -> Option<bool> {
-        self.elevated
+    fn may_restart(&self) -> Result<(), Unavailable> {
+        self.may
     }
 
     fn run_as_admin(&self, program: &Path, argument: &str) -> Result<(), RestartError> {
@@ -58,10 +58,10 @@ struct Fixture {
 impl Fixture {
     /// A copy without admin rights on Windows, with no first choice made.
     fn new() -> Self {
-        Self::on(Some(false))
+        Self::on(Ok(()))
     }
 
-    fn on(elevated: Option<bool>) -> Self {
+    fn on(may: Result<(), Unavailable>) -> Self {
         let temp = temp_dir();
         let dir = DataDir::new(temp.path().join("data"));
         dir.lock().unwrap();
@@ -70,7 +70,7 @@ impl Fixture {
         let runner = Runner::new(dir.clone(), presets.clone(), reviews);
         let prompt = Arc::new(Prompt::default());
         let system = Windows {
-            elevated,
+            may,
             prompt: prompt.clone(),
         };
         let elevation = Elevation::with(runner, Box::new(system));
@@ -194,12 +194,14 @@ fn offered_only_after_an_item_failed_with_permission_denied() {
 }
 
 #[test]
-fn not_offered_elsewhere_or_to_an_elevated_copy_and_then_never_asked() {
-    for (elevated, why) in [
-        (None, Unavailable::NotSupported),
-        (Some(true), Unavailable::AlreadyElevated),
+fn not_offered_where_the_system_says_no_and_then_never_asked() {
+    for why in [
+        Unavailable::NotSupported,
+        Unavailable::AlreadyElevated,
+        Unavailable::OtherAccount,
+        Unavailable::AccountUnreadable,
     ] {
-        let fixture = Fixture::on(elevated).without_pin();
+        let fixture = Fixture::on(Err(why)).without_pin();
 
         assert_eq!(fixture.elevation.offer(&denied()), Err(why));
         assert!(matches!(
@@ -370,4 +372,38 @@ fn a_started_restart_leaves_the_old_copy_unable_to_write() {
     assert!(fixture.folder_is_held(), "held until the process ends");
     assert!(matches!(fixture.restart(), Err(RestartError::Underway)));
     assert_eq!(fixture.asked(), 1);
+}
+
+/// Only the half token of an administrator leads to a prompt for that same user.
+#[cfg(windows)]
+#[test]
+fn offered_only_where_the_elevated_copy_is_the_same_user() {
+    use super::windows::may_restart;
+    use windows_sys::Win32::Security::{
+        TokenElevationTypeDefault as STANDARD, TokenElevationTypeFull as FULL,
+        TokenElevationTypeLimited as LIMITED,
+    };
+    let (no, yes) = (Some(false), Some(true));
+    let other = Err(Unavailable::OtherAccount);
+    let unread = Err(Unavailable::AccountUnreadable);
+    let elevated = Err(Unavailable::AlreadyElevated);
+
+    for (facts, expected) in [
+        ((no, Some(LIMITED), no), Ok(())),
+        // A standard user: the prompt asks for another account's password.
+        ((no, Some(STANDARD), no), other),
+        // Administrator protection elevates into a hidden account of its own.
+        ((no, Some(LIMITED), yes), other),
+        ((yes, Some(FULL), no), elevated),
+        ((yes, Some(STANDARD), no), elevated),
+        ((None, Some(LIMITED), no), unread),
+        ((no, None, no), unread),
+        ((no, Some(LIMITED), None), unread),
+    ] {
+        assert_eq!(
+            may_restart(facts.0, facts.1, facts.2),
+            expected,
+            "{facts:?}"
+        );
+    }
 }

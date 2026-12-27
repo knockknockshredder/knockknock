@@ -1,5 +1,5 @@
 use super::*;
-use crate::core::elevation::{Elevation, RestartError, System};
+use crate::core::elevation::{Elevation, RestartError, System, Unavailable};
 
 /// Answers for the administrator prompt, and may look on while it is open.
 struct Prompt(Box<Answering>);
@@ -7,8 +7,8 @@ struct Prompt(Box<Answering>);
 type Answering = dyn Fn() -> Result<(), RestartError> + Send + Sync;
 
 impl System for Prompt {
-    fn elevated(&self) -> Option<bool> {
-        Some(false)
+    fn may_restart(&self) -> Result<(), Unavailable> {
+        Ok(())
     }
 
     fn run_as_admin(&self, _: &Path, _: &str) -> Result<(), RestartError> {
