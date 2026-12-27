@@ -1,0 +1,185 @@
+//! The heatmap and the line that explains it.
+
+use std::rc::Rc;
+
+use gpui_kit::{
+    canvas, div, prelude::*, px, Bounds, ClickEvent, Context, IntoElement, MouseMoveEvent, Pixels,
+    Point, Role, SharedString, Window,
+};
+
+use super::app::Shredder;
+use super::format;
+use super::map;
+use super::run::Mode;
+use super::theme;
+
+/// The map's last layout and where it was painted, for hit testing.
+pub(super) struct MapCache {
+    bounds: Bounds<Pixels>,
+    layout: Rc<map::Layout>,
+    version: u64,
+}
+
+impl Shredder {
+    pub(super) fn pointer_moved(
+        &mut self,
+        at: Point<Pixels>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        let width = f32::from(window.viewport_size().width).max(1.);
+        self.light.aim = (f32::from(at.x) / width).clamp(0., 1.);
+        self.pointer = Some(at);
+        self.request_frame(window, cx);
+    }
+    fn map_item_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let cache = self.map.borrow();
+        let cache = cache.as_ref()?;
+        let inside = at - cache.bounds.origin;
+        cache.layout.item_at(inside.x.into(), inside.y.into())
+    }
+    fn hint(&self) -> String {
+        if let Mode::Done(_) = self.mode {
+            let (_, failed, waiting) = self.tally();
+            return if failed + waiting > 0 {
+                "Bright red: still here. Dark red: may be recoverable. Grey: not started".into()
+            } else {
+                "Nothing left".into()
+            };
+        }
+        if let Some(i) = self.hovered {
+            let item = self.selection.item(&self.presets, i);
+            let size = item.bytes.map(|b| format!(", {}", format::size(b)));
+            return format!(
+                "{}, {}{}",
+                item.name,
+                format::files(item.files),
+                size.unwrap_or_default()
+            );
+        }
+        match self.map.borrow().as_ref().map(|c| c.layout.files_per_cell) {
+            Some(n) if n > 1 => format!("Each square is {}", format::files(n)),
+            _ => "Each square is a file".into(),
+        }
+    }
+    pub(super) fn render_map(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let multi = self.selected.len() > 1;
+        let labels: Vec<(SharedString, u64)> = if multi {
+            self.selection
+                .parts
+                .iter()
+                .filter(|part| !part.items.is_empty())
+                .map(|part| (self.preset_name(part.preset), part.files))
+                .collect()
+        } else {
+            Vec::new()
+        };
+        let selection = self.selection.clone();
+        let cache = self.map.clone();
+        let version = self.version;
+        let (light, pointer) = (self.light, self.pointer);
+        let (hovered, hovered_panel) = (self.hovered, self.hovered_panel);
+        let (front, running) = (self.front(), self.running());
+        let view = cx.entity().entity_id();
+
+        let squares = canvas(
+            move |bounds, _, cx| {
+                let width = f32::from(bounds.size.width);
+                let height = f32::from(bounds.size.height);
+                let mut cache = cache.borrow_mut();
+                let fresh = cache.as_ref().is_some_and(|c| {
+                    c.version == version && c.layout.width == width && c.layout.height == height
+                });
+                if !fresh {
+                    let parts: Vec<_> = selection.parts.iter().map(|p| p.items.clone()).collect();
+                    let layout = map::layout(&selection.squares, &parts, width, height, multi);
+                    // The hint above was built from the old layout.
+                    if cache
+                        .as_ref()
+                        .is_none_or(|c| c.layout.files_per_cell != layout.files_per_cell)
+                    {
+                        cx.defer(move |cx| cx.notify(view));
+                    }
+                    *cache = Some(MapCache {
+                        bounds,
+                        layout: Rc::new(layout),
+                        version,
+                    });
+                }
+                let cached = cache.as_mut().expect("filled above");
+                cached.bounds = bounds;
+                (cached.layout.clone(), selection.clone())
+            },
+            move |bounds, (layout, selection), window, cx| {
+                let look = map::Look {
+                    light,
+                    pointer: pointer.map(|p| {
+                        let p = p - bounds.origin;
+                        (p.x.into(), p.y.into())
+                    }),
+                    hovered,
+                    front,
+                    running,
+                    squares: &selection.squares,
+                    labels: &labels,
+                    hovered_panel,
+                };
+                map::paint(&layout, bounds.origin, &look, window, cx);
+            },
+        )
+        .size_full();
+
+        div()
+            .flex_none()
+            .px(px(28.))
+            .child(
+                div()
+                    .id("map")
+                    .role(Role::Image)
+                    .aria_label(format!("Map of {}", format::files(self.selection.files)))
+                    .h(px(if short { 90. } else { 150. }))
+                    .w_full()
+                    .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, _, cx| {
+                        if this.running() {
+                            return;
+                        }
+                        let item = this.map_item_at(event.position);
+                        let panel = item.and_then(|i| {
+                            this.selection
+                                .parts
+                                .iter()
+                                .filter(|p| !p.items.is_empty())
+                                .position(|p| p.items.contains(&i))
+                        });
+                        if (item, panel) != (this.hovered, this.hovered_panel) {
+                            (this.hovered, this.hovered_panel) = (item, panel);
+                            cx.notify();
+                        }
+                    }))
+                    .on_hover(cx.listener(|this, inside: &bool, _, cx| {
+                        if !inside {
+                            (this.hovered, this.hovered_panel) = (None, None);
+                            cx.notify();
+                        }
+                    }))
+                    .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+                        if let Some(i) = this.map_item_at(event.position()) {
+                            if !this.running() {
+                                this.jump(i, window, cx);
+                            }
+                        }
+                    }))
+                    .child(squares),
+            )
+            .child(
+                div()
+                    .h(px(22.))
+                    .pt(px(7.))
+                    .truncate()
+                    .text_size(px(13.))
+                    .line_height(px(15.))
+                    .text_color(theme::MUTED)
+                    .child(self.hint()),
+            )
+    }
+}

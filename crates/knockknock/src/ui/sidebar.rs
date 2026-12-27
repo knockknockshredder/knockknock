@@ -1,0 +1,195 @@
+//! The presets column.
+
+use gpui_kit::component::Icon;
+use gpui_kit::{div, prelude::*, px, Context, FontWeight, IntoElement, Role, SharedString};
+
+use super::app::{Page, Shredder};
+use super::button::ghost;
+use super::check::ShimmerCheck;
+use super::format;
+use super::theme;
+use crate::fake::Kind;
+
+impl Shredder {
+    // Drawing.
+
+    pub(super) fn render_sidebar(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let presets = (0..self.presets.len()).map(|p| self.render_preset(p, short, cx));
+        div()
+            .id("presets")
+            .role(Role::Navigation)
+            .aria_label("Presets")
+            .flex_none()
+            .w(theme::SIDEBAR_WIDTH)
+            .h_full()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap(px(2.))
+            .px(px(8.))
+            .py(px(12.))
+            .bg(theme::CHROME)
+            .border_r_1()
+            .border_color(theme::HAIRLINE)
+            .children(presets)
+            .child(
+                ghost("new-preset", cx)
+                    .flex_none()
+                    .h(px(44.))
+                    .w_full()
+                    .justify_start()
+                    .px(px(11.))
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(11.))
+                            .text_size(px(15.))
+                            .font_weight(FontWeight::MEDIUM)
+                            .child(Icon::empty().path("icons/plus.svg").size(px(18.)))
+                            .child("New preset"),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| this.new_preset(cx))),
+            )
+    }
+
+    fn render_preset(&self, p: usize, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
+        let checked = self.selected.contains(&p);
+        let open = !short && self.unfolded.contains(&p);
+        let name = self.preset_name(p);
+        let files = self.presets[p].items.iter().map(|item| item.files).sum();
+        let view = cx.entity();
+        div()
+            .flex_none()
+            .flex()
+            .flex_col()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(54.))
+                    .rounded(px(6.))
+                    .when(checked && self.page == Page::Files, |this| {
+                        this.bg(theme::SELECTED)
+                    })
+                    .child(ShimmerCheck::new(
+                        ("include", p),
+                        format!("Include {name}"),
+                        checked,
+                        self.light,
+                        move |_, _, cx| view.update(cx, |this, cx| this.toggle_preset(p, cx)),
+                    ))
+                    .child(
+                        ghost(("preset", p), cx)
+                            .flex_1()
+                            .min_w_0()
+                            .h(px(54.))
+                            .justify_start()
+                            .px_0()
+                            .accessibility_label(name.clone())
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .flex_col()
+                                    .items_start()
+                                    .child(
+                                        div()
+                                            .max_w_full()
+                                            .truncate()
+                                            .text_size(px(16.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(if checked {
+                                                theme::TEXT
+                                            } else {
+                                                theme::SOFT
+                                            })
+                                            .child(name.clone()),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(13.))
+                                            .text_color(theme::MUTED)
+                                            .child(format::files(files)),
+                                    ),
+                            )
+                            .on_click(cx.listener(move |this, _, _, cx| this.select_only(p, cx))),
+                    )
+                    .when(!short, |this| {
+                        let icon = if open {
+                            "icons/chevron-down.svg"
+                        } else {
+                            "icons/chevron-right.svg"
+                        };
+                        this.child(
+                            ghost(("unfold", p), cx)
+                                .flex_none()
+                                .w(px(40.))
+                                .h(px(54.))
+                                .accessibility_label(format!(
+                                    "{} {name}",
+                                    if open { "Collapse" } else { "Expand" }
+                                ))
+                                .aria_expanded(open)
+                                .child(Icon::empty().path(icon).size(px(14.)))
+                                .on_click(cx.listener(move |this, _, _, cx| {
+                                    match this.unfolded.iter().position(|&u| u == p) {
+                                        Some(at) => {
+                                            this.unfolded.remove(at);
+                                        }
+                                        None => this.unfolded.push(p),
+                                    }
+                                    cx.notify();
+                                })),
+                        )
+                    }),
+            )
+            .when(open, |this| this.children(self.render_parts(p, cx)))
+    }
+
+    /// Folders and profiles by name, then the loose files as one line.
+    fn render_parts(&self, p: usize, cx: &mut Context<Self>) -> Vec<gpui_kit::AnyElement> {
+        let items = &self.presets[p].items;
+        let size = |bytes: Option<u64>| bytes.map(format::size).unwrap_or_default();
+        let mut parts: Vec<(usize, String, String)> = items
+            .iter()
+            .enumerate()
+            .filter(|(_, item)| item.kind != Kind::File)
+            .map(|(i, item)| (i, item.name.replace("Google ", ""), size(item.bytes)))
+            .collect();
+        let loose: Vec<usize> = (0..items.len())
+            .filter(|&i| items[i].kind == Kind::File)
+            .collect();
+        if let Some(&first) = loose.first() {
+            let bytes = loose.iter().filter_map(|&i| items[i].bytes).sum();
+            let name = format::files(loose.len() as u64);
+            parts.push((first, name, format::size(bytes)));
+        }
+        parts
+            .into_iter()
+            .map(|(index, name, size)| {
+                ghost(SharedString::from(format!("part-{p}-{index}")), cx)
+                    .flex_none()
+                    .h(px(32.))
+                    .w_full()
+                    .pl(px(40.))
+                    .pr(px(11.))
+                    .accessibility_label(name.clone())
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .gap(px(8.))
+                            .text_size(px(14.))
+                            .child(div().flex_1().min_w_0().truncate().child(name))
+                            .child(div().flex_none().text_size(px(13.)).child(size)),
+                    )
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        this.open_part(p, index, window, cx);
+                    }))
+                    .into_any_element()
+            })
+            .collect()
+    }
+}
