@@ -455,3 +455,29 @@ fn a_change_is_refused_while_a_temporary_list_cannot_be_read() {
     );
     assert_eq!(f.read(PIN_FILE), before);
 }
+
+#[test]
+fn a_change_of_a_temporary_list_that_is_killed_leaves_one_pin_and_it_opens_the_list() {
+    let temporary_only = || {
+        let (f, store) = Fixture::with_list();
+        let lost = fail_all(&[(Step::LoseOld, VAULT), (Step::Rename, VAULT)]);
+        assert!(store.create("second").unwrap().1.save().is_err());
+        drop(lost);
+        (f, store)
+    };
+    let steps = kill_everywhere(
+        temporary_only,
+        |store, authorized| {
+            let _ = store.change_pin(authorized, &pin(PIN), pin(NEW));
+        },
+        |f, stop_at| {
+            let valid = f.valid_pin();
+            assert_eq!(
+                names(&f.unlocked(valid).presets()),
+                ["first", "second"],
+                "step {stop_at}"
+            );
+        },
+    );
+    assert!(steps > 16, "{steps}");
+}

@@ -151,12 +151,27 @@ impl PinStore {
         let Settled::On(hash) = self.settled(&held)? else {
             return Err(CheckError::NotChosen);
         };
-        let if_wrong = attempts::count(&self.dir, (self.clock)())?;
-        if !matches(pin, &hash)? {
-            return Err(CheckError::Wrong(if_wrong));
+        self.attempt(&held, || {
+            Ok::<_, CheckError>(matches(pin, &hash)?.then_some(Authorized(())))
+        })
+    }
+
+    /// One counted try at what only the right PIN does, refused during a wait.
+    /// `check` returns `None` for a wrong PIN.
+    pub(in crate::core) fn attempt<T, E: From<CheckError>>(
+        &self,
+        _: &Exclusive,
+        check: impl FnOnce() -> Result<Option<T>, E>,
+    ) -> Result<T, E> {
+        if let Some(wait) = self.remaining_wait()? {
+            return Err(CheckError::Waiting(wait).into());
         }
+        let if_wrong = attempts::count(&self.dir, (self.clock)())?;
+        let Some(found) = check()? else {
+            return Err(CheckError::Wrong(if_wrong).into());
+        };
         attempts::reset(&self.dir).map_err(CheckError::NotStored)?;
-        Ok(Authorized(()))
+        Ok(found)
     }
 
     /// The stored state, after finishing an interrupted PIN change.

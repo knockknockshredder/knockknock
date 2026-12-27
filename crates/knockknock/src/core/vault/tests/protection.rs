@@ -1,6 +1,7 @@
 //! Opening, and turning the PIN on and off, and the reset.
 
 use super::*;
+use crate::core::pin::AfterWrong;
 
 fn reset(store: &PresetStore) -> Result<crate::core::pin::Erased, crate::core::pin::ResetError> {
     store.reset(ResetBy::ForgotPin(ForgotPinConfirmed))
@@ -95,10 +96,8 @@ fn starting_without_a_pin_is_a_first_choice_only() {
     assert_eq!(f.protection(), Protection::ListWithoutPin);
     let refused = store.turn_on(pin(NEW));
     assert!(matches!(refused, Err(TurnOnError::Refused(_))));
-    assert_eq!(store.mode(), Mode::Refused);
+    assert_eq!(store.mode(), Mode::Locked);
 
-    fs::remove_file(f.path(PIN_FILE)).unwrap();
-    let store = PresetStore::new(f.dir());
     store.turn_on(pin(PIN)).unwrap();
     assert_eq!(names(&store.presets()), ["first"], "the same PIN opens it");
 }
@@ -482,4 +481,113 @@ fn turning_off_names_a_list_that_is_only_a_temporary_file() {
 
     assert!(erased.saved_list);
     assert_eq!(f.files(), [SWITCH]);
+}
+
+/// The PIN is on with a saved list, and then its file is lost.
+fn list_without_pin() -> Fixture {
+    let (f, _) = Fixture::with_list();
+    fs::remove_file(f.path(PIN_FILE)).unwrap();
+    f
+}
+
+#[test]
+fn a_mistyped_pin_for_a_saved_list_is_not_stored() {
+    let f = list_without_pin();
+    let list = f.read(VAULT);
+    let store = PresetStore::new(f.dir());
+
+    let wrong = store.turn_on(pin(NEW));
+
+    assert!(matches!(wrong, Err(TurnOnError::Refused(_))), "{wrong:?}");
+    assert!(!f.path(PIN_FILE).exists());
+    assert_eq!(f.read(VAULT), list);
+    assert_eq!(store.mode(), Mode::Locked);
+    store.turn_on(pin(PIN)).unwrap().saved.unwrap();
+    assert_eq!(names(&store.presets()), ["first"]);
+    assert_eq!(names(&f.unlocked(PIN).presets()), ["first"]);
+    assert!(!f.path("lockout.json").exists());
+}
+
+#[test]
+fn wrong_pins_for_a_saved_list_count_and_wait() {
+    let f = list_without_pin();
+    for _ in 0..4 {
+        let wrong = PresetStore::new(f.dir()).turn_on(pin(NEW));
+        assert!(matches!(
+            wrong,
+            Err(TurnOnError::Refused(OpenError::Pin(CheckError::Wrong(
+                AfterWrong::TriesLeft(_)
+            ))))
+        ));
+    }
+    let store = PresetStore::new(f.dir());
+    assert!(matches!(
+        store.turn_on(pin(NEW)),
+        Err(TurnOnError::Refused(OpenError::Pin(CheckError::Wrong(
+            AfterWrong::Wait(_)
+        ))))
+    ));
+    assert!(matches!(
+        store.turn_on(pin(PIN)),
+        Err(TurnOnError::Refused(OpenError::Pin(CheckError::Waiting(_))))
+    ));
+    assert!(!f.path(PIN_FILE).exists());
+}
+
+#[test]
+fn a_list_without_a_pin_that_cannot_be_opened_counts_no_try() {
+    let f = list_without_pin();
+    fs::write(f.path(VAULT), b"damaged").unwrap();
+
+    let refused = PresetStore::new(f.dir()).turn_on(pin(PIN));
+
+    assert!(matches!(
+        refused,
+        Err(TurnOnError::Refused(OpenError::List(VaultError::Damaged)))
+    ));
+    assert_eq!(f.files(), [SWITCH, VAULT]);
+}
+
+/// Only a temporary file holds the list, and the PIN file is lost.
+fn temporary_list_without_pin() -> Fixture {
+    let (f, store) = Fixture::with_list();
+    let lost = fail_all(&[(Step::LoseOld, VAULT), (Step::Rename, VAULT)]);
+    assert!(store.create("second").unwrap().1.save().is_err());
+    drop(lost);
+    fs::remove_file(f.path(PIN_FILE)).unwrap();
+    f
+}
+
+type Setup = fn() -> Fixture;
+
+#[test]
+fn turning_on_for_a_saved_list_that_is_killed_keeps_the_list_and_takes_its_pin_only() {
+    let setups: [(Setup, &[&str]); 2] = [
+        (list_without_pin, &["first"]),
+        (temporary_list_without_pin, &["first", "second"]),
+    ];
+    for (setup, expected) in setups {
+        for stop_at in 0.. {
+            let f = setup();
+            let store = PresetStore::new(f.dir());
+            let guard = crash_at(stop_at);
+            let _ = store.turn_on(pin(PIN));
+            let killed = guard.interrupted();
+            drop((guard, store));
+            match f.protection() {
+                Protection::On => f.assert_only(PIN, NEW, expected),
+                Protection::ListWithoutPin => {
+                    let store = PresetStore::new(f.dir());
+                    assert!(store.turn_on(pin(NEW)).is_err(), "step {stop_at}");
+                    store.turn_on(pin(PIN)).unwrap().saved.unwrap();
+                    assert_eq!(names(&store.presets()), expected, "step {stop_at}");
+                }
+                other => panic!("step {stop_at}: {other:?}"),
+            }
+            if !killed {
+                assert!(stop_at > 5, "{stop_at} steps");
+                break;
+            }
+        }
+    }
 }

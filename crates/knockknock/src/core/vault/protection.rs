@@ -3,6 +3,7 @@
 use std::io;
 use std::sync::Arc;
 
+use super::payload::Decoded;
 use super::store::{Access, PresetStore, SaveError, SaveOutcome, Session, Writer};
 use super::VaultError;
 use crate::core::pin::{
@@ -70,8 +71,9 @@ pub enum TurnOnError {
     ListWithoutPin,
     #[error(transparent)]
     Create(#[from] CreateError),
-    /// The PIN is on, but does not open a saved list that was already there.
-    #[error("the PIN is on, but the saved list was refused")]
+    /// A saved list without a PIN did not open with this one, so no PIN was
+    /// stored.
+    #[error("the saved list was refused")]
     Refused(#[source] OpenError),
 }
 
@@ -145,6 +147,16 @@ impl PresetStore {
         self.state().access = Access::Refused;
         let old_erased = pin::erase_old_hashes(&self.0.dir) & self.0.vault.recover()?;
         let loaded = self.0.vault.load(&session.pin)?;
+        Ok(self.take_over(writer, session, loaded, old_erased))
+    }
+
+    fn take_over(
+        &self,
+        writer: &Writer,
+        session: Session,
+        loaded: Decoded,
+        old_erased: bool,
+    ) -> Opened {
         {
             let mut state = self.state();
             state.open(Access::Saved(Arc::new(session)), loaded.presets);
@@ -152,9 +164,45 @@ impl PresetStore {
                 state.revision += 1;
             }
         }
-        Ok(Opened {
+        Opened {
             old_erased,
             upgrade: loaded.upgraded.then(|| self.save_latest(writer)),
+        }
+    }
+
+    /// Try `pin` on a saved list that has no stored PIN. A wrong one counts and
+    /// waits like a wrong PIN anywhere else.
+    fn try_list(&self, writer: &Writer, pin: &Pin) -> Result<Decoded, OpenError> {
+        let vault = &self.0.vault;
+        if !vault.exists()? {
+            vault.recover()?;
+        }
+        // No try is counted for a list that no PIN could open.
+        vault.salt()?;
+        self.0.pins.attempt(&writer.held, || match vault.load(pin) {
+            Ok(list) => Ok(Some(list)),
+            Err(VaultError::CannotDecrypt) => Ok(None),
+            Err(error) => Err(OpenError::List(error)),
+        })
+    }
+
+    /// Turn the PIN on for a saved list that has none: only the PIN that opens
+    /// the list is stored.
+    fn turn_on_for_list(&self, writer: &Writer, pin: Pin) -> Result<TurnedOn, TurnOnError> {
+        let loaded = self.try_list(writer, &pin).map_err(TurnOnError::Refused)?;
+        let created = self.0.pins.create(&writer.held, &pin)?;
+        let session = Session {
+            pin,
+            hash: created.hash,
+        };
+        let old_erased =
+            pin::erase_old_hashes(&self.0.dir) & self.0.vault.recover().unwrap_or(false);
+        let opened = self.take_over(writer, session, loaded, old_erased);
+        Ok(TurnedOn {
+            durable: created.durable,
+            saved: opened
+                .upgrade
+                .unwrap_or(Ok(SaveOutcome::Saved { old_erased })),
         })
     }
 
@@ -176,56 +224,41 @@ impl PresetStore {
         Ok(())
     }
 
-    /// Set a PIN, at the first start or later, and save the presets in memory.
-    /// Slow by design.
+    /// Set a PIN, at the first start or later. Slow by design.
     ///
-    /// The PIN comes first: a saved list without a PIN would be taken for one
-    /// that is still to be erased.
+    /// Without a saved list the PIN is stored and then the presets in memory are
+    /// saved. A saved list without a PIN is restored and opened first, and the
+    /// PIN is stored only if it opens it. The way past it without that PIN is
+    /// [`Self::reset`].
     pub fn turn_on(&self, pin: Pin) -> Result<TurnedOn, TurnOnError> {
         let writer = self.write();
-        let first_start = match self.state().access {
+        let locked = match self.state().access {
             Access::Memory => false,
             Access::Locked => true,
             Access::Saved(_) => return Err(CreateError::AlreadySet.into()),
             Access::Refused => return Err(TurnOnError::NotOpen),
         };
-        let protection = self.0.pins.protection().map_err(CreateError::from)?;
-        if protection == pin::Protection::On {
-            return Err(CreateError::AlreadySet.into());
-        }
-        if first_start {
-            if protection == pin::Protection::Off {
-                return Err(TurnOnError::NotOpen);
+        match self.0.pins.protection().map_err(CreateError::from)? {
+            pin::Protection::On => return Err(CreateError::AlreadySet.into()),
+            // Open the presets first: the PIN is off.
+            pin::Protection::Off if locked => return Err(TurnOnError::NotOpen),
+            pin::Protection::ListWithoutPin if locked => {
+                return self.turn_on_for_list(&writer, pin)
             }
-        } else if protection == pin::Protection::ListWithoutPin {
-            return Err(TurnOnError::ListWithoutPin);
-        } else {
-            // What is left from before belongs to a PIN that is gone. The new
-            // PIN would not open it, and the app would refuse to start.
-            pin::erase_list_after_off(&self.0.dir, &self.0.vault).map_err(TurnOnError::OldList)?;
+            pin::Protection::ListWithoutPin => return Err(TurnOnError::ListWithoutPin),
+            pin::Protection::Off | pin::Protection::NeverChosen => {}
         }
+        // What is left from before belongs to a PIN that is gone. The new PIN
+        // would not open it, and the app would refuse to start.
+        pin::erase_list_after_off(&self.0.dir, &self.0.vault).map_err(TurnOnError::OldList)?;
 
         let created = self.0.pins.create(&writer.held, &pin)?;
-        let session = Session {
-            pin,
-            hash: created.hash,
-        };
-        if first_start {
-            // There may be a list whose PIN file was lost. It opens if the PIN
-            // is the same one.
-            let opened = self
-                .open_list(&writer, session)
-                .map_err(TurnOnError::Refused)?;
-            return Ok(TurnedOn {
-                durable: created.durable,
-                saved: opened.upgrade.unwrap_or(Ok(SaveOutcome::Saved {
-                    old_erased: opened.old_erased,
-                })),
-            });
-        }
         {
             let mut state = self.state();
-            state.access = Access::Saved(Arc::new(session));
+            state.access = Access::Saved(Arc::new(Session {
+                pin,
+                hash: created.hash,
+            }));
             state.revision += 1;
         }
         Ok(TurnedOn {
