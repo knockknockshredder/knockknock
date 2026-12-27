@@ -698,6 +698,8 @@ For the Legacy 3-pass method, backend checks are authoritative: a target on a vo
 
 The backend emits progress information to the frontend during destructive operations.
 
+Besides the byte counts, the engine reports each step as it starts: overwrite, write check (in full or sampled), rename and removal. A step that does not happen is not reported, and only the file's result says whether it worked. A file that is refused before it is opened, or removed without being written to, has no start event. The files of one folder are overwritten first and renamed and removed together, so their events interleave; the path tells them apart. Folders and links report their removal only. The named streams of a file report their steps under the file's path; the streams of a folder report none. The app's own files and the bin's records report nothing.
+
 Errors are intended to remain typed internally and actionable to the user.
 
 A destructive operation must not be reported as successful merely because part of the pipeline completed.

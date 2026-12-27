@@ -6,8 +6,10 @@
 // reusing `verification::PrngSeed` for the deterministic random streams.
 
 use crate::shredder::errors::ShredError;
-use crate::shredder::traits::ProgressReporter;
-use crate::shredder::types::{DeletionMethod, DeletionPolicy, PatternType, WriteCheckOutcome};
+use crate::shredder::traits::{FileStep, ProgressReporter};
+use crate::shredder::types::{
+    DeletionMethod, DeletionPolicy, PatternType, WriteCheck, WriteCheckOutcome,
+};
 use crate::shredder::verification::{final_write_check, PrngSeed};
 use chacha20::cipher::{StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
@@ -239,6 +241,7 @@ pub(crate) fn overwrite_file_with_seed(
     let mut final_seed: Option<PrngSeed> = None;
     let plan = pass_plan(policy.method);
 
+    progress.on_step(path, FileStep::Overwrite { size: file_size });
     for (idx, pattern) in plan.iter().enumerate() {
         let pass = (idx as u32) + 1;
         // One seed per random pass; the supplied seed is the last random
@@ -319,6 +322,13 @@ pub(crate) fn overwrite_file_with_seed(
     // Final-state write check against the last pass's stream. Both v2
     // methods end on Random, so the final pattern is the last plan entry.
     let final_pattern = *plan.last().unwrap();
+    if policy.write_check != WriteCheck::Off {
+        let step = FileStep::Check {
+            size: file_size,
+            sample: policy.write_check == WriteCheck::Spot,
+        };
+        progress.on_step(path, step);
+    }
     // After the sync: a read that bypasses the cache sees only what reached the
     // drive. Nothing is written in between.
     let (write_check, issue) = final_write_check(

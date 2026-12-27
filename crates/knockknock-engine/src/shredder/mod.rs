@@ -37,7 +37,7 @@ use crate::shredder::types::{DeletionPolicy, RecoverableReason, WriteCheckOutcom
 use std::os::windows::io::AsHandle;
 
 pub use errors::ShredError;
-pub use traits::ProgressReporter;
+pub use traits::{FileStep, ProgressReporter};
 pub use types::ShredResult;
 
 /// v2 policy-driven open-file shredder (M2/M3/M4/M6).
@@ -168,7 +168,12 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
         let file_size = before.len();
         self.progress.on_file_start(path, file_size);
         #[cfg(windows)]
-        let streams = streams::overwrite_named_streams(file.as_handle(), self.policy);
+        let streams = streams::overwrite_named_streams_reporting(
+            file.as_handle(),
+            self.policy,
+            self.progress.as_ref(),
+            path,
+        );
         #[cfg(windows)]
         let (stream_bytes, stream_check) = match &streams {
             Ok(streams) => (streams.bytes(), streams.write_check()),

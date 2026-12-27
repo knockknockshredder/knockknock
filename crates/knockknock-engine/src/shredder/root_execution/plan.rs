@@ -5,7 +5,7 @@ use crate::shredder::errors::ShredError;
 use crate::shredder::journal::{self, JournalEntry, JournalStore};
 use crate::shredder::policy::{Place, Protection};
 use crate::shredder::storage;
-use crate::shredder::traits::ProgressReporter;
+use crate::shredder::traits::{FileStep, ProgressReporter};
 use crate::shredder::types::{
     validate_storage_for_method, BatchRootResult, DeletionPolicy, ExecuteRootRequest,
     ExecuteRootsRequest, FailureReason, FileFailureDto, FileOutcome, MediaType, ReasonCountDto,
@@ -833,6 +833,7 @@ impl Run<'_> {
     }
 
     fn link(&self, item: &Item<'_>, tally: &mut Tally) -> Presence {
+        self.progress.on_step(item.path, FileStep::Remove);
         match self.io.unlink_leaf(&item.parent, &item.node) {
             Ok(removal) => {
                 let presence = self.settle(item, removal, tally);
@@ -943,6 +944,7 @@ impl Run<'_> {
             // A selected mount root stays in place; its contents are deleted.
             return Presence::Left;
         }
+        self.progress.on_step(item.path, FileStep::Remove);
         match self.io.remove_empty_dir(&item.parent, &item.node) {
             Ok(removal) => {
                 let presence = self.settle(item, removal, tally);
@@ -1212,6 +1214,7 @@ impl Run<'_> {
         overwritten: bool,
         reason: Option<RecoverableReason>,
     ) -> Presence {
+        self.progress.on_step(item.path, FileStep::Remove);
         let removal = match self.io.unlink_leaf(&item.parent, &item.node) {
             Ok(removal) => removal,
             Err(error) => {
@@ -1425,6 +1428,8 @@ impl Run<'_> {
                     return None;
                 }
                 self.on_file(parent, file, original, |node| {
+                    self.progress
+                        .on_step(&file.path, FileStep::Rename { to: name });
                     self.io.rename_noreplace(&parent, node, name)
                 })
                 .err()
@@ -1494,6 +1499,7 @@ impl Run<'_> {
     ) -> Result<(Removal, bool), ShredError> {
         self.on_file(parent, file, name, |node| {
             let unchanged = file.state.is_some() && self.content_state(node).ok() == file.state;
+            self.progress.on_step(&file.path, FileStep::Remove);
             Ok((self.io.unlink_leaf(&parent, node)?, !unchanged))
         })
     }
@@ -1566,6 +1572,8 @@ impl Run<'_> {
             };
         }
         let restored = self.on_same_file(parent, file, renamed, |node| {
+            self.progress
+                .on_step(&file.path, FileStep::Rename { to: original });
             self.io.rename_noreplace(&parent, node, original)
         });
         match restored {
