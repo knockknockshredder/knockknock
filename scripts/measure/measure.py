@@ -168,7 +168,11 @@ def one_run(system, watch, exe, folder, marker, out, label):
         processes = watch.processes(process.pid, marks)
         memory = []
         for pid, member in processes.items():
-            memory.append({"pid": pid, "name": member.name(), **watch.memory(member)})
+            try:
+                memory.append({"pid": pid, "name": member.name(), **watch.memory(member)})
+            except (psutil.Error, RuntimeError):
+                if member.is_running():  # a helper that has just ended is not at rest
+                    raise
         record["processes"] = memory
         record["memory"] = {key: sum(m[key] for m in memory) for key in memory[0] if key not in ("pid", "name")}
 
@@ -177,6 +181,8 @@ def one_run(system, watch, exe, folder, marker, out, label):
         processes = watch.processes(process.pid, marks)
         after = cpu_seconds(processes)
         record["cpu_ms"] = sum(value - before.get(pid, 0) for pid, value in after.items()) * 1000
+        for member in memory:
+            member["cpu_ms"] = (after.get(member["pid"], 0) - before.get(member["pid"], 0)) * 1000
         record["cpu_window_s"] = time.perf_counter() - since
         record["window_size"] = watch.size(window)
         watch.screenshot(window, process.pid, out / f"{label}.png")

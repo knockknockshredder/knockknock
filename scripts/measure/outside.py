@@ -275,7 +275,8 @@ class MacOS(System):
         are the com.apple.WebKit processes that appeared since this launch."""
         found = super().processes(pid, marker)
         for key, process in self.webkit().items():
-            if key not in self.webkit_before:
+            # Another user's WebKit process is not this app's, and cannot be read.
+            if key not in self.webkit_before and process.uids().real == os.getuid():
                 found.setdefault(key, process)
         return found
 

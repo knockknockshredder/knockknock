@@ -60,6 +60,9 @@ def main():
                 names = sorted(p["name"] for p in good[0]["processes"])
                 sizes_seen = sorted({r["window_size"] for r in good})
                 details.append(f"- {app}: window {', '.join(sizes_seen)}; processes: {', '.join(names)}")
+                busy = sorted(good[0]["processes"], key=lambda p: -p.get("cpu_ms", 0))
+                shares = ", ".join(f"{p['name']} {p.get('cpu_ms', 0):.0f}" for p in busy)
+                details.append(f"- {app}: processor ms at rest by process, first run: {shares}")
             for start in ("first", "later"):
                 times = [f"{r['window_ms']:.0f}" for r in runs if r["start"] == start and "error" not in r]
                 details.append(f"- {app} {start} starts in order, window visible ms: {', '.join(times)}")
