@@ -95,7 +95,8 @@ pub struct Finished {
     pub cleanup: Cleanup,
     /// What left the presets. Apart from `end` as well.
     pub list: ListUpdate,
-    pub totals: Totals,
+    /// `None` when counting broke off; `end` still holds what is known.
+    pub totals: Option<Totals>,
     /// A new review of what is not known to be deleted.
     pub retry: Option<Retry>,
 }

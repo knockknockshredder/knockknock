@@ -33,6 +33,8 @@ pub enum Step {
 enum Plan {
     None,
     Fail(Vec<(Step, &'static str)>),
+    /// A bug: the step panics.
+    Panic(Step, &'static str),
     /// Like a killed process: step `at` is left half done and nothing after it
     /// runs.
     Crash {
@@ -55,6 +57,12 @@ pub fn fail_all(steps: &[(Step, &'static str)]) -> Guard {
     Guard
 }
 
+/// Panic at `step` of `file` on this thread until the guard is dropped.
+pub fn panic_on(step: Step, file: &'static str) -> Guard {
+    PLAN.replace(Plan::Panic(step, file));
+    Guard
+}
+
 /// Stop at the step with this number, counted from 0, until the guard is dropped.
 pub fn crash_at(at: usize) -> Guard {
     PLAN.replace(Plan::Crash { at, next: 0 });
@@ -71,6 +79,10 @@ pub fn is_failing(step: Step, file: &str) -> bool {
 pub fn check(step: Step, file: &str) -> io::Result<()> {
     if is_failing(step, file) {
         return Err(io::Error::other(format!("fault at {step:?}")));
+    }
+    if PLAN.with_borrow(|plan| matches!(plan, Plan::Panic(s, name) if *s == step && *name == file))
+    {
+        panic!("fault at {step:?}");
     }
     PLAN.with_borrow_mut(|plan| match plan {
         Plan::Crash { at, next } => {

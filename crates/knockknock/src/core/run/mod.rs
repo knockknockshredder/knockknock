@@ -298,23 +298,25 @@ impl Runner {
         let mut unknown = Vec::new();
         if !run.roots.roots.is_empty() {
             let request = run.roots.clone();
-            match catch_unwind(AssertUnwindSafe(|| {
-                (self.0.engine)(
+            let done = unpanicked(|| {
+                let batch = (self.0.engine)(
                     request,
                     run.policy,
                     &run.protection,
                     reporter.clone(),
                     &slot.cancel,
                     journal,
-                )
-            })) {
-                Ok(batch) => report(batch, &events, &mut items, &mut removed),
-                Err(_) => unknown = broke(&run),
+                );
+                report(batch, &events, &mut items, &mut removed);
+            });
+            if done.is_none() {
+                unknown = broke(&run);
             }
         }
         // Before the browsers and the Trash, so that as little time as possible
         // lies between a deletion and the saved list that no longer has it.
-        let list = outcome::drop_removed(&self.0.presets, &run, &items);
+        let list = unpanicked(|| outcome::drop_removed(&self.0.presets, &run, &items))
+            .unwrap_or(ListUpdate::Broke);
         let mut entries = Vec::new();
         let mut trash_tally = None;
         let phase = Phase {
@@ -327,10 +329,8 @@ impl Runner {
             events: &events,
         };
         if unknown.is_empty() {
-            let done = catch_unwind(AssertUnwindSafe(|| {
-                phase.delete(&mut run, &mut items, &mut removed)
-            }));
-            if done.is_err() {
+            let done = unpanicked(|| phase.delete(&mut run, &mut items, &mut removed));
+            if done.is_none() {
                 unknown = unreported(&run, &items);
             }
         } else {
@@ -342,7 +342,7 @@ impl Runner {
             }
         }
         if unknown.is_empty() {
-            let done = catch_unwind(AssertUnwindSafe(|| {
+            let done = unpanicked(|| {
                 phase.delete_trash(
                     &mut run,
                     &mut items,
@@ -350,8 +350,8 @@ impl Runner {
                     &mut entries,
                     &mut trash_tally,
                 )
-            }));
-            if let (Err(_), Some(target)) = (done, &run.trash_target) {
+            });
+            if let (None, Some(target)) = (done, &run.trash_target) {
                 unknown.push(UnknownItem {
                     target_id: target.clone(),
                     path: String::new(),
@@ -375,8 +375,11 @@ impl Runner {
             .map(|item| item.target_id.as_str())
             .chain(unknown.iter().map(|item| item.target_id.as_str()))
             .collect();
-        let retry = (!unfinished.is_empty()).then(|| run.retry(&unfinished));
-        let totals = Totals::of(&run, &items, &unknown, trash_tally);
+        // `Finished` has to arrive, so what only describes the results may fail.
+        let retry = (!unfinished.is_empty())
+            .then(|| unpanicked(|| run.retry(&unfinished)))
+            .flatten();
+        let totals = unpanicked(|| Totals::of(&run, &items, &unknown, trash_tally));
         let consented = consents.free_space_cleanup && run.free_space_offered;
         let (run_ids, cleanup) = removed.trim(&self.0.clean, consented, &slot.cancel, &events);
         let end = if unknown.is_empty() {
@@ -424,6 +427,11 @@ impl Runner {
             active.events = Some(events.clone());
         }
     }
+}
+
+/// `None` when it panicked. A run goes on, so that `Finished` always arrives.
+fn unpanicked<T>(part: impl FnOnce() -> T) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(part)).ok()
 }
 
 /// Why nothing more is done with an item.

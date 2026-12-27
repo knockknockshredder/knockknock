@@ -26,6 +26,7 @@ mod after;
 mod browsers;
 mod cleanup;
 mod elevation;
+mod panics;
 mod recovery;
 mod stop;
 mod trash;

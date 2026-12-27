@@ -127,7 +127,7 @@ fn a_path_that_is_gone_shows_as_missing_and_is_no_error_of_the_run() {
     assert_eq!(statuses(finished).len(), 1);
     assert!(deleted(statuses(finished)[0]) && !kept.exists());
     assert!(finished.retry.is_none() && finished.left_out.is_empty());
-    assert_eq!(finished.totals.items.not_deleted, 0);
+    assert_eq!(finished.totals.unwrap().items.not_deleted, 0);
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn the_totals_are_those_of_the_results() {
     let events = fixture.run(&review, None);
 
     let finished = finished(&events);
-    let totals = finished.totals;
+    let totals = finished.totals.unwrap();
     let ended = |tally: Tally| {
         assert_eq!(
             (tally.not_started, tally.stopped, tally.unconfirmed),
@@ -212,7 +212,7 @@ fn what_broke_off_counts_as_not_deleted() {
     let events = fixture.run(&review, None);
 
     let finished = finished(&events);
-    let totals = finished.totals;
+    let totals = finished.totals.unwrap();
     assert_eq!(totals.items.not_deleted, 2);
     assert_eq!(
         totals.items.overwritten + totals.items.may_be_recoverable,
@@ -235,7 +235,7 @@ fn a_trash_that_cannot_be_listed_counts_every_entry_as_not_deleted() {
 
     let events = fixture.run(&review, None);
 
-    let totals = finished(&events).totals;
+    let totals = finished(&events).totals.unwrap();
     assert_eq!(totals.trash.not_deleted, 2);
     assert_eq!(totals.trash.overwritten, 0);
 }
@@ -263,7 +263,7 @@ fn a_record_that_stays_is_told_apart_from_content() {
     assert_eq!(finished.trash.len(), 1);
     assert_eq!(finished.trash[0].left, TrashLeft::Record);
     assert_eq!(finished.trash[0].result.status, RootStatus::Failed);
-    assert_eq!(finished.totals.trash.not_deleted, 1);
+    assert_eq!(finished.totals.unwrap().trash.not_deleted, 1);
     // The retry finds nothing to delete, so the type is what says what is left.
     let retry = finished.retry.expect("the Trash did not finish");
     let again = fixture.reviews.request(Source::Retry(retry)).run().unwrap();
@@ -289,7 +289,7 @@ fn after_a_stop_the_bin_entries_count_as_not_started() {
 
     let events = fixture.run(&review, None);
 
-    let totals = finished(&events).totals;
+    let totals = finished(&events).totals.unwrap();
     assert_eq!(totals.trash.not_started, 2);
     assert_eq!(totals.trash.not_deleted + totals.trash.overwritten, 0);
 }
@@ -310,7 +310,7 @@ fn two_files_that_differ_only_in_case_are_both_deleted() {
     let events = fixture.run(&review, None);
 
     assert!(!upper.exists() && !lower.exists());
-    assert_eq!(finished(&events).totals.items.not_deleted, 0);
+    assert_eq!(finished(&events).totals.unwrap().items.not_deleted, 0);
     assert!(fixture.presets.presets()[0].items.is_empty());
 }
 
@@ -327,7 +327,7 @@ fn one_file_listed_with_two_spellings_is_deleted_once_without_a_failure() {
     let events = fixture.run(&review, None);
 
     assert!(!file.exists());
-    let totals = finished(&events).totals;
+    let totals = finished(&events).totals.unwrap();
     assert_eq!(totals.items.not_deleted, 0);
     assert!(fixture.presets.presets()[0].items.is_empty());
     fixture.assert_neighbour();

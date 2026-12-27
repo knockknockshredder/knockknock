@@ -19,6 +19,9 @@ pub enum ListUpdate {
     /// The deleted items are out of the presets in memory only, and the next
     /// save includes that. Until then the saved list still holds them.
     NotSaved(SaveError),
+    /// It broke off without a report: the presets, in memory or saved, may
+    /// still hold what was deleted.
+    Broke,
 }
 
 /// Take what is really gone out of every preset that holds it, and save. A
