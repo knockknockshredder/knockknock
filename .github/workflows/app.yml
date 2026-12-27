@@ -96,7 +96,7 @@ jobs:
       - name: Open the app and check it (macOS, the runner's Metal device)
         if: runner.os == 'macOS'
         run: |
-          system_profiler SPDisplaysDataType
+          swift -e 'import Metal; print("Metal device:", MTLCreateSystemDefaultDevice()?.name ?? "none")'
           python3 -B scripts/app-check/check.py --system macos --exe target/release/knockknock --out app-check --input
 
       - name: Open the app and check it (Linux, Mesa lavapipe)

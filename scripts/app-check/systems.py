@@ -53,9 +53,9 @@ class X11(System):
         return f"X window {self.id}"
 
     def screenshot(self, window_png, screen_png):
-        run("import", "-window", "root", str(screen_png))
-        (left, top), width, height = self.origin(), self.width(), int(self.info("Height"))
-        run("import", "-window", "root", "-crop", f"{width}x{height}+{left}+{top}", str(window_png))
+        # The window itself, not the screen: the app's window has 32 bits per
+        # pixel, and X leaves its area undefined when the 24 bit root is read.
+        run("import", "-window", self.id, "-alpha", "off", str(window_png))
 
     def info(self, name):
         lines = run("xwininfo", "-id", self.id).splitlines()
@@ -146,9 +146,8 @@ class Wayland(System):
         return [node["id"] for node in self.nodes() if "portal" in (node.get("app_id") or "")]
 
     def cancel(self, dialog):
-        run("swaymsg", f"[con_id={dialog}] focus")
-        # Each wtype run adds a new keyboard; give the dialog time to see it.
-        run("wtype", "-s", "500", "-k", "Escape")
+        # Closes the dialog's window: Escape from wtype does not reach it.
+        run("swaymsg", f"[con_id={dialog}] kill")
 
 
 class MacOS(System):
@@ -173,7 +172,13 @@ class MacOS(System):
         ).strip()
 
     def button(self, subrole):
-        self.script(f'click (first button of window 1 whose subrole is "{subrole}")')
+        self.script(f'click (first button of window "{TITLE}" whose subrole is "{subrole}")')
+
+    def zoom(self):
+        # The green button is the full screen button where the window allows full
+        # screen; its zoom is then a separate action.
+        button = f'first button of window "{TITLE}" whose subrole is "AXFullScreenButton"'
+        self.script(f'perform action "AXZoomWindow" of ({button})')
 
 
 class Windows(System):
@@ -240,7 +245,11 @@ class Windows(System):
     def move(self, x, y):
         self.user32.SetForegroundWindow(self.id)
         self.user32.SetCursorPos(*self.screen_point(x, y))
-        time.sleep(0.2)
+        # Placing the pointer is not a mouse move: without one the app does not
+        # know which of its buttons is under it.
+        self.user32.mouse_event(1, 1, 0, 0, 0)
+        self.user32.mouse_event(1, -1, 0, 0, 0)
+        time.sleep(0.5)
 
     def mouse(self, flags):
         self.user32.mouse_event(flags, 0, 0, 0, 0)

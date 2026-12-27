@@ -140,7 +140,7 @@ def mac_file_dialog(session):
     opened = system.windows()
     if len(opened) <= len(before):
         raise RuntimeError(f"no new window seen: {before} then {opened}")
-    system.script("key code 53")  # escape
+    system.script("set frontmost to true\ndelay 1\nkey code 53")  # escape
     until(lambda: len(system.windows()) == len(before), "the file dialog to close")
     return f"opened ({opened}) and cancelled"
 
@@ -208,7 +208,7 @@ def mac_buttons(session, checks):
 
     def zoom():
         before = size()
-        system.button("AXZoomButton")
+        system.zoom()
         until(lambda: size() != before, f"the window to zoom from {before}", 5)
         return f"{before} to {size()}"
 
