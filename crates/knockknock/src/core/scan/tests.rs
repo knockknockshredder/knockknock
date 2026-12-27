@@ -7,6 +7,8 @@ use std::sync::mpsc;
 use std::time::Instant;
 
 use super::*;
+#[cfg(windows)]
+use crate::core::test_dir::case_sensitive_dir;
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
 
@@ -721,9 +723,13 @@ fn an_item_the_scan_refused_takes_no_other_count() {
     );
 }
 
+/// One folder and a file in it, typed with three spellings.
 #[test]
-fn case_is_ignored_on_windows_only() {
-    let base = std::env::temp_dir();
+fn spellings_that_name_one_entry_count_once_on_windows() {
+    let temp = temp();
+    let base = &temp.root;
+    fs::create_dir(base.join("Case")).unwrap();
+    fs::write(base.join("Case/x"), b"x").unwrap();
     let items = [
         folder(&base.join("Case")),
         folder(&base.join("case")),
@@ -740,6 +746,39 @@ fn case_is_ignored_on_windows_only() {
     };
 
     assert_eq!(shares(&[&items])[0], expected);
+}
+
+/// Nothing there to show that they are one, so they are two.
+#[test]
+fn spellings_that_cannot_be_read_count_on_their_own() {
+    let temp = temp();
+    let items = [
+        folder(&temp.root.join("Gone")),
+        folder(&temp.root.join("gone")),
+        file(&temp.root.join("GONE/x")),
+    ];
+
+    assert_eq!(shares(&[&items])[0], [Share::Counts; 3]);
+}
+
+#[cfg(windows)]
+#[test]
+fn names_that_differ_in_case_in_a_case_sensitive_folder_are_two() {
+    let temp = case_sensitive_dir();
+    let base = temp.path();
+    fs::write(base.join("A.txt"), b"one").unwrap();
+    fs::write(base.join("a.txt"), b"two").unwrap();
+    fs::create_dir(base.join("Dir")).unwrap();
+    fs::create_dir(base.join("dir")).unwrap();
+    fs::write(base.join("dir/x"), b"x").unwrap();
+    let items = [
+        file(&base.join("A.txt")),
+        file(&base.join("a.txt")),
+        folder(&base.join("Dir")),
+        file(&base.join("dir/x")),
+    ];
+
+    assert_eq!(shares(&[&items])[0], [Share::Counts; 4]);
 }
 
 #[test]

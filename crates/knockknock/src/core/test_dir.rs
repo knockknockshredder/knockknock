@@ -11,3 +11,24 @@ pub(in crate::core) fn temp_dir() -> tempfile::TempDir {
     let folder = std::fs::canonicalize(folder).expect("its real path");
     tempfile::tempdir_in(folder).expect("temporary folder")
 }
+
+/// A new folder that tells `A` from `a`. Setting that needs no admin rights,
+/// only full rights on the folder, which the system temporary folder gives.
+#[cfg(windows)]
+pub(in crate::core) fn case_sensitive_dir() -> tempfile::TempDir {
+    let folder = tempfile::tempdir().expect("temporary folder");
+    let set = std::process::Command::new("fsutil.exe")
+        .args(["file", "setCaseSensitiveInfo"])
+        .arg(folder.path())
+        .arg("enable")
+        .output()
+        .unwrap();
+    // fsutil exits with 0 even when it is refused, so look at what it did.
+    let [lower, upper] = ["probe", "PROBE"].map(|name| folder.path().join(name));
+    std::fs::File::create_new(&lower).unwrap();
+    std::fs::File::create_new(&upper)
+        .unwrap_or_else(|error| panic!("{error}: {}", String::from_utf8_lossy(&set.stdout)));
+    std::fs::remove_file(lower).unwrap();
+    std::fs::remove_file(upper).unwrap();
+    folder
+}

@@ -293,3 +293,42 @@ fn after_a_stop_the_bin_entries_count_as_not_started() {
     assert_eq!(totals.trash.not_started, 2);
     assert_eq!(totals.trash.not_deleted + totals.trash.overwritten, 0);
 }
+
+#[cfg(windows)]
+#[test]
+fn two_files_that_differ_only_in_case_are_both_deleted() {
+    let fixture = Fixture::new();
+    let temp = crate::core::test_dir::case_sensitive_dir();
+    let [upper, lower] = ["A.txt", "a.txt"].map(|name| {
+        let path = temp.path().join(name);
+        fs::write(&path, name).unwrap();
+        fixture.add(item(&path, PathKind::File));
+        path
+    });
+    let review = fixture.review();
+
+    let events = fixture.run(&review, None);
+
+    assert!(!upper.exists() && !lower.exists());
+    assert_eq!(finished(&events).totals.items.not_deleted, 0);
+    assert!(fixture.presets.presets()[0].items.is_empty());
+}
+
+/// The run must not miss under one name what it deleted under the other.
+#[cfg(windows)]
+#[test]
+fn one_file_listed_with_two_spellings_is_deleted_once_without_a_failure() {
+    let fixture = Fixture::new();
+    let file = fixture.file("A.txt");
+    fixture.add(item(&fixture.root.join("a.txt"), PathKind::File));
+    let review = fixture.review();
+    assert_eq!(review.items().len(), 1);
+
+    let events = fixture.run(&review, None);
+
+    assert!(!file.exists());
+    let totals = finished(&events).totals;
+    assert_eq!(totals.items.not_deleted, 0);
+    assert!(fixture.presets.presets()[0].items.is_empty());
+    fixture.assert_neighbour();
+}
