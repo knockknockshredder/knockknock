@@ -24,8 +24,9 @@ pub struct LeftOut {
     pub reason: LeftOutReason,
 }
 
+/// Why the review gives no run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
-pub(in crate::core) enum TakeError {
+pub enum TakeError {
     #[error("the review was replaced or already used")]
     Stale,
     #[error("the review cannot be started")]
@@ -39,7 +40,7 @@ pub(in crate::core) enum TakeError {
 }
 
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "no run reads it yet"))]
+#[cfg_attr(not(test), expect(dead_code, reason = "browsers are task 2i"))]
 pub(in crate::core) struct ProfileTarget {
     pub target_id: String,
     pub browser_id: String,
@@ -48,7 +49,6 @@ pub(in crate::core) struct ProfileTarget {
 
 /// Everything a run may work on. There is no other source for it.
 #[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "no run reads it yet"))]
 pub(in crate::core) struct Run {
     pub roots: ExecuteRootsRequest,
     pub profiles: Vec<ProfileTarget>,
@@ -80,7 +80,6 @@ impl Run {
     }
 
     /// `unfinished`: the target ids that failed or were not started.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no run finishes yet"))]
     pub fn retry(&self, unfinished: &[&str]) -> Retry {
         let items = self
             .listed
@@ -93,11 +92,21 @@ impl Run {
 }
 
 impl Reviews {
+    /// Whether the usable review `id` would run an item like this. It stays
+    /// usable.
+    pub(in crate::core) fn includes(&self, id: ReviewId, like: impl Fn(&Item) -> bool) -> bool {
+        self.0.latest().ready.as_ref().is_some_and(|review| {
+            review.id == id
+                && review
+                    .items
+                    .iter()
+                    .any(|entry| entry.status == Status::Included && like(&entry.item))
+        })
+    }
+
     /// The last check before execution, so call it at the last moment. A review
     /// works once, also when this refuses. `selected` are the presets selected
     /// now; they can only take items out of the run.
-    // Only until the start of a run calls it; `expect` says when that is.
-    #[cfg_attr(not(test), expect(dead_code, reason = "no run starts yet"))]
     pub(in crate::core) fn take(
         &self,
         id: ReviewId,

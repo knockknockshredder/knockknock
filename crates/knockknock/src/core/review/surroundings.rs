@@ -33,6 +33,25 @@ impl Surroundings {
     }
 }
 
+#[cfg(test)]
+impl Surroundings {
+    pub fn standing_in(bins: Vec<crate::core::scan::TrashBin>, profiles: Vec<PathBuf>) -> Self {
+        Self {
+            trash: Box::new(move || Ok(TrashReport { bins: bins.clone() })),
+            profiles: Box::new(move |_| profiles.clone()),
+            magnetic: Box::new(|_| false),
+            // The engine would list the real bins to find the entries.
+            review: Box::new(|request, protection| {
+                let request = ReviewRequest {
+                    bins: Vec::new(),
+                    ..request.clone()
+                };
+                review_deletion(&request, protection)
+            }),
+        }
+    }
+}
+
 /// A drive that cannot be classified is not magnetic.
 fn is_magnetic(path: &Path) -> bool {
     matches!(

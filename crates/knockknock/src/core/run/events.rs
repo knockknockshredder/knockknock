@@ -1,0 +1,267 @@
+//! What a run tells the interface, and how the engine's reports become that.
+//!
+//! Paths are the real ones. How they are shown is the interface's choice, and
+//! nothing here writes them anywhere.
+
+use std::path::Path;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, Instant};
+
+use knockknock_engine::shredder::errors::ShredError;
+use knockknock_engine::shredder::types::ShredResult;
+use knockknock_engine::shredder::{FileStep, ProgressReporter};
+
+pub use knockknock_engine::shredder::root_execution::types::{
+    FileFailureDto, ReasonCountDto, RootResultDto, RootStatus,
+};
+pub use knockknock_engine::shredder::types::{FileOutcome, RecoverableReason, WriteCheckOutcome};
+
+use crate::core::review::{LeftOut, Retry};
+use crate::core::scan::FailureReason;
+
+/// Byte progress is shown about ten times a second.
+const PROGRESS_GAP: Duration = Duration::from_millis(100);
+
+/// What the engine is starting to do to one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    Overwriting { size: u64 },
+    Checking { size: u64, sample: bool },
+    Renaming,
+    Removing,
+}
+
+/// In the order things happen. Only `Progress` is ever thinned out.
+#[derive(Debug)]
+pub enum RunEvent {
+    /// The first event.
+    Started {
+        files: usize,
+        folders: usize,
+    },
+    Step {
+        path: Arc<Path>,
+        step: Step,
+    },
+    /// Bytes of the pass that is being written.
+    Progress {
+        path: Arc<Path>,
+        pass: u32,
+        passes: u32,
+        done: u64,
+        total: u64,
+    },
+    /// Technical text from the engine for the log.
+    Warning {
+        path: Arc<Path>,
+        detail: String,
+    },
+    /// The final result of one file.
+    File {
+        path: Arc<Path>,
+        outcome: FileOutcome,
+        recoverable: Option<RecoverableReason>,
+        failure: Option<FailureReason>,
+    },
+    /// The result of one selected item. The engine gives these only when the
+    /// whole deletion is over.
+    Item(RootResultDto),
+    /// A Stop was accepted.
+    Stopping,
+    /// The last event, sent exactly once after `Started`.
+    Finished(Box<Finished>),
+}
+
+#[derive(Debug)]
+pub struct Finished {
+    pub end: End,
+    /// A Stop was accepted during the run.
+    pub stopped: bool,
+    /// What the review held and the run did not take.
+    pub left_out: Vec<LeftOut>,
+    /// A new review of what is not known to be deleted.
+    pub retry: Option<Retry>,
+}
+
+#[derive(Debug)]
+pub enum End {
+    Reported {
+        /// What free-space cleanup knows this run by.
+        run_id: String,
+        /// Not deleted first, then may be recoverable, then overwritten.
+        items: Vec<RootResultDto>,
+    },
+    /// The deletion broke off without a report. Nothing is known about these
+    /// items: any of them may be partly overwritten, gone or untouched.
+    Broke { unknown: Vec<UnknownItem> },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UnknownItem {
+    pub target_id: String,
+    pub path: String,
+}
+
+/// The file the engine is writing.
+#[derive(Default)]
+struct Current {
+    path: Option<Arc<Path>>,
+    pass: u32,
+    passes: u32,
+    last_progress: Option<Instant>,
+}
+
+/// Turns the engine's reports into events. Sending never blocks, and a closed
+/// receiver is ignored: the run does not depend on anyone listening.
+///
+/// The channel has no limit, so that no result is ever dropped. Byte progress
+/// is bounded by time. What is left grows with the number of files, a few small
+/// events each, as the engine's own results do.
+pub(super) struct Reporter {
+    events: Sender<RunEvent>,
+    current: Mutex<Current>,
+}
+
+impl Reporter {
+    pub fn new(events: Sender<RunEvent>) -> Self {
+        Self {
+            events,
+            current: Mutex::default(),
+        }
+    }
+
+    fn current(&self) -> MutexGuard<'_, Current> {
+        self.current.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// One allocation for the events of a file that follow each other.
+    fn path(&self, path: &Path) -> Arc<Path> {
+        match &self.current().path {
+            Some(current) if **current == *path => current.clone(),
+            _ => path.into(),
+        }
+    }
+
+    fn send(&self, event: RunEvent) {
+        let _ = self.events.send(event);
+    }
+}
+
+impl ProgressReporter for Reporter {
+    fn on_file_start(&self, path: &Path, _file_size: u64) {
+        let path = path.into();
+        self.current().path = Some(path);
+    }
+
+    fn on_step(&self, path: &Path, step: FileStep<'_>) {
+        let step = match step {
+            FileStep::Overwrite { size } => Step::Overwriting { size },
+            FileStep::Check { size, sample } => Step::Checking { size, sample },
+            FileStep::Rename { .. } => Step::Renaming,
+            FileStep::Remove => Step::Removing,
+        };
+        let path = self.path(path);
+        self.send(RunEvent::Step { path, step });
+    }
+
+    fn on_pass_start(&self, pass: u32, total_passes: u32) {
+        let mut current = self.current();
+        current.pass = pass;
+        current.passes = total_passes;
+    }
+
+    fn on_progress(&self, bytes_written: u64, total: u64) {
+        let event = {
+            let mut current = self.current();
+            if current
+                .last_progress
+                .is_some_and(|last| last.elapsed() < PROGRESS_GAP)
+            {
+                return;
+            }
+            let Some(path) = current.path.clone() else {
+                return;
+            };
+            current.last_progress = Some(Instant::now());
+            RunEvent::Progress {
+                path,
+                pass: current.pass,
+                passes: current.passes,
+                done: bytes_written,
+                total,
+            }
+        };
+        self.send(event);
+    }
+
+    fn on_pass_complete(&self, _pass: u32, _total_passes: u32) {}
+
+    fn on_file_complete(&self, _path: &Path, _result: &ShredResult, _total_passes: u32) {}
+
+    fn on_file_result(
+        &self,
+        path: &Path,
+        outcome: FileOutcome,
+        recoverable: Option<RecoverableReason>,
+        failure: Option<FailureReason>,
+    ) {
+        let path = self.path(path);
+        self.send(RunEvent::File {
+            path,
+            outcome,
+            recoverable,
+            failure,
+        });
+    }
+
+    fn on_error(&self, path: &Path, error: &ShredError) {
+        self.on_warning(path, &error.to_string());
+    }
+
+    fn on_warning(&self, path: &Path, message: &str) {
+        let path = self.path(path);
+        self.send(RunEvent::Warning {
+            path,
+            detail: message.to_string(),
+        });
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::mpsc::channel;
+
+    use super::*;
+
+    #[test]
+    fn byte_progress_is_thinned_out_and_nothing_else() {
+        let (events, received) = channel();
+        let reporter = Reporter::new(events);
+        let path = Path::new("file");
+        reporter.on_file_start(path, 1000);
+        reporter.on_pass_start(1, 3);
+        let started = Instant::now();
+        for done in 0..1000 {
+            reporter.on_progress(done, 1000);
+            reporter.on_file_result(path, FileOutcome::Overwritten, None, None);
+        }
+        let allowed = 1 + (started.elapsed().as_millis() / PROGRESS_GAP.as_millis()) as usize;
+
+        let (progress, results): (Vec<_>, Vec<_>) = received
+            .try_iter()
+            .partition(|event| matches!(event, RunEvent::Progress { .. }));
+        assert!((1..=allowed).contains(&progress.len()));
+        assert!(matches!(
+            progress[0],
+            RunEvent::Progress {
+                pass: 1,
+                passes: 3,
+                done: 0,
+                total: 1000,
+                ..
+            }
+        ));
+        assert_eq!(results.len(), 1000);
+    }
+}

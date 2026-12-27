@@ -1,0 +1,353 @@
+//! The only way to start a deletion and to stop one.
+//!
+//! - `events`: what a run tells the interface.
+//!
+//! One run at a time. It takes its items from a frozen review and nowhere else,
+//! and asks for the PIN itself, whatever a view does. Only files and folders are
+//! deleted so far.
+
+mod events;
+#[cfg(test)]
+mod tests;
+
+use std::cmp::Reverse;
+use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
+
+use knockknock_engine::shredder::cancel::{begin_global_operation, CancellationToken};
+use knockknock_engine::shredder::journal::JournalStore;
+use knockknock_engine::shredder::policy::ProtectedLocations;
+use knockknock_engine::shredder::recovery::{self, Recovered};
+use knockknock_engine::shredder::root_execution::types::{
+    BatchRootResult, ExecuteRootsRequest, TargetKind,
+};
+use knockknock_engine::shredder::types::DeletionPolicy;
+use knockknock_engine::shredder::{cleanup_run, execute_roots_core, ProgressReporter};
+
+pub use events::*;
+
+use super::pin::{CheckError, Pin, PinStore};
+use super::review::{ReviewId, Reviews, Run, TakeError};
+use super::scan::{FailureReason, Protection};
+use super::settings::stored_protect_system_files;
+use super::vault::{Item, PresetId, PresetStore, SaveError};
+use super::{DataDir, LockError};
+
+/// The crash record, under the name every version has used.
+const JOURNAL: &str = ".knockknock-journal.json";
+
+/// Why nothing was started. Nothing of the selection was touched.
+#[derive(Debug, thiserror::Error)]
+pub enum StartError {
+    #[error("a run is active")]
+    RunActive,
+    #[error(transparent)]
+    Lock(#[from] LockError),
+    #[error(transparent)]
+    Pin(#[from] CheckError),
+    #[error("browser data cannot be deleted yet")]
+    BrowsersNotSupported,
+    #[error("the Recycle Bin or Trash cannot be emptied yet")]
+    TrashNotSupported,
+    #[error("the presets could not be saved")]
+    Save(#[from] SaveError),
+    #[error("the protected locations cannot be read")]
+    Protection(FailureReason),
+    /// A refusal by the review itself uses the review up.
+    #[error(transparent)]
+    Review(#[from] TakeError),
+}
+
+/// What a Stop did.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Stopped {
+    /// What is being deleted is finished, the rest is not started.
+    Requested,
+    NothingRunning,
+    /// The run it was meant for ended while the PIN was checked.
+    AlreadyFinished,
+}
+
+type Engine = Box<
+    dyn Fn(
+            ExecuteRootsRequest,
+            DeletionPolicy,
+            &Protection,
+            Arc<dyn ProgressReporter>,
+            &CancellationToken,
+            &JournalStore,
+        ) -> BatchRootResult
+        + Send
+        + Sync,
+>;
+
+struct Active {
+    run: u64,
+    cancel: CancellationToken,
+    /// Set once `Started` is sent, so that nothing comes before it.
+    events: Option<Sender<RunEvent>>,
+}
+
+#[derive(Default)]
+struct State {
+    runs: u64,
+    active: Option<Active>,
+}
+
+struct Shared {
+    dir: DataDir,
+    pins: PinStore,
+    presets: PresetStore,
+    reviews: Reviews,
+    engine: Engine,
+    /// What the one recovery of this app start did.
+    recovery: Mutex<Option<Recovered>>,
+    state: Mutex<State>,
+}
+
+/// One per app; clones share the same run.
+#[derive(Clone)]
+pub struct Runner(Arc<Shared>);
+
+/// The claim on the one run, released when dropped.
+struct Slot<'a> {
+    runner: &'a Runner,
+    run: u64,
+    /// This run's own token: no Stop for another run can set it.
+    cancel: CancellationToken,
+}
+
+impl Drop for Slot<'_> {
+    fn drop(&mut self) {
+        let mut state = self.runner.state();
+        if state.active.as_ref().is_some_and(|a| a.run == self.run) {
+            state.active = None;
+        }
+    }
+}
+
+impl Runner {
+    pub fn new(dir: DataDir, presets: PresetStore, reviews: Reviews) -> Self {
+        Self::with(dir, presets, reviews, Box::new(execute_roots_core))
+    }
+
+    fn with(dir: DataDir, presets: PresetStore, reviews: Reviews, engine: Engine) -> Self {
+        Self(Arc::new(Shared {
+            pins: PinStore::new(dir.clone()),
+            dir,
+            presets,
+            reviews,
+            engine,
+            recovery: Mutex::default(),
+            state: Mutex::default(),
+        }))
+    }
+
+    /// Delete what the review holds and the presets selected now still hold.
+    /// Returns when the run is over, so call it off the interface thread. An
+    /// error means that no run began; otherwise `events` got `Started` and, last,
+    /// `Finished`.
+    pub fn start(
+        &self,
+        review: ReviewId,
+        selected: &[PresetId],
+        pin: Option<Pin>,
+        events: Sender<RunEvent>,
+    ) -> Result<(), StartError> {
+        let shared = &*self.0;
+        // The token exists from here on, so a Stop during the checks below is
+        // not lost.
+        let slot = self.claim()?;
+        shared.dir.lock()?;
+        // Dropped at once: neither the PIN nor the proof outlives the check.
+        drop(shared.pins.authorize(pin.as_ref())?);
+        drop(pin);
+        // Refused here, before the review is used up, rather than skipped.
+        if shared
+            .reviews
+            .includes(review, |item| matches!(item, Item::BrowserProfile { .. }))
+        {
+            return Err(StartError::BrowsersNotSupported);
+        }
+        if shared
+            .reviews
+            .includes(review, |item| *item == Item::RecycleBin)
+        {
+            return Err(StartError::TrashNotSupported);
+        }
+        shared.presets.flush()?;
+        let journal = JournalStore::at(shared.dir.path().join(JOURNAL));
+        self.finish_recovery(&journal)?;
+        // Last before the first deletion, so that it sees the latest presets.
+        let run = shared.reviews.take(review, selected)?;
+        self.execute(&slot, run, &journal, events);
+        Ok(())
+    }
+
+    /// Stop the active run. With protection on this takes the PIN, with the
+    /// same counted tries and waits as anywhere; the run goes on meanwhile.
+    /// Checking it is slow, so call this off the interface thread.
+    pub fn stop(&self, pin: Option<Pin>) -> Result<Stopped, CheckError> {
+        let Some(run) = self.active() else {
+            return Ok(Stopped::NothingRunning);
+        };
+        drop(self.0.pins.authorize(pin.as_ref())?);
+        Ok(self.cancel(run))
+    }
+
+    fn state(&self) -> MutexGuard<'_, State> {
+        self.0.state.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    fn claim(&self) -> Result<Slot<'_>, StartError> {
+        let mut state = self.state();
+        if state.active.is_some() {
+            return Err(StartError::RunActive);
+        }
+        state.runs += 1;
+        // The engine's free-space cleanup reads this one.
+        let cancel = begin_global_operation();
+        state.active = Some(Active {
+            run: state.runs,
+            cancel: cancel.clone(),
+            events: None,
+        });
+        Ok(Slot {
+            runner: self,
+            run: state.runs,
+            cancel,
+        })
+    }
+
+    fn active(&self) -> Option<u64> {
+        self.state().active.as_ref().map(|active| active.run)
+    }
+
+    fn cancel(&self, run: u64) -> Stopped {
+        let state = self.state();
+        match &state.active {
+            Some(active) if active.run == run => {
+                if !active.cancel.is_cancelled() {
+                    active.cancel.cancel();
+                    if let Some(events) = &active.events {
+                        let _ = events.send(RunEvent::Stopping);
+                    }
+                }
+                Stopped::Requested
+            }
+            _ => Stopped::AlreadyFinished,
+        }
+    }
+
+    /// Finish the deletions an earlier start of the app left part way, before
+    /// anything else is deleted. Once per app start.
+    fn finish_recovery(&self, journal: &JournalStore) -> Result<(), StartError> {
+        let mut recovered = self
+            .0
+            .recovery
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if recovered.is_none() {
+            let protection = Protection {
+                locations: ProtectedLocations::detect()
+                    .map_err(|error| StartError::Protection(error.failure_reason()))?,
+                protect_system_files: stored_protect_system_files(&self.0.dir),
+            };
+            *recovered = Some(recovery::recover(journal, &protection));
+        }
+        Ok(())
+    }
+
+    /// Nothing returns early from here: `Started` is always followed by
+    /// `Finished`.
+    fn execute(&self, slot: &Slot<'_>, run: Run, journal: &JournalStore, events: Sender<RunEvent>) {
+        self.announce(&run, &events);
+        let reporter = Arc::new(Reporter::new(events.clone()));
+        let request = run.roots.clone();
+        let result = catch_unwind(AssertUnwindSafe(|| {
+            (self.0.engine)(
+                request,
+                run.policy,
+                &run.protection,
+                reporter,
+                &slot.cancel,
+                journal,
+            )
+        }));
+        // Browser profiles (2i), the Trash and free-space cleanup (2j) and
+        // elevation (2j2) join here, each after a look at `slot.cancel`.
+        let (end, unfinished) = match result {
+            Ok(batch) => report(batch, &events),
+            Err(_) => broke(&run),
+        };
+        let ids: Vec<&str> = unfinished.iter().map(String::as_str).collect();
+        let retry = (!ids.is_empty()).then(|| run.retry(&ids));
+
+        // Under the lock, so that no `Stopping` can follow `Finished`.
+        let mut state = self.state();
+        state.active = None;
+        let _ = events.send(RunEvent::Finished(Box::new(Finished {
+            end,
+            stopped: slot.cancel.is_cancelled(),
+            left_out: run.left_out,
+            retry,
+        })));
+    }
+
+    fn announce(&self, run: &Run, events: &Sender<RunEvent>) {
+        let roots = &run.roots.roots;
+        let folders = roots
+            .iter()
+            .filter(|root| root.kind == TargetKind::Directory)
+            .count();
+        let mut state = self.state();
+        let _ = events.send(RunEvent::Started {
+            files: roots.len() - folders,
+            folders,
+        });
+        if let Some(active) = state.active.as_mut() {
+            if active.cancel.is_cancelled() {
+                let _ = events.send(RunEvent::Stopping);
+            }
+            active.events = Some(events.clone());
+        }
+    }
+}
+
+/// Pass the engine's report on as it is, and give the ids of what is still
+/// there.
+fn report(mut batch: BatchRootResult, events: &Sender<RunEvent>) -> (End, Vec<String>) {
+    // Without a cleanup record only the free-space offer is lost.
+    let _ = catch_unwind(AssertUnwindSafe(|| {
+        knockknock_engine::cleanup::store_run(cleanup_run(&batch));
+    }));
+    // Stable, so items of one status keep their order.
+    batch.roots.sort_by_key(|root| Reverse(root.status));
+    let mut unfinished = Vec::new();
+    for root in &batch.roots {
+        if matches!(root.status, RootStatus::Failed | RootStatus::NotStarted) {
+            unfinished.push(root.target_id.clone());
+        }
+        let _ = events.send(RunEvent::Item(root.clone()));
+    }
+    let end = End::Reported {
+        run_id: batch.run_id,
+        items: batch.roots,
+    };
+    (end, unfinished)
+}
+
+fn broke(run: &Run) -> (End, Vec<String>) {
+    let unknown: Vec<UnknownItem> = run
+        .roots
+        .roots
+        .iter()
+        .map(|root| UnknownItem {
+            target_id: root.target_id.clone(),
+            path: root.path.clone(),
+        })
+        .collect();
+    let ids = unknown.iter().map(|item| item.target_id.clone()).collect();
+    (End::Broke { unknown }, ids)
+}

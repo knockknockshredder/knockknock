@@ -25,9 +25,8 @@ use super::vault::{Item, Mark, PresetId, PresetStore};
 use super::{DataDir, DeletionMethod, WriteCheck};
 
 use surroundings::Surroundings;
-pub use take::{LeftOut, LeftOutReason, Retry};
-#[cfg_attr(not(test), expect(unused_imports, reason = "no run starts yet"))]
-pub(in crate::core) use take::{Run, TakeError};
+pub(in crate::core) use take::Run;
+pub use take::{LeftOut, LeftOutReason, Retry, TakeError};
 
 /// Names one review. It says nothing about its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -294,6 +293,17 @@ impl Reviews {
             surroundings,
             latest: Mutex::default(),
         }))
+    }
+
+    /// Temporary folders in place of the bins and the browser profiles.
+    #[cfg(test)]
+    pub(in crate::core) fn standing_in(
+        dir: DataDir,
+        presets: PresetStore,
+        bins: Vec<TrashBin>,
+        profiles: Vec<std::path::PathBuf>,
+    ) -> Self {
+        Self::with(dir, presets, Surroundings::standing_in(bins, profiles))
     }
 
     /// Call it on the interface thread, so that reviews are numbered in the

@@ -1,0 +1,617 @@
+//! Temporary folders only. The engine is real; a test may look on while it
+//! works and hold it at a step.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+use std::sync::mpsc::{channel, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::Duration;
+
+use knockknock_engine::shredder::errors::ShredError;
+use knockknock_engine::shredder::types::ShredResult;
+use knockknock_engine::shredder::{FileStep, ProgressReporter};
+
+use super::*;
+use crate::core::faults::{fail, Step as FaultStep};
+use crate::core::pin::{AfterWrong, NoPinConfirmed};
+use crate::core::review::{Review, Source};
+use crate::core::scan::TrashBin;
+use crate::core::vault::{Item, PathKind};
+
+mod stop;
+
+const PIN: &str = "111111";
+const WRONG: &str = "222222";
+/// A run that never gets to its gate fails the test instead of hanging it.
+const NEVER_REACHED: Duration = Duration::from_secs(30);
+
+fn pin(digits: &str) -> Option<Pin> {
+    Some(Pin::new(digits.to_string()).unwrap())
+}
+
+/// What a test does while the engine works.
+#[derive(Default)]
+struct Hooks {
+    /// Called before the engine starts.
+    before: Mutex<Option<Box<dyn FnMut() + Send>>>,
+    /// Called for every step, before the engine takes it.
+    step: Mutex<Option<OnStep>>,
+}
+
+type OnStep = Box<dyn FnMut(&Path, &str) + Send>;
+
+struct Tap {
+    inner: Arc<dyn ProgressReporter>,
+    hooks: Arc<Hooks>,
+}
+
+impl ProgressReporter for Tap {
+    fn on_step(&self, path: &Path, step: FileStep<'_>) {
+        self.inner.on_step(path, step);
+        let name = match step {
+            FileStep::Overwrite { .. } => "overwrite",
+            FileStep::Check { .. } => "check",
+            FileStep::Rename { .. } => "rename",
+            FileStep::Remove => "remove",
+        };
+        if let Some(act) = self.hooks.step.lock().unwrap().as_mut() {
+            act(path, name);
+        }
+    }
+    fn on_file_start(&self, path: &Path, size: u64) {
+        self.inner.on_file_start(path, size);
+    }
+    fn on_pass_start(&self, pass: u32, passes: u32) {
+        self.inner.on_pass_start(pass, passes);
+    }
+    fn on_progress(&self, done: u64, total: u64) {
+        self.inner.on_progress(done, total);
+    }
+    fn on_pass_complete(&self, pass: u32, passes: u32) {
+        self.inner.on_pass_complete(pass, passes);
+    }
+    fn on_file_complete(&self, path: &Path, result: &ShredResult, passes: u32) {
+        self.inner.on_file_complete(path, result, passes);
+    }
+    fn on_file_result(
+        &self,
+        path: &Path,
+        outcome: FileOutcome,
+        recoverable: Option<RecoverableReason>,
+        failure: Option<FailureReason>,
+    ) {
+        self.inner
+            .on_file_result(path, outcome, recoverable, failure);
+    }
+    fn on_error(&self, path: &Path, error: &ShredError) {
+        self.inner.on_error(path, error);
+    }
+    fn on_warning(&self, path: &Path, message: &str) {
+        self.inner.on_warning(path, message);
+    }
+}
+
+fn tapped(hooks: &Arc<Hooks>) -> Engine {
+    let hooks = hooks.clone();
+    Box::new(
+        move |request, policy, protection, progress, cancel, journal| {
+            // Not waited for: while one run is held in the hook, a second one that
+            // got this far goes past it and fails the test instead of hanging it.
+            if let Ok(mut hook) = hooks.before.try_lock() {
+                if let Some(act) = hook.as_mut() {
+                    act();
+                }
+            }
+            let tap = Arc::new(Tap {
+                inner: progress,
+                hooks: hooks.clone(),
+            });
+            execute_roots_core(request, policy, protection, tap, cancel, journal)
+        },
+    )
+}
+
+struct Fixture {
+    /// Removed with everything in it when the test ends.
+    _temp: tempfile::TempDir,
+    root: PathBuf,
+    dir: DataDir,
+    presets: PresetStore,
+    reviews: Reviews,
+    runner: Runner,
+    hooks: Arc<Hooks>,
+    id: PresetId,
+}
+
+impl Fixture {
+    fn new() -> Self {
+        Self::with(Vec::new(), Vec::new(), None)
+    }
+
+    fn protected() -> Self {
+        Self::with(Vec::new(), Vec::new(), pin(PIN))
+    }
+
+    fn with(bins: Vec<TrashBin>, profiles: Vec<&str>, protect: Option<Pin>) -> Self {
+        let temp = tempfile::tempdir().unwrap();
+        // Deletion refuses links above an item; macOS keeps temporary files
+        // behind one.
+        #[cfg(unix)]
+        let root = temp.path().canonicalize().unwrap();
+        #[cfg(not(unix))]
+        let root = temp.path().to_path_buf();
+        let dir = DataDir::new(root.join("data"));
+        let presets = PresetStore::new(dir.clone());
+        match protect {
+            Some(pin) => drop(presets.turn_on(pin).unwrap()),
+            None => presets.start_without_pin(NoPinConfirmed).unwrap(),
+        }
+        let profiles = profiles.iter().map(|name| root.join(name)).collect();
+        let reviews = Reviews::standing_in(dir.clone(), presets.clone(), bins, profiles);
+        let hooks = Arc::new(Hooks::default());
+        let runner = Runner::with(
+            dir.clone(),
+            presets.clone(),
+            reviews.clone(),
+            tapped(&hooks),
+        );
+        let (id, _) = presets.create("list").unwrap();
+        fs::write(root.join("neighbour.txt"), b"not selected").unwrap();
+        Self {
+            _temp: temp,
+            root,
+            dir,
+            presets,
+            reviews,
+            runner,
+            hooks,
+            id,
+        }
+    }
+
+    fn data(&self, name: &str) -> PathBuf {
+        self.root.join("data").join(name)
+    }
+
+    fn add(&self, item: Item) {
+        let _ = self.presets.add(&self.id, vec![item]).unwrap();
+    }
+
+    /// A file of the preset.
+    fn file(&self, name: &str) -> PathBuf {
+        let path = self.root.join(name);
+        fs::create_dir_all(path.parent().unwrap()).unwrap();
+        fs::write(&path, name.as_bytes()).unwrap();
+        self.add(item(&path, PathKind::File));
+        path
+    }
+
+    fn review(&self) -> Review {
+        let source = Source::Presets(vec![self.id.clone()]);
+        self.reviews.request(source).run().unwrap()
+    }
+
+    fn start(
+        &self,
+        review: &Review,
+        pin: Option<Pin>,
+    ) -> (Result<(), StartError>, Receiver<RunEvent>) {
+        let (events, received) = channel();
+        let selected = [self.id.clone()];
+        let result = self.runner.start(review.id(), &selected, pin, events);
+        (result, received)
+    }
+
+    /// Run to the end and give the events.
+    fn run(&self, review: &Review, pin: Option<Pin>) -> Vec<RunEvent> {
+        let (result, events) = self.start(review, pin);
+        result.unwrap();
+        events.try_iter().collect()
+    }
+
+    fn assert_neighbour(&self) {
+        assert_eq!(
+            fs::read(self.root.join("neighbour.txt")).unwrap(),
+            b"not selected"
+        );
+    }
+}
+
+fn item(path: &Path, kind: PathKind) -> Item {
+    Item::Path {
+        path: path.to_str().unwrap().to_string(),
+        kind,
+    }
+}
+
+/// The one `Finished`, which is the last event.
+fn finished(events: &[RunEvent]) -> &Finished {
+    let count = events
+        .iter()
+        .filter(|event| matches!(event, RunEvent::Finished(_)))
+        .count();
+    assert_eq!(count, 1);
+    match events.last() {
+        Some(RunEvent::Finished(finished)) => finished,
+        other => panic!("last event: {other:?}"),
+    }
+}
+
+fn reported(finished: &Finished) -> &[RootResultDto] {
+    match &finished.end {
+        End::Reported { items, .. } => items,
+        other => panic!("{other:?}"),
+    }
+}
+
+fn statuses(finished: &Finished) -> Vec<RootStatus> {
+    reported(finished).iter().map(|item| item.status).collect()
+}
+
+fn deleted(status: RootStatus) -> bool {
+    matches!(
+        status,
+        RootStatus::Overwritten | RootStatus::MayBeRecoverable
+    )
+}
+
+/// Holds the engine where the returned closure is called until it is let go.
+fn gate() -> (impl FnMut() + Send, Receiver<()>, Sender<()>) {
+    let (reached, at_gate) = channel();
+    let (open, gate) = channel::<()>();
+    let mut shut = true;
+    let wait = move || {
+        if std::mem::take(&mut shut) {
+            reached.send(()).unwrap();
+            // A test that fails drops the other end, which opens the gate.
+            let _ = gate.recv();
+        }
+    };
+    (wait, at_gate, open)
+}
+
+#[test]
+fn a_run_deletes_what_was_reviewed_and_reports_each_step() {
+    let fixture = Fixture::new();
+    let file = fixture.file("a.txt");
+    let inside = fixture.root.join("folder").join("inside.txt");
+    fs::create_dir(fixture.root.join("folder")).unwrap();
+    fs::write(&inside, b"content").unwrap();
+    fixture.add(item(&fixture.root.join("folder"), PathKind::Directory));
+    let presets = fixture.presets.presets();
+
+    let events = fixture.run(&fixture.review(), None);
+
+    assert!(!file.exists() && !fixture.root.join("folder").exists());
+    fixture.assert_neighbour();
+    assert!(matches!(
+        events[0],
+        RunEvent::Started {
+            files: 1,
+            folders: 1
+        }
+    ));
+    let steps: Vec<Step> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunEvent::Step { path, step } if **path == *file => Some(*step),
+            _ => None,
+        })
+        .collect();
+    let size = "a.txt".len() as u64;
+    assert_eq!(
+        steps,
+        [
+            Step::Overwriting { size },
+            Step::Checking { size, sample: true },
+            Step::Renaming,
+            Step::Removing,
+        ]
+    );
+    let files = events
+        .iter()
+        .filter(|event| matches!(event, RunEvent::File { .. }))
+        .count();
+    let items = events
+        .iter()
+        .filter(|event| matches!(event, RunEvent::Item(_)))
+        .count();
+    assert_eq!((files, items), (2, 2));
+    let finished = finished(&events);
+    assert!(!finished.stopped && finished.retry.is_none() && finished.left_out.is_empty());
+    assert!(statuses(finished).into_iter().all(deleted));
+    // Taking finished items out of the presets is not the run's job.
+    assert_eq!(fixture.presets.presets(), presets);
+}
+
+/// The start was refused: nothing is deleted and the same review still starts.
+fn refused(fixture: &Fixture, review: &Review, file: &Path, digits: Option<Pin>) -> StartError {
+    let (result, events) = fixture.start(review, digits);
+    assert_eq!(events.try_iter().count(), 0);
+    assert!(file.exists());
+    result.unwrap_err()
+}
+
+#[test]
+fn a_wrong_or_missing_pin_starts_nothing() {
+    let fixture = Fixture::protected();
+    let file = fixture.file("a.txt");
+    let review = fixture.review();
+
+    let missing = refused(&fixture, &review, &file, None);
+    let wrong = refused(&fixture, &review, &file, pin(WRONG));
+
+    assert!(matches!(missing, StartError::Pin(CheckError::PinRequired)));
+    assert!(matches!(
+        wrong,
+        StartError::Pin(CheckError::Wrong(AfterWrong::TriesLeft(4)))
+    ));
+    fixture.run(&review, pin(PIN));
+    assert!(!file.exists());
+    fixture.assert_neighbour();
+    assert!(!fixture.presets.has_unsaved(), "saved before the deletion");
+}
+
+#[test]
+fn a_pin_state_that_cannot_be_read_starts_nothing() {
+    let fixture = Fixture::protected();
+    let file = fixture.file("a.txt");
+    let review = fixture.review();
+    let stored = fs::read(fixture.data("pin.json")).unwrap();
+    fs::write(fixture.data("pin.json"), b"damaged").unwrap();
+
+    let damaged = refused(&fixture, &review, &file, pin(PIN));
+
+    assert!(matches!(damaged, StartError::Pin(CheckError::File(_))));
+    fs::write(fixture.data("pin.json"), stored).unwrap();
+    fixture.run(&review, pin(PIN));
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_second_copy_of_the_app_starts_nothing() {
+    let fixture = Fixture::new();
+    let file = fixture.file("a.txt");
+    let review = fixture.review();
+    let other = DataDir::new(fixture.root.join("data"));
+    other.lock().unwrap();
+
+    let second = refused(&fixture, &review, &file, None);
+
+    assert!(matches!(second, StartError::Lock(LockError::InUse)));
+    drop(other);
+    fixture.run(&review, None);
+    assert!(!file.exists());
+}
+
+#[test]
+fn presets_that_cannot_be_saved_start_nothing() {
+    let fixture = Fixture::protected();
+    let file = fixture.file("a.txt");
+    let review = fixture.review();
+    let fault = fail(FaultStep::Create, "vault.json");
+
+    let unsaved = refused(&fixture, &review, &file, pin(PIN));
+
+    assert!(matches!(unsaved, StartError::Save(_)));
+    drop(fault);
+    fixture.run(&review, pin(PIN));
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_replaced_review_starts_nothing() {
+    let fixture = Fixture::new();
+    let file = fixture.file("a.txt");
+    let old = fixture.review();
+    let new = fixture.review();
+
+    let stale = refused(&fixture, &old, &file, None);
+
+    assert!(matches!(stale, StartError::Review(TakeError::Stale)));
+    fixture.run(&new, None);
+    assert!(!file.exists());
+}
+
+#[test]
+fn browser_data_and_the_trash_are_refused_and_not_skipped() {
+    let fixture = Fixture::with(Vec::new(), vec!["profile"], None);
+    let file = fixture.file("a.txt");
+    let profile = fixture.root.join("profile");
+    fs::create_dir(&profile).unwrap();
+    fs::write(profile.join("History"), b"visited").unwrap();
+    fixture.add(Item::BrowserProfile {
+        browser_id: "chrome".to_string(),
+        profile_path: profile.to_str().unwrap().to_string(),
+    });
+    let review = fixture.review();
+
+    let browsers = refused(&fixture, &review, &file, None);
+
+    assert!(matches!(browsers, StartError::BrowsersNotSupported));
+    assert!(profile.join("History").exists());
+
+    let bin = TrashBin {
+        drive: "drive".to_string(),
+        error: None,
+        items: vec!["entry".to_string()],
+        bytes: 1,
+    };
+    let fixture = Fixture::with(vec![bin], Vec::new(), None);
+    let file = fixture.file("a.txt");
+    fixture.add(Item::RecycleBin);
+    let review = fixture.review();
+
+    let trash = refused(&fixture, &review, &file, None);
+
+    assert!(matches!(trash, StartError::TrashNotSupported));
+    // Refused before the review was used up.
+    let again = refused(&fixture, &review, &file, None);
+    assert!(matches!(again, StartError::TrashNotSupported));
+}
+
+#[test]
+fn one_item_that_fails_does_not_stop_the_others() {
+    let fixture = Fixture::new();
+    let first = fixture.file("first.txt");
+    let linked = fixture.file("linked.txt");
+    let last = fixture.file("last.txt");
+    let review = fixture.review();
+    fs::hard_link(&linked, fixture.root.join("other-name.txt")).unwrap();
+
+    let events = fixture.run(&review, None);
+
+    assert!(!first.exists() && !last.exists());
+    assert_eq!(fs::read(&linked).unwrap(), b"linked.txt");
+    fixture.assert_neighbour();
+    let finished = finished(&events);
+    let items = reported(finished);
+    // What was not deleted comes first.
+    assert_eq!(items[0].status, RootStatus::Failed);
+    assert_eq!(items[0].failures[0].reason, FailureReason::HardLink);
+    assert!(items[1..].iter().all(|item| deleted(item.status)));
+    let retry = finished.retry.as_ref().unwrap();
+    assert_eq!(format!("{retry:?}").matches("linked.txt").count(), 1);
+    assert!(!format!("{retry:?}").contains("first.txt"));
+}
+
+#[test]
+fn what_the_review_no_longer_holds_is_named() {
+    let fixture = Fixture::new();
+    let kept = fixture.file("kept.txt");
+    let removed = fixture.file("removed.txt");
+    let review = fixture.review();
+    let gone = item(&removed, PathKind::File);
+    let _ = fixture
+        .presets
+        .remove_items(&fixture.id, std::slice::from_ref(&gone))
+        .unwrap();
+
+    let events = fixture.run(&review, None);
+
+    assert!(!kept.exists() && removed.exists());
+    let finished = finished(&events);
+    assert_eq!(finished.left_out.len(), 1);
+    assert_eq!(finished.left_out[0].item, gone);
+}
+
+#[test]
+fn a_receiver_that_is_gone_does_not_stop_the_run() {
+    let fixture = Fixture::new();
+    let files = [fixture.file("a.txt"), fixture.file("b.txt")];
+    let review = fixture.review();
+
+    let (result, events) = fixture.start(&review, None);
+    drop(events);
+    result.unwrap();
+    assert!(files.iter().all(|file| !file.exists()));
+
+    let file = fixture.file("c.txt");
+    let (events, received) = channel();
+    drop(received);
+    let selected = [fixture.id.clone()];
+    let review = fixture.review();
+    fixture
+        .runner
+        .start(review.id(), &selected, None, events)
+        .unwrap();
+    assert!(!file.exists());
+}
+
+#[test]
+fn a_panic_ends_the_run_once_and_claims_nothing() {
+    let fixture = Fixture::new();
+    let first = fixture.file("folder/first.txt");
+    let second = fixture.file("second.txt");
+    let review = fixture.review();
+    *fixture.hooks.step.lock().unwrap() = Some(Box::new(|_, step| {
+        assert_ne!(step, "remove", "a fault in the engine");
+    }));
+
+    let events = fixture.run(&review, None);
+
+    let finished = finished(&events);
+    let End::Broke { unknown } = &finished.end else {
+        panic!("{:?}", finished.end);
+    };
+    let paths: Vec<&str> = unknown.iter().map(|item| item.path.as_str()).collect();
+    assert_eq!(paths, [first.to_str().unwrap(), second.to_str().unwrap()]);
+    assert!(finished.retry.is_some());
+    assert!(!events
+        .iter()
+        .any(|event| matches!(event, RunEvent::Item(_))));
+    fixture.assert_neighbour();
+
+    // The run is released, also with the hook's lock poisoned.
+    fixture.hooks.step.clear_poison();
+    *fixture.hooks.step.lock().unwrap() = None;
+    let third = fixture.file("third.txt");
+    let events = fixture.run(&fixture.review(), None);
+    reported(self::finished(&events));
+    assert!(!third.exists());
+}
+
+/// The panic above strikes between the rename and the removal. The next start
+/// of the app finishes that removal before it deletes anything else.
+#[test]
+fn a_run_first_finishes_what_an_earlier_one_left() {
+    let fixture = Fixture::new();
+    let first = fixture.file("folder/first.txt");
+    let review = fixture.review();
+    *fixture.hooks.step.lock().unwrap() = Some(Box::new(|_, step| {
+        assert_ne!(step, "remove", "a fault in the engine");
+    }));
+    fixture.run(&review, None);
+    let folder = first.parent().unwrap();
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 1, "left renamed");
+
+    let restarted = Runner::new(
+        fixture.dir.clone(),
+        fixture.presets.clone(),
+        fixture.reviews.clone(),
+    );
+    let other = fixture.root.join("other.txt");
+    fs::write(&other, b"content").unwrap();
+    let gone = item(&first, PathKind::File);
+    let _ = fixture.presets.remove_items(&fixture.id, &[gone]).unwrap();
+    let _ = fixture
+        .presets
+        .add(&fixture.id, vec![item(&other, PathKind::File)])
+        .unwrap();
+    let source = Source::Presets(vec![fixture.id.clone()]);
+    let review = fixture.reviews.request(source).run().unwrap();
+    let (events, _received) = channel();
+    let selected = [fixture.id.clone()];
+    restarted
+        .start(review.id(), &selected, None, events)
+        .unwrap();
+
+    assert_eq!(fs::read_dir(folder).unwrap().count(), 0);
+    assert!(!other.exists());
+}
+
+#[test]
+fn a_run_refuses_while_another_is_active() {
+    let fixture = Fixture::new();
+    let file = fixture.file("a.txt");
+    let review = fixture.review();
+    let (wait, at_gate, open) = gate();
+    *fixture.hooks.before.lock().unwrap() = Some(Box::new(wait));
+
+    std::thread::scope(|scope| {
+        let running = scope.spawn(|| fixture.run(&review, None));
+        let open = open;
+        at_gate.recv_timeout(NEVER_REACHED).unwrap();
+        let later = fixture.file("later.txt");
+        let second = fixture.review();
+
+        let double = refused(&fixture, &second, &later, None);
+
+        assert!(matches!(double, StartError::RunActive));
+        open.send(()).unwrap();
+        finished(&running.join().unwrap());
+        assert!(!file.exists());
+        fixture.run(&second, None);
+        assert!(!later.exists());
+    });
+}

@@ -18,6 +18,7 @@ mod data_dir;
 mod faults;
 pub mod pin;
 pub mod review;
+pub mod run;
 pub mod scan;
 pub mod settings;
 mod steps;
