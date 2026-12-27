@@ -33,6 +33,7 @@ fn io_error(action: &'static str) -> impl Fn(io::Error) -> VaultError {
 
 pub(in crate::core) struct VaultFile {
     path: PathBuf,
+    dir: DataDir,
     /// Replaced content was left in free space without anyone being told, until
     /// the next successful save says so.
     unreported: AtomicBool,
@@ -42,6 +43,7 @@ impl VaultFile {
     pub fn new(dir: &DataDir) -> Self {
         Self {
             path: dir.path().join(VAULT),
+            dir: dir.clone(),
             unreported: AtomicBool::new(false),
         }
     }
@@ -103,6 +105,7 @@ impl VaultFile {
     /// Replace the saved list. `Ok(false)` means it is saved but old content
     /// could not be erased.
     pub fn save(&self, presets: &[Preset], pin: &Pin) -> Result<bool, VaultError> {
+        self.writable()?;
         let erased = if presets.is_empty() {
             self.clear()?
         } else {
@@ -166,6 +169,7 @@ impl VaultFile {
     /// Remove the saved list and erase its content. `Err` means it is still
     /// there, unchanged. `Ok(false)` means it is gone but may be recoverable.
     pub fn clear(&self) -> Result<bool, VaultError> {
+        self.writable()?;
         let failed = io_error("remove the saved list");
         // Temporary files go first: once the list is gone, one of them could be
         // taken for an unfinished save. One that cannot be retired keeps the
@@ -182,6 +186,7 @@ impl VaultFile {
     /// Finish what an interrupted save or erase left behind. `Err` means a list
     /// waits to be restored and could not be.
     pub fn recover(&self) -> Result<bool, VaultError> {
+        self.writable()?;
         let mut leftovers = self.leftovers()?;
         // A complete temporary file without a saved list is a save that stopped
         // before its rename: it may be the only copy.
@@ -197,6 +202,12 @@ impl VaultFile {
             }
         }
         Ok(erase_all(&leftovers))
+    }
+
+    fn writable(&self) -> Result<(), VaultError> {
+        self.dir
+            .writable()
+            .map_err(io_error("change the saved list"))
     }
 
     /// The newest temporary file that holds a complete list. An error means one

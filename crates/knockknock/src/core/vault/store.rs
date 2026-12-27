@@ -63,6 +63,19 @@ impl Unsaved {
     }
 }
 
+/// The list as a restart found it, kept that way.
+pub(in crate::core) struct RestartHold<'a> {
+    _writer: Writer<'a>,
+}
+
+#[derive(Debug, thiserror::Error)]
+pub(in crate::core) enum RestartHoldError {
+    #[error(transparent)]
+    Save(#[from] SaveError),
+    #[error("the presets would be lost")]
+    WouldLose,
+}
+
 /// The PIN that encrypts the list, and its stored hash.
 pub(super) struct Session {
     pub pin: Pin,
@@ -231,12 +244,41 @@ impl PresetStore {
         change: impl FnOnce(&mut Presets) -> Result<T, EditError>,
     ) -> Result<(T, Unsaved), EditError> {
         let mut state = self.state();
+        // Asked under the lock of the state: what a restart saves or counts as
+        // lost holds every edit that got in.
+        if self.0.dir.is_restarting() {
+            return Err(EditError::Restarting);
+        }
         if !matches!(state.access, Access::Memory | Access::Saved(_)) {
             return Err(EditError::NotOpen);
         }
         let result = change(&mut state.presets)?;
         state.revision += 1;
         Ok((result, Unsaved(self.clone())))
+    }
+
+    /// Whether a restart loses presets: without a PIN they are only in memory.
+    pub(in crate::core) fn would_be_lost(&self) -> bool {
+        let state = self.state();
+        matches!(state.access, Access::Memory) && !state.presets.list.is_empty()
+    }
+
+    /// Saves what is open, and keeps anything from saving or from changing the
+    /// protection until the result is dropped. Edits are refused already.
+    /// Without a saved list there is nothing to save and nothing to report.
+    pub(in crate::core) fn hold_for_restart(
+        &self,
+        loss_confirmed: bool,
+    ) -> Result<(RestartHold<'_>, Option<SaveOutcome>), RestartHoldError> {
+        let writer = self.write();
+        let saved = match self.mode() {
+            Mode::Saved => Some(self.save_latest(&writer)?),
+            Mode::MemoryOnly if !loss_confirmed && self.would_be_lost() => {
+                return Err(RestartHoldError::WouldLose)
+            }
+            Mode::MemoryOnly | Mode::Locked | Mode::Refused => None,
+        };
+        Ok((RestartHold { _writer: writer }, saved))
     }
 
     /// Returns once every change made before the call is saved, or fails. Slow

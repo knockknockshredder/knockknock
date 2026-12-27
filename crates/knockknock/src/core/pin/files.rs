@@ -57,6 +57,7 @@ pub fn replace_secret(dir: &DataDir, name: &'static str, content: &str) -> io::R
 }
 
 fn write_beside(dir: &DataDir, name: &'static str, content: &str) -> io::Result<PathBuf> {
+    dir.writable()?;
     prepare_dir(dir.path())?;
     let tmp = temporary(dir, name);
     fault!(Create, name);
@@ -76,6 +77,9 @@ fn write_beside(dir: &DataDir, name: &'static str, content: &str) -> io::Result<
 
 /// Erases what interrupted writes and removals left, but not the file itself.
 pub fn erase_copies(dir: &DataDir, name: &'static str) -> bool {
+    if dir.writable().is_err() {
+        return false;
+    }
     let (mut copies, mut erased) = match erase::leftovers(&dir.path().join(name)) {
         Ok(copies) => (copies, true),
         Err(_) => (Vec::new(), false),
@@ -94,6 +98,7 @@ fn temporary(dir: &DataDir, name: &str) -> PathBuf {
 /// Removes a file and overwrites it and every copy that an interrupted write or
 /// removal left. `false` means the file is gone but some content may remain.
 pub fn erase(dir: &DataDir, name: &'static str) -> io::Result<bool> {
+    dir.writable()?;
     let erased = erase_copies(dir, name);
     match erase::erase_file(&dir.path().join(name), &Steps(name)) {
         Ok(()) => Ok(erased),
@@ -105,6 +110,7 @@ pub fn erase(dir: &DataDir, name: &'static str) -> io::Result<bool> {
 
 /// Removes a file; a missing one is a success.
 pub fn remove(dir: &DataDir, name: &'static str) -> io::Result<()> {
+    dir.writable()?;
     fault!(Remove, name);
     match fs::remove_file(dir.path().join(name)) {
         Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),

@@ -193,6 +193,7 @@ fn write(dir: &DataDir, settings: &Settings) -> io::Result<()> {
     let _guard = SAVE_LOCK.lock().unwrap_or_else(PoisonError::into_inner);
 
     let json = serde_json::to_string_pretty(settings)?;
+    dir.writable()?;
     std::fs::create_dir_all(dir.path())?;
     let path = file(dir);
     let tmp = path.with_extension("tmp");

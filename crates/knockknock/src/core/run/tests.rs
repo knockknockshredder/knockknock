@@ -14,6 +14,7 @@ use knockknock_engine::shredder::types::ShredResult;
 use knockknock_engine::shredder::{FileStep, ProgressReporter};
 
 use super::*;
+use crate::core::elevation::PresetsLostConfirmed;
 use crate::core::faults::{fail, Step as FaultStep};
 use crate::core::pin::{AfterWrong, NoPinConfirmed};
 use crate::core::review::{Drives, Review, Source};
@@ -24,6 +25,7 @@ use crate::core::vault::{Item, PathKind};
 mod after;
 mod browsers;
 mod cleanup;
+mod elevation;
 mod recovery;
 mod stop;
 mod trash;

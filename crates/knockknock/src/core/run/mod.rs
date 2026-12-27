@@ -46,6 +46,8 @@ use browsers::Browsers;
 use cleanup::{Clean, Removed};
 use trash::Trash;
 
+use super::data_dir::Restart;
+use super::elevation::RestartError;
 use super::pin::{CheckError, Pin, PinStore};
 use super::review::{ReviewId, Reviews, Run, TakeError};
 use super::scan::{FailureReason, Protection};
@@ -227,6 +229,9 @@ impl Runner {
         if state.active.is_some() {
             return Err(StartError::RunActive);
         }
+        if self.0.dir.is_restarting() {
+            return Err(LockError::Restarting.into());
+        }
         state.runs += 1;
         // The engine's free-space cleanup reads this one.
         let cancel = begin_global_operation();
@@ -240,6 +245,20 @@ impl Runner {
             run: state.runs,
             cancel,
         })
+    }
+
+    /// Keeps any run from starting until the result is dropped.
+    pub(super) fn hold_for_restart(&self) -> Result<Restart, RestartError> {
+        // Under the lock of `claim`, so that no run begins in between.
+        let state = self.state();
+        if state.active.is_some() {
+            return Err(RestartError::RunActive);
+        }
+        self.0.dir.begin_restart().ok_or(RestartError::Underway)
+    }
+
+    pub(super) fn presets(&self) -> &PresetStore {
+        &self.0.presets
     }
 
     fn active(&self) -> Option<u64> {

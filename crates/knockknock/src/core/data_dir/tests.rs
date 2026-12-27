@@ -2,6 +2,7 @@ use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
 use super::*;
+use crate::core::elevation::RESTARTED;
 use crate::core::test_dir::temp_dir;
 
 /// The folder the stand-in process locks.
@@ -86,4 +87,58 @@ fn a_killed_copy_leaves_the_folder_free() {
         assert!(started.elapsed() < Duration::from_secs(60), "{error}");
         std::thread::sleep(Duration::from_millis(20));
     }
+}
+
+/// A stand-in process that holds the folder until it is killed.
+fn holder(folder: &Path) -> std::process::Child {
+    let holder = Command::new(std::env::current_exe().unwrap())
+        .args(["core::data_dir::tests::lock_holder", "--exact", "--ignored"])
+        .env(LOCK_FOLDER, folder)
+        .stdout(Stdio::null())
+        .spawn()
+        .unwrap();
+    let started = Instant::now();
+    while !folder.join(HOLDING).exists() {
+        assert!(started.elapsed() < Duration::from_secs(30), "no stand-in");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    holder
+}
+
+#[test]
+fn a_restarted_copy_waits_for_the_old_one_to_end() {
+    let temp = temp_dir();
+    let mut old = holder(temp.path());
+    let ending = std::thread::spawn(move || {
+        std::thread::sleep(Duration::from_millis(500));
+        old.kill().unwrap();
+        old.wait().unwrap();
+    });
+    let started = Instant::now();
+
+    DataDir::new(temp.path())
+        .lock_at_start([RESTARTED.into()])
+        .unwrap();
+
+    assert!(started.elapsed() >= Duration::from_millis(500));
+    ending.join().unwrap();
+}
+
+#[test]
+fn only_a_restarted_copy_waits_and_not_for_ever() {
+    let temp = temp_dir();
+    let mut old = holder(temp.path());
+    let dir = DataDir::new(temp.path());
+    let started = Instant::now();
+
+    let normal = dir.lock_at_start(["--restarted".into()]);
+    let normal_took = started.elapsed();
+    let given_up = dir.lock_within(Duration::from_millis(300));
+
+    old.kill().unwrap();
+    old.wait().unwrap();
+    assert!(matches!(normal, Err(LockError::InUse)));
+    assert!(normal_took < RESTART_WAIT);
+    assert!(matches!(given_up, Err(LockError::InUse)));
+    assert!(started.elapsed() >= Duration::from_millis(300));
 }

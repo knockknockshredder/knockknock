@@ -13,6 +13,9 @@ pub enum EditError {
     NameTaken,
     #[error("no such preset")]
     NoSuchPreset,
+    /// Nothing changes while the app restarts with admin rights.
+    #[error("the app is restarting")]
+    Restarting,
 }
 
 #[derive(Default)]
