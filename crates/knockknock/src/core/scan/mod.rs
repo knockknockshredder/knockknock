@@ -80,6 +80,22 @@ pub(in crate::core) const PROFILE_PARTS: [BrowserDataType; 4] = [
     BrowserDataType::Passwords,
 ];
 
+#[cfg(test)]
+impl Places {
+    /// Temporary folders in place of the browser profiles, and no bins.
+    pub(in crate::core) fn standing_in(profiles: Vec<PathBuf>) -> Self {
+        Self {
+            protection: Protection {
+                locations: ProtectedLocations::default(),
+                protect_system_files: true,
+            },
+            profiles: Box::new(move |_| profiles.clone()),
+            trash: Box::new(|| Ok(TrashReport { bins: Vec::new() })),
+            portion: PORTION,
+        }
+    }
+}
+
 /// The profiles `detect_browsers` lists, without its size estimate.
 pub(in crate::core) fn detected_profiles(browser_id: &str) -> Vec<PathBuf> {
     let Some(browser) = browser_by_id(browser_id) else {

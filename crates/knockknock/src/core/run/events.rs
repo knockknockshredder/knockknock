@@ -39,6 +39,7 @@ pub enum RunEvent {
     Started {
         files: usize,
         folders: usize,
+        profiles: usize,
     },
     Step {
         path: Arc<Path>,
@@ -64,8 +65,9 @@ pub enum RunEvent {
         recoverable: Option<RecoverableReason>,
         failure: Option<FailureReason>,
     },
-    /// The result of one selected item. The engine gives these only when the
-    /// whole deletion is over.
+    /// The result of one selected item. The engine gives those of files and
+    /// folders only when their whole deletion is over; a browser profile's
+    /// follows as soon as that profile is done.
     Item(RootResultDto),
     /// A Stop was accepted.
     Stopping,
@@ -84,17 +86,24 @@ pub struct Finished {
     pub retry: Option<Retry>,
 }
 
+/// The results of files, folders and browser profiles, told apart by their
+/// target ids. Items are listed not deleted first, then may be recoverable,
+/// then overwritten.
 #[derive(Debug)]
 pub enum End {
     Reported {
-        /// What free-space cleanup knows this run by.
-        run_id: String,
-        /// Not deleted first, then may be recoverable, then overwritten.
+        /// What free-space cleanup knows the deletions of this run by.
+        run_ids: Vec<String>,
         items: Vec<RootResultDto>,
     },
-    /// The deletion broke off without a report. Nothing is known about these
-    /// items: any of them may be partly overwritten, gone or untouched.
-    Broke { unknown: Vec<UnknownItem> },
+    /// Part of the deletion broke off without a report. Nothing is known about
+    /// the `unknown` ones: any of them may be partly overwritten, gone or
+    /// untouched. What `items` says of the others holds.
+    Broke {
+        run_ids: Vec<String>,
+        items: Vec<RootResultDto>,
+        unknown: Vec<UnknownItem>,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -8,7 +8,7 @@ use knockknock_engine::trash::BinSelection;
 use super::{Blocker, ReviewId, Reviews, Status};
 use crate::core::scan::{FailureReason, Protection};
 use crate::core::settings::stored_protect_system_files;
-use crate::core::vault::{Item, PresetId};
+use crate::core::vault::{Item, Mark, PresetId, Since};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum LeftOutReason {
@@ -39,12 +39,22 @@ pub enum TakeError {
     NothingLeft,
 }
 
-#[derive(Debug)]
-#[cfg_attr(not(test), expect(dead_code, reason = "browsers are task 2i"))]
+#[derive(Debug, Clone)]
 pub(in crate::core) struct ProfileTarget {
     pub target_id: String,
     pub browser_id: String,
     pub profile_path: String,
+    /// Where it was listed at the review.
+    pub holders: Vec<(PresetId, Item)>,
+}
+
+impl ProfileTarget {
+    pub fn item(&self) -> Item {
+        Item::BrowserProfile {
+            browser_id: self.browser_id.clone(),
+            profile_path: self.profile_path.clone(),
+        }
+    }
 }
 
 /// Everything a run may work on. There is no other source for it.
@@ -58,7 +68,11 @@ pub(in crate::core) struct Run {
     pub policy: DeletionPolicy,
     pub protection: Protection,
     pub left_out: Vec<LeftOut>,
+    /// The browsers the review said would be closed.
+    pub close: Vec<String>,
     listed: Vec<(String, Vec<(PresetId, Item)>)>,
+    mark: Mark,
+    selected: Vec<PresetId>,
 }
 
 /// The items of a finished run that are to be reviewed again. Only the core
@@ -69,7 +83,7 @@ pub struct Retry {
 }
 
 impl Run {
-    fn leave_out(&mut self, item: &Item, reason: LeftOutReason) {
+    pub fn leave_out(&mut self, item: &Item, reason: LeftOutReason) {
         let left = LeftOut {
             item: item.clone(),
             reason,
@@ -91,7 +105,21 @@ impl Run {
     }
 }
 
+/// Whether a selected preset still holds what it held at the review. The one
+/// test of that, before a run and during it.
+fn holds(now: &Since, selected: &[PresetId], (preset, item): &(PresetId, Item)) -> bool {
+    selected.contains(preset) && now.still_holds(preset, item)
+}
+
 impl Reviews {
+    /// Whether one of these still holds what the run took from them.
+    pub(in crate::core) fn still_holds(&self, run: &Run, holders: &[(PresetId, Item)]) -> bool {
+        self.0
+            .presets
+            .since(run.mark)
+            .is_some_and(|now| holders.iter().any(|held| holds(&now, &run.selected, held)))
+    }
+
     /// Whether the usable review `id` would run an item like this. It stays
     /// usable.
     pub(in crate::core) fn includes(&self, id: ReviewId, like: impl Fn(&Item) -> bool) -> bool {
@@ -126,9 +154,7 @@ impl Reviews {
             .presets
             .since(frozen.mark)
             .ok_or(TakeError::PresetsNotOpen)?;
-        let holds = |(preset, item): &(PresetId, Item)| {
-            selected.contains(preset) && now.still_holds(preset, item)
-        };
+        let holds = |held: &(PresetId, Item)| holds(&now, selected, held);
         let mut run = Run {
             roots: ExecuteRootsRequest { roots: Vec::new() },
             profiles: Vec::new(),
@@ -142,7 +168,14 @@ impl Reviews {
                     || stored_protect_system_files(&self.0.dir),
             },
             left_out: Vec::new(),
+            close: frozen
+                .browsers_to_close
+                .iter()
+                .map(|browser| browser.browser_id.clone())
+                .collect(),
             listed: Vec::new(),
+            mark: frozen.mark,
+            selected: selected.to_vec(),
         };
         for entry in &frozen.items {
             if entry.status != Status::Included {
@@ -170,6 +203,7 @@ impl Reviews {
                     target_id: target_id.clone(),
                     browser_id: browser_id.clone(),
                     profile_path: profile_path.clone(),
+                    holders: entry.holders.clone(),
                 }),
                 Item::RecycleBin => {
                     run.bins = frozen.selection.clone();

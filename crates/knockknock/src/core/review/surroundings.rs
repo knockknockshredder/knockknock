@@ -4,6 +4,8 @@
 use std::path::{Path, PathBuf};
 
 use knockknock_engine::drive::{detect_drive_info, DriveType};
+#[cfg(test)]
+use knockknock_engine::shredder::review::BrowserToClose;
 use knockknock_engine::shredder::review::{review_deletion, DeletionReview, ReviewRequest};
 
 use crate::core::scan::{detected_profiles, Protection, TrashReason, TrashReport};
@@ -35,18 +37,34 @@ impl Surroundings {
 
 #[cfg(test)]
 impl Surroundings {
-    pub fn standing_in(bins: Vec<crate::core::scan::TrashBin>, profiles: Vec<PathBuf>) -> Self {
+    pub fn standing_in(
+        bins: Vec<crate::core::scan::TrashBin>,
+        profiles: Vec<PathBuf>,
+        open: impl Fn(&str) -> bool + Send + Sync + 'static,
+    ) -> Self {
         Self {
             trash: Box::new(move || Ok(TrashReport { bins: bins.clone() })),
             profiles: Box::new(move |_| profiles.clone()),
             magnetic: Box::new(|_| false),
-            // The engine would list the real bins to find the entries.
-            review: Box::new(|request, protection| {
-                let request = ReviewRequest {
+            // The engine would list the real bins to find the entries, and the
+            // real processes to find open browsers.
+            review: Box::new(move |request, protection| {
+                let without = ReviewRequest {
                     bins: Vec::new(),
+                    browsers: Vec::new(),
                     ..request.clone()
                 };
-                review_deletion(&request, protection)
+                let mut review = review_deletion(&without, protection);
+                review.browsers_to_close = request
+                    .browsers
+                    .iter()
+                    .filter(|browser| open(&browser.browser_id))
+                    .map(|browser| BrowserToClose {
+                        browser_id: browser.browser_id.clone(),
+                        name: browser.browser_id.clone(),
+                    })
+                    .collect();
+                review
             }),
         }
     }

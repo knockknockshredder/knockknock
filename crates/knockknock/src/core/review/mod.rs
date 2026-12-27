@@ -25,8 +25,8 @@ use super::vault::{Item, Mark, PresetId, PresetStore};
 use super::{DataDir, DeletionMethod, WriteCheck};
 
 use surroundings::Surroundings;
-pub(in crate::core) use take::Run;
 pub use take::{LeftOut, LeftOutReason, Retry, TakeError};
+pub(in crate::core) use take::{ProfileTarget, Run};
 
 /// Names one review. It says nothing about its content.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -302,8 +302,13 @@ impl Reviews {
         presets: PresetStore,
         bins: Vec<TrashBin>,
         profiles: Vec<std::path::PathBuf>,
+        open: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Self {
-        Self::with(dir, presets, Surroundings::standing_in(bins, profiles))
+        Self::with(
+            dir,
+            presets,
+            Surroundings::standing_in(bins, profiles, open),
+        )
     }
 
     /// Call it on the interface thread, so that reviews are numbered in the

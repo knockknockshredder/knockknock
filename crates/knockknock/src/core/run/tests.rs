@@ -1,12 +1,14 @@
 //! Temporary folders only. The engine is real; a test may look on while it
 //! works and hold it at a step.
 
+use std::collections::BTreeSet;
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::mpsc::{channel, Receiver, Sender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use knockknock_engine::browser::process::CloseResult;
 use knockknock_engine::shredder::errors::ShredError;
 use knockknock_engine::shredder::types::ShredResult;
 use knockknock_engine::shredder::{FileStep, ProgressReporter};
@@ -15,10 +17,11 @@ use super::*;
 use crate::core::faults::{fail, Step as FaultStep};
 use crate::core::pin::{AfterWrong, NoPinConfirmed};
 use crate::core::review::{Review, Source};
-use crate::core::scan::TrashBin;
+use crate::core::scan::{Event, Places, Scanner, TrashBin};
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind};
 
+mod browsers;
 mod stop;
 
 const PIN: &str = "111111";
@@ -40,6 +43,65 @@ struct Hooks {
 }
 
 type OnStep = Box<dyn FnMut(&Path, &str) + Send>;
+
+/// Made up: which browsers are open, and what closing one does.
+#[derive(Default)]
+struct OpenBrowsers {
+    /// Open now; the review announces those it sees.
+    open: BTreeSet<&'static str>,
+    /// Their processes cannot be listed.
+    unknown: BTreeSet<&'static str>,
+    refuses_to_close: bool,
+    asked_to_close: Vec<(String, Vec<PathBuf>)>,
+    on_close: Option<Box<dyn FnMut() + Send>>,
+    /// Called after each look at whether a browser is closed, with how many
+    /// there were: one before a profile, then one before each of its files.
+    on_check: Option<Box<dyn FnMut(usize) + Send>>,
+    checks: usize,
+}
+
+/// The browsers of this computer, made up, with their data below `root`.
+fn stand_ins(browsers: &Arc<Mutex<OpenBrowsers>>, root: PathBuf) -> Browsers {
+    let (close, closed) = (browsers.clone(), browsers.clone());
+    Browsers {
+        close: Box::new(move |browser, profiles, _| {
+            let act = {
+                let mut browsers = close.lock().unwrap();
+                browsers
+                    .asked_to_close
+                    .push((browser.to_string(), profiles.to_vec()));
+                browsers.on_close.take()
+            };
+            if let Some(mut act) = act {
+                act();
+            }
+            let mut browsers = close.lock().unwrap();
+            if browsers.refuses_to_close {
+                return CloseResult::StillRunning;
+            }
+            browsers.open.remove(browser);
+            CloseResult::Closed
+        }),
+        closed: Box::new(move |browser, _| {
+            let (browsers, browser) = (closed.clone(), browser.to_string());
+            Box::new(move || {
+                let (answer, checks, act) = {
+                    let mut browsers = browsers.lock().unwrap();
+                    browsers.checks += 1;
+                    let answer = !browsers.open.contains(browser.as_str())
+                        && !browsers.unknown.contains(browser.as_str());
+                    (answer, browsers.checks, browsers.on_check.take())
+                };
+                if let Some(mut act) = act {
+                    act(checks);
+                    browsers.lock().unwrap().on_check = Some(act);
+                }
+                answer
+            })
+        }),
+        bases: Box::new(move |_| vec![root.clone()]),
+    }
+}
 
 struct Tap {
     inner: Arc<dyn ProgressReporter>,
@@ -121,19 +183,20 @@ struct Fixture {
     reviews: Reviews,
     runner: Runner,
     hooks: Arc<Hooks>,
+    browsers: Arc<Mutex<OpenBrowsers>>,
     id: PresetId,
 }
 
 impl Fixture {
     fn new() -> Self {
-        Self::with(Vec::new(), Vec::new(), None)
+        Self::with(Vec::new(), None)
     }
 
     fn protected() -> Self {
-        Self::with(Vec::new(), Vec::new(), pin(PIN))
+        Self::with(Vec::new(), pin(PIN))
     }
 
-    fn with(bins: Vec<TrashBin>, profiles: Vec<&str>, protect: Option<Pin>) -> Self {
+    fn with(bins: Vec<TrashBin>, protect: Option<Pin>) -> Self {
         let temp = temp_dir();
         // Deletion refuses links above an item; macOS keeps temporary files
         // behind one.
@@ -147,14 +210,26 @@ impl Fixture {
             Some(pin) => drop(presets.turn_on(pin).unwrap()),
             None => presets.start_without_pin(NoPinConfirmed).unwrap(),
         }
-        let profiles = profiles.iter().map(|name| root.join(name)).collect();
-        let reviews = Reviews::standing_in(dir.clone(), presets.clone(), bins, profiles);
+        // What detection finds, for a profile that a test makes.
+        let profiles = ["chrome/Default", "chrome/Profile 1", "firefox/a.default"]
+            .map(|name| root.join(name))
+            .to_vec();
+        let browsers = Arc::new(Mutex::new(OpenBrowsers::default()));
+        let open = browsers.clone();
+        let reviews = Reviews::standing_in(
+            dir.clone(),
+            presets.clone(),
+            bins,
+            profiles,
+            move |browser| open.lock().unwrap().open.contains(browser),
+        );
         let hooks = Arc::new(Hooks::default());
         let runner = Runner::with(
             dir.clone(),
             presets.clone(),
             reviews.clone(),
             tapped(&hooks),
+            stand_ins(&browsers, root.clone()),
         );
         let (id, _) = presets.create("list").unwrap();
         fs::write(root.join("neighbour.txt"), b"not selected").unwrap();
@@ -166,8 +241,13 @@ impl Fixture {
             reviews,
             runner,
             hooks,
+            browsers,
             id,
         }
+    }
+
+    fn browsers(&self) -> MutexGuard<'_, OpenBrowsers> {
+        self.browsers.lock().unwrap()
     }
 
     fn data(&self, name: &str) -> PathBuf {
@@ -289,7 +369,8 @@ fn a_run_deletes_what_was_reviewed_and_reports_each_step() {
         events[0],
         RunEvent::Started {
             files: 1,
-            folders: 1
+            folders: 1,
+            profiles: 0
         }
     ));
     let steps: Vec<Step> = events
@@ -415,30 +496,14 @@ fn a_replaced_review_starts_nothing() {
 }
 
 #[test]
-fn browser_data_and_the_trash_are_refused_and_not_skipped() {
-    let fixture = Fixture::with(Vec::new(), vec!["profile"], None);
-    let file = fixture.file("a.txt");
-    let profile = fixture.root.join("profile");
-    fs::create_dir(&profile).unwrap();
-    fs::write(profile.join("History"), b"visited").unwrap();
-    fixture.add(Item::BrowserProfile {
-        browser_id: "chrome".to_string(),
-        profile_path: profile.to_str().unwrap().to_string(),
-    });
-    let review = fixture.review();
-
-    let browsers = refused(&fixture, &review, &file, None);
-
-    assert!(matches!(browsers, StartError::BrowsersNotSupported));
-    assert!(profile.join("History").exists());
-
+fn the_trash_is_refused_and_not_skipped() {
     let bin = TrashBin {
         drive: "drive".to_string(),
         error: None,
         items: vec!["entry".to_string()],
         bytes: 1,
     };
-    let fixture = Fixture::with(vec![bin], Vec::new(), None);
+    let fixture = Fixture::with(vec![bin], None);
     let file = fixture.file("a.txt");
     fixture.add(Item::RecycleBin);
     let review = fixture.review();
@@ -532,7 +597,7 @@ fn a_panic_ends_the_run_once_and_claims_nothing() {
     let events = fixture.run(&review, None);
 
     let finished = finished(&events);
-    let End::Broke { unknown } = &finished.end else {
+    let End::Broke { unknown, .. } = &finished.end else {
         panic!("{:?}", finished.end);
     };
     let paths: Vec<&str> = unknown.iter().map(|item| item.path.as_str()).collect();

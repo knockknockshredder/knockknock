@@ -1,11 +1,13 @@
 //! The only way to start a deletion and to stop one.
 //!
+//! - `browsers`: the browser profiles of a run.
 //! - `events`: what a run tells the interface.
 //!
 //! One run at a time. It takes its items from a frozen review and nowhere else,
-//! and asks for the PIN itself, whatever a view does. Only files and folders are
-//! deleted so far.
+//! and asks for the PIN itself, whatever a view does. Files and folders go
+//! first, then the browser profiles. The Trash is not emptied yet.
 
+mod browsers;
 mod events;
 #[cfg(test)]
 mod tests;
@@ -27,6 +29,8 @@ use knockknock_engine::shredder::{cleanup_run, execute_roots_core, ProgressRepor
 
 pub use events::*;
 
+use browsers::{Browsers, Phase};
+
 use super::pin::{CheckError, Pin, PinStore};
 use super::review::{ReviewId, Reviews, Run, TakeError};
 use super::scan::{FailureReason, Protection};
@@ -46,8 +50,6 @@ pub enum StartError {
     Lock(#[from] LockError),
     #[error(transparent)]
     Pin(#[from] CheckError),
-    #[error("browser data cannot be deleted yet")]
-    BrowsersNotSupported,
     #[error("the Recycle Bin or Trash cannot be emptied yet")]
     TrashNotSupported,
     #[error("the presets could not be saved")]
@@ -101,6 +103,7 @@ struct Shared {
     presets: PresetStore,
     reviews: Reviews,
     engine: Engine,
+    browsers: Browsers,
     /// What the one recovery of this app start did.
     recovery: Mutex<Option<Recovered>>,
     state: Mutex<State>,
@@ -129,16 +132,24 @@ impl Drop for Slot<'_> {
 
 impl Runner {
     pub fn new(dir: DataDir, presets: PresetStore, reviews: Reviews) -> Self {
-        Self::with(dir, presets, reviews, Box::new(execute_roots_core))
+        let engine = Box::new(execute_roots_core);
+        Self::with(dir, presets, reviews, engine, Browsers::system())
     }
 
-    fn with(dir: DataDir, presets: PresetStore, reviews: Reviews, engine: Engine) -> Self {
+    fn with(
+        dir: DataDir,
+        presets: PresetStore,
+        reviews: Reviews,
+        engine: Engine,
+        browsers: Browsers,
+    ) -> Self {
         Self(Arc::new(Shared {
             pins: PinStore::new(dir.clone()),
             dir,
             presets,
             reviews,
             engine,
+            browsers,
             recovery: Mutex::default(),
             state: Mutex::default(),
         }))
@@ -164,12 +175,6 @@ impl Runner {
         drop(shared.pins.authorize(pin.as_ref())?);
         drop(pin);
         // Refused here, before the review is used up, rather than skipped.
-        if shared
-            .reviews
-            .includes(review, |item| matches!(item, Item::BrowserProfile { .. }))
-        {
-            return Err(StartError::BrowsersNotSupported);
-        }
         if shared
             .reviews
             .includes(review, |item| *item == Item::RecycleBin)
@@ -261,28 +266,78 @@ impl Runner {
 
     /// Nothing returns early from here: `Started` is always followed by
     /// `Finished`.
-    fn execute(&self, slot: &Slot<'_>, run: Run, journal: &JournalStore, events: Sender<RunEvent>) {
+    fn execute(
+        &self,
+        slot: &Slot<'_>,
+        mut run: Run,
+        journal: &JournalStore,
+        events: Sender<RunEvent>,
+    ) {
         self.announce(&run, &events);
-        let reporter = Arc::new(Reporter::new(events.clone()));
-        let request = run.roots.clone();
-        let result = catch_unwind(AssertUnwindSafe(|| {
-            (self.0.engine)(
-                request,
-                run.policy,
-                &run.protection,
-                reporter,
-                &slot.cancel,
+        let reporter: Arc<dyn ProgressReporter> = Arc::new(Reporter::new(events.clone()));
+        let mut items = Vec::new();
+        let mut run_ids = Vec::new();
+        let mut unknown = Vec::new();
+        if !run.roots.roots.is_empty() {
+            let request = run.roots.clone();
+            match catch_unwind(AssertUnwindSafe(|| {
+                (self.0.engine)(
+                    request,
+                    run.policy,
+                    &run.protection,
+                    reporter.clone(),
+                    &slot.cancel,
+                    journal,
+                )
+            })) {
+                Ok(batch) => report(batch, &events, &mut items, &mut run_ids),
+                Err(_) => unknown = broke(&run),
+            }
+        }
+        if unknown.is_empty() {
+            let phase = Phase {
+                browsers: &self.0.browsers,
+                reviews: &self.0.reviews,
+                cancel: &slot.cancel,
                 journal,
-            )
-        }));
-        // Browser profiles (2i), the Trash and free-space cleanup (2j) and
-        // elevation (2j2) join here, each after a look at `slot.cancel`.
-        let (end, unfinished) = match result {
-            Ok(batch) => report(batch, &events),
-            Err(_) => broke(&run),
+                progress: reporter,
+                events: &events,
+            };
+            let done = catch_unwind(AssertUnwindSafe(|| {
+                phase.delete(&mut run, &mut items, &mut run_ids)
+            }));
+            if done.is_err() {
+                unknown = unreported(&run, &items);
+            }
+        } else {
+            // After a fault nothing more is started.
+            for target in &run.profiles {
+                let result = browsers::entry(target, RootStatus::NotStarted);
+                let _ = events.send(RunEvent::Item(result.clone()));
+                items.push(result);
+            }
+        }
+        // The Trash and free-space cleanup (2j) and elevation (2j2) join here,
+        // each after a look at `slot.cancel`.
+
+        // Stable, so items of one status keep their order.
+        items.sort_by_key(|item| Reverse(item.status));
+        let unfinished: Vec<&str> = items
+            .iter()
+            .filter(|item| matches!(item.status, RootStatus::Failed | RootStatus::NotStarted))
+            .map(|item| item.target_id.as_str())
+            .chain(unknown.iter().map(|item| item.target_id.as_str()))
+            .collect();
+        let retry = (!unfinished.is_empty()).then(|| run.retry(&unfinished));
+        let end = if unknown.is_empty() {
+            End::Reported { run_ids, items }
+        } else {
+            End::Broke {
+                run_ids,
+                items,
+                unknown,
+            }
         };
-        let ids: Vec<&str> = unfinished.iter().map(String::as_str).collect();
-        let retry = (!ids.is_empty()).then(|| run.retry(&ids));
 
         // Under the lock, so that no `Stopping` can follow `Finished`.
         let mut state = self.state();
@@ -305,6 +360,7 @@ impl Runner {
         let _ = events.send(RunEvent::Started {
             files: roots.len() - folders,
             folders,
+            profiles: run.profiles.len(),
         });
         if let Some(active) = state.active.as_mut() {
             if active.cancel.is_cancelled() {
@@ -315,39 +371,51 @@ impl Runner {
     }
 }
 
-/// Pass the engine's report on as it is, and give the ids of what is still
-/// there.
-fn report(mut batch: BatchRootResult, events: &Sender<RunEvent>) -> (End, Vec<String>) {
+/// Pass the engine's report on as it is.
+fn report(
+    mut batch: BatchRootResult,
+    events: &Sender<RunEvent>,
+    items: &mut Vec<RootResultDto>,
+    run_ids: &mut Vec<String>,
+) {
     // Without a cleanup record only the free-space offer is lost.
     let _ = catch_unwind(AssertUnwindSafe(|| {
         knockknock_engine::cleanup::store_run(cleanup_run(&batch));
     }));
     // Stable, so items of one status keep their order.
     batch.roots.sort_by_key(|root| Reverse(root.status));
-    let mut unfinished = Vec::new();
     for root in &batch.roots {
-        if matches!(root.status, RootStatus::Failed | RootStatus::NotStarted) {
-            unfinished.push(root.target_id.clone());
-        }
         let _ = events.send(RunEvent::Item(root.clone()));
     }
-    let end = End::Reported {
-        run_id: batch.run_id,
-        items: batch.roots,
-    };
-    (end, unfinished)
+    run_ids.push(batch.run_id);
+    items.append(&mut batch.roots);
 }
 
-fn broke(run: &Run) -> (End, Vec<String>) {
-    let unknown: Vec<UnknownItem> = run
-        .roots
+/// The files and folders of a deletion that broke off.
+fn broke(run: &Run) -> Vec<UnknownItem> {
+    run.roots
         .roots
         .iter()
         .map(|root| UnknownItem {
             target_id: root.target_id.clone(),
             path: root.path.clone(),
         })
-        .collect();
-    let ids = unknown.iter().map(|item| item.target_id.clone()).collect();
-    (End::Broke { unknown }, ids)
+        .collect()
+}
+
+/// The profiles without a result when their deletion broke off. One that was
+/// left out is known not to have been touched.
+fn unreported(run: &Run, items: &[RootResultDto]) -> Vec<UnknownItem> {
+    run.profiles
+        .iter()
+        .filter(|target| !items.iter().any(|item| item.target_id == target.target_id))
+        .filter(|target| {
+            let item = target.item();
+            !run.left_out.iter().any(|left| left.item == item)
+        })
+        .map(|target| UnknownItem {
+            target_id: target.target_id.clone(),
+            path: target.profile_path.clone(),
+        })
+        .collect()
 }
