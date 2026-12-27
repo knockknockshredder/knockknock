@@ -4,6 +4,7 @@ use std::thread;
 use std::time::Duration;
 
 use super::*;
+use crate::core::pin::NotChanged;
 use crate::core::vault::crypto::tests::REAL_COST;
 
 const LOCKOUT: &str = "lockout.json";
@@ -197,8 +198,16 @@ fn a_change_that_leaves_only_a_temporary_list_keeps_the_new_pin() {
 
     let failed = store.change_pin(authorized, &pin(PIN), pin(NEW));
 
+    assert!(
+        matches!(
+            failed,
+            Err(ChangePinError::NotChanged(NotChanged::Undecided(_)))
+        ),
+        "{failed:?}"
+    );
+    assert!(f.authorize(PIN).is_err() && f.authorize(NEW).is_err());
+    assert!(store.create("late").unwrap().1.save().is_err());
     drop(fault);
-    assert!(failed.is_err(), "undecided while it cannot be renamed");
     f.assert_only(NEW, PIN, &["first"]);
 }
 

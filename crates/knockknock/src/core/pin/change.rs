@@ -36,7 +36,7 @@ pub(in crate::core) struct Changed {
     pub old_hash_erased: bool,
 }
 
-/// The old PIN is still the one that counts.
+/// The old PIN is still the one that counts, but for `Undecided`.
 #[derive(Debug, thiserror::Error)]
 pub enum NotChanged {
     #[error("cannot hash the PIN")]
@@ -45,6 +45,11 @@ pub enum NotChanged {
     NotStored(#[source] std::io::Error),
     #[error("the saved list cannot be stored under the new PIN")]
     List(#[from] VaultError),
+    /// The change failed and the list cannot be read or restored now. Either PIN
+    /// may be the one that opens it. No PIN is accepted until that is settled,
+    /// which every check tries again.
+    #[error("the change failed and it is not yet known which PIN counts")]
+    Undecided(#[source] VaultError),
 }
 
 /// `rekey` stores the list under the new PIN and says whether the old content
@@ -98,7 +103,8 @@ pub(in crate::core) fn change(
             // What is on disk decides, not whether writing it succeeded.
             match list_is_previous(vault, &record) {
                 Ok(false) => Ok(changed),
-                _ => Err(error.into()),
+                Ok(true) => Err(error.into()),
+                Err(_) => Err(NotChanged::Undecided(error)),
             }
         }
     }

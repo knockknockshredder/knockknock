@@ -83,7 +83,7 @@ pub struct PinChanged {
     pub saved: Result<SaveOutcome, SaveError>,
 }
 
-/// The old PIN still counts.
+/// The old PIN still counts, unless this is [`NotChanged::Undecided`].
 #[derive(Debug, thiserror::Error)]
 pub enum ChangePinError {
     #[error("the presets are not open")]
