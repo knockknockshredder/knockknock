@@ -22,6 +22,13 @@ from driver import Driver
 
 #: Time for the window to finish drawing and for memory to settle.
 SETTLE = 5
+#: The driver does not see the title bar's buttons. Their middles, from the right
+#: edge of the window, as `ui/title_bar.rs` lays them out: 40 px wide, 6 px in.
+BUTTONS = {"close": 26, "maximize": 66, "minimize": 106}
+
+
+def button_center(system, button):
+    return system.width() - BUTTONS[button], 20
 
 
 def self_check(exe, out):
@@ -117,6 +124,7 @@ def file_dialog(session):
     driver.send("click label:Add")
     driver.send("click label:Files")
     until(lambda: system.dialogs(), "the file dialog")
+    time.sleep(2)  # let it take the keyboard
     system.cancel(system.dialogs()[0])
     until(lambda: not system.dialogs(), "the file dialog to close")
     driver.send("find id:find")
@@ -142,7 +150,7 @@ def window_buttons(session, checks):
     driver, system = session.driver, session.system
 
     def press(button):
-        system.click(*driver.center(f"id:{button}"))
+        system.click(*button_center(system, button))
 
     def maximize():
         press("maximize")
@@ -183,8 +191,9 @@ def wayland_buttons(session, checks):
     checks.skip("window_drag", "a move needs a real pointer press; headless sway has no pointer")
 
     def close():
+        x, y = button_center(session.system, "close")
         try:
-            driver.send("click id:close")
+            driver.send(f"click {x} {y}")
         except (OSError, RuntimeError):
             pass  # the app may be gone before it replies
         session.process.wait(timeout=15)
@@ -220,6 +229,8 @@ def mac_buttons(session, checks):
     checks.run("maximize_and_restore", zoom, optional=True)
     checks.run("minimize_and_restore", minimize, optional=True)
     checks.run("window_drag", drag, optional=True)
+    # Last but one: a dialog that cannot be cancelled would block the buttons.
+    checks.run("file_dialog", lambda: mac_file_dialog(session), optional=True)
     checks.run("close", close, optional=True)
 
 
@@ -260,7 +271,9 @@ def main():
 
         def screenshot():
             result["idle_memory_bytes"] = session.system.memory()
-            if args.system != "windows":
+            # The kit can render its own window only on macOS; elsewhere the
+            # picture comes from the system.
+            if args.system == "macos":
                 session.driver.send(f"screenshot {shot.resolve().as_posix()}")
             session.system.screenshot(shot, screen)
             found = pngcheck.check(shot)
@@ -272,7 +285,6 @@ def main():
         checks.run("find_typing", lambda: find_box(session, args.input))
         checks.skip("file_drop", "no tool here can act as a drag source, and the driver has no drop command")
         if args.system == "macos":
-            checks.run("file_dialog", lambda: mac_file_dialog(session), optional=True)
             mac_buttons(session, checks)
         else:
             checks.run("file_dialog", lambda: file_dialog(session))

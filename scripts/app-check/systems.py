@@ -14,8 +14,11 @@ TITLE = "KnockKnock"
 APP_ID = "org.knockknockapp.shredder"
 
 
-def run(*command, **options):
-    return subprocess.run(command, check=True, capture_output=True, text=True, timeout=60, **options).stdout
+def run(*command):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+    if result.returncode:
+        raise RuntimeError(f"{command[0]} failed ({result.returncode}): {result.stderr.strip()[-500:]}")
+    return result.stdout
 
 
 def found(*command):
@@ -51,12 +54,18 @@ class X11(System):
 
     def screenshot(self, window_png, screen_png):
         run("import", "-window", "root", str(screen_png))
+        (left, top), width, height = self.origin(), self.width(), int(self.info("Height"))
+        run("import", "-window", "root", "-crop", f"{width}x{height}+{left}+{top}", str(window_png))
+
+    def info(self, name):
+        lines = run("xwininfo", "-id", self.id).splitlines()
+        return dict(line.strip().split(":", 1) for line in lines if ":" in line)[name]
 
     def origin(self):
-        values = dict(
-            line.strip().split(":", 1) for line in run("xwininfo", "-id", self.id).splitlines() if ":" in line
-        )
-        return int(values["Absolute upper-left X"]), int(values["Absolute upper-left Y"])
+        return int(self.info("Absolute upper-left X")), int(self.info("Absolute upper-left Y"))
+
+    def width(self):
+        return int(self.info("Width"))
 
     def move(self, x, y):
         left, top = self.origin()
@@ -112,14 +121,23 @@ class Wayland(System):
             yield node
             pending += node.get("nodes", []) + node.get("floating_nodes", [])
 
-    def window(self):
+    def node(self):
         for node in self.nodes():
             if node.get("app_id") == APP_ID and node.get("visible"):
-                return f"sway container {node['id']}, {node['rect']['width']}x{node['rect']['height']}"
+                return node
         raise RuntimeError("sway shows no window of " + APP_ID)
+
+    def window(self):
+        node = self.node()
+        return f"sway container {node['id']}, {node['rect']['width']}x{node['rect']['height']}"
+
+    def width(self):
+        return self.node()["rect"]["width"]
 
     def screenshot(self, window_png, screen_png):
         run("grim", str(screen_png))
+        rect = self.node()["rect"]
+        run("grim", "-g", f"{rect['x']},{rect['y']} {rect['width']}x{rect['height']}", str(window_png))
 
     def type(self, text):
         run("wtype", "-d", "50", text)
@@ -129,8 +147,8 @@ class Wayland(System):
 
     def cancel(self, dialog):
         run("swaymsg", f"[con_id={dialog}] focus")
-        time.sleep(0.5)
-        run("wtype", "-k", "Escape")
+        # Each wtype run adds a new keyboard; give the dialog time to see it.
+        run("wtype", "-s", "500", "-k", "Escape")
 
 
 class MacOS(System):
@@ -207,6 +225,11 @@ class Windows(System):
             "pwsh", "-NoProfile", "-File", str(HERE / "capture.ps1"),
             "-ProcessId", str(self.pid), "-Out", str(window_png),
         )  # fmt: skip
+
+    def width(self):
+        rect = self.wintypes.RECT()
+        self.user32.GetClientRect(self.id, self.ctypes.byref(rect))
+        return rect.right * 96 / self.user32.GetDpiForWindow(self.id)
 
     def screen_point(self, x, y):
         point = self.wintypes.POINT(0, 0)
