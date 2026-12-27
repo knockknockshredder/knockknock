@@ -1,2 +1,429 @@
 pub mod paths;
+#[cfg(test)]
+mod tests;
 
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::time::Instant;
+
+use crate::core::run::{End, FileOutcome, Finished, RecoverableReason, RunEvent, Step};
+use crate::core::scan::FailureReason;
+use crate::core::settings::PathDisplay;
+
+use super::format;
+
+/// Which step the engine reported.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum StepKind {
+    Overwriting,
+    Checking,
+    Renaming,
+    Removing,
+}
+
+impl StepKind {
+    fn bit(self) -> u8 {
+        match self {
+            Self::Overwriting => 1 << 0,
+            Self::Checking => 1 << 1,
+            Self::Renaming => 1 << 2,
+            Self::Removing => 1 << 3,
+        }
+    }
+}
+
+impl From<&Step> for StepKind {
+    fn from(step: &Step) -> Self {
+        match step {
+            Step::Overwriting { .. } => Self::Overwriting,
+            Step::Checking { .. } => Self::Checking,
+            Step::Renaming => Self::Renaming,
+            Step::Removing => Self::Removing,
+        }
+    }
+}
+
+/// The steps that were really reported for one file.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct Steps(u8);
+
+impl Steps {
+    pub fn set(&mut self, kind: StepKind) {
+        self.0 |= kind.bit();
+    }
+
+    pub fn has(self, kind: StepKind) -> bool {
+        self.0 & kind.bit() != 0
+    }
+
+    pub fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+/// One file in the log.
+#[derive(Debug, Clone)]
+pub struct FileLine {
+    pub number: u64,
+    pub path: Arc<Path>,
+    pub steps: Steps,
+    pub current: Option<StepKind>,
+    pub pass: u32,
+    pub passes: u32,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+    pub size: Option<u64>,
+    pub outcome: Option<FileOutcome>,
+    pub recoverable: Option<RecoverableReason>,
+    pub failure: Option<FailureReason>,
+}
+
+impl FileLine {
+    fn new(number: u64, path: Arc<Path>) -> Self {
+        Self {
+            number,
+            path,
+            steps: Steps::default(),
+            current: None,
+            pass: 0,
+            passes: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            size: None,
+            outcome: None,
+            recoverable: None,
+            failure: None,
+        }
+    }
+
+    fn apply_step(&mut self, step: &Step) {
+        let kind = StepKind::from(step);
+        self.steps.set(kind);
+        self.current = Some(kind);
+        match *step {
+            Step::Overwriting { size } | Step::Checking { size, .. } => {
+                self.size = Some(size);
+            }
+            Step::Renaming | Step::Removing => {}
+        }
+    }
+
+    fn apply_progress(&mut self, pass: u32, passes: u32, done: u64, total: u64) {
+        self.pass = pass;
+        self.passes = passes;
+        self.bytes_done = done;
+        self.bytes_total = total;
+    }
+
+    fn finish(
+        &mut self,
+        outcome: FileOutcome,
+        recoverable: Option<RecoverableReason>,
+        failure: Option<FailureReason>,
+    ) {
+        self.outcome = Some(outcome);
+        self.recoverable = recoverable;
+        self.failure = failure;
+        self.current = None;
+    }
+}
+
+/// A plain line in the log.
+#[derive(Debug, Clone)]
+pub struct PlainLine {
+    pub at: String,
+    pub kind: PlainKind,
+}
+
+#[derive(Debug, Clone)]
+pub enum PlainKind {
+    Text(String),
+    Warning {
+        path: Arc<Path>,
+        detail: String,
+        number: u64,
+    },
+}
+
+impl PlainLine {
+    pub fn render(&self, mode: PathDisplay) -> String {
+        match &self.kind {
+            PlainKind::Text(text) => text.clone(),
+            PlainKind::Warning {
+                path,
+                detail,
+                number,
+            } => {
+                let shown = paths::display(path, mode, *number);
+                match paths::sanitize_detail(detail, path, mode, *number) {
+                    Some(detail) if !detail.is_empty() => format!("{shown}: {detail}"),
+                    _ => shown,
+                }
+            }
+        }
+    }
+}
+
+/// One line as the view sees it.
+#[derive(Debug, Clone, Copy)]
+pub enum Line<'a> {
+    Plain(&'a PlainLine),
+    File(&'a FileLine),
+}
+
+/// The log: plain lines and one line per file, in real order.
+#[derive(Debug)]
+pub struct LogBook {
+    started: Instant,
+    lines: Vec<Entry>,
+    open: HashMap<PathBuf, usize>,
+    // A lone Removing step may belong to a directory (no File event follows).
+    // Keep it until a File event proves it was a file.
+    pending_removal: HashMap<PathBuf, u64>,
+    next_file_number: u64,
+    stopped: bool,
+}
+
+#[derive(Debug)]
+enum Entry {
+    Plain(PlainLine),
+    File(FileLine),
+}
+
+impl Default for LogBook {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl LogBook {
+    pub fn new() -> Self {
+        Self {
+            started: Instant::now(),
+            lines: Vec::new(),
+            open: HashMap::new(),
+            pending_removal: HashMap::new(),
+            next_file_number: 1,
+            stopped: false,
+        }
+    }
+
+    pub fn apply(&mut self, event: &RunEvent) {
+        match event {
+            RunEvent::Started {
+                files,
+                folders,
+                profiles,
+                trash,
+            } => {
+                self.pending_removal.clear();
+                self.push_text(started_text(*files, *folders, *profiles, *trash));
+            }
+            RunEvent::Step { path, step } => {
+                if let Some(&index) = self.open.get(path.as_ref()) {
+                    if let Entry::File(file) = &mut self.lines[index] {
+                        file.apply_step(step);
+                    }
+                } else if matches!(step, Step::Removing) {
+                    // A directory emits Removing with no File event; wait.
+                    self.pending_removal.insert(path.as_ref().to_path_buf(), 0);
+                } else {
+                    let line = self.open_file_line(path.clone());
+                    if let Entry::File(file) = &mut self.lines[line] {
+                        file.apply_step(step);
+                    }
+                }
+            }
+            RunEvent::Progress {
+                path,
+                pass,
+                passes,
+                done,
+                total,
+            } => {
+                let line = self.open_file_line(path.clone());
+                if let Entry::File(file) = &mut self.lines[line] {
+                    file.apply_progress(*pass, *passes, *done, *total);
+                }
+            }
+            RunEvent::Warning { path, detail } => {
+                let number = self.next_file_number;
+                // Warnings don't consume the file numbering sequence; use a stable
+                // number derived from position to keep Numbered mode non-leaking.
+                self.push_plain(PlainKind::Warning {
+                    path: path.clone(),
+                    detail: detail.clone(),
+                    number,
+                });
+            }
+            RunEvent::File {
+                path,
+                outcome,
+                recoverable,
+                failure,
+            } => {
+                let line = self.file_line_for_finish(path.clone());
+                if let Entry::File(file) = &mut self.lines[line] {
+                    file.finish(*outcome, *recoverable, *failure);
+                }
+                self.open.remove(path.as_ref());
+            }
+            RunEvent::Item(_) => {}
+            RunEvent::Stopping => {
+                self.stopped = true;
+                self.push_text("Stopping".to_owned());
+            }
+            RunEvent::CleaningUp => {
+                self.push_text("Cleaning free space".to_owned());
+            }
+            RunEvent::Finished(finished) => {
+                self.pending_removal.clear();
+                self.push_text(finished_text(finished, self.stopped));
+            }
+        }
+    }
+
+    /// A plain line with the current time.
+    pub fn say(&mut self, text: impl Into<String>) {
+        self.push_text(text.into());
+    }
+
+    pub fn len(&self) -> usize {
+        self.lines.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.lines.is_empty()
+    }
+
+    pub fn line(&self, n: usize) -> Option<Line<'_>> {
+        match self.lines.get(n)? {
+            Entry::Plain(line) => Some(Line::Plain(line)),
+            Entry::File(line) => Some(Line::File(line)),
+        }
+    }
+
+    pub fn last_files(&self, n: usize) -> Vec<&FileLine> {
+        let mut out: Vec<&FileLine> = self
+            .lines
+            .iter()
+            .rev()
+            .filter_map(|entry| match entry {
+                Entry::File(file) => Some(file),
+                Entry::Plain(_) => None,
+            })
+            .take(n)
+            .collect();
+        out.reverse();
+        out
+    }
+
+    pub fn clear(&mut self) {
+        self.lines.clear();
+        self.open.clear();
+        self.pending_removal.clear();
+        self.next_file_number = 1;
+        self.stopped = false;
+        self.started = Instant::now();
+    }
+
+    fn open_file_line(&mut self, path: Arc<Path>) -> usize {
+        if let Some(&index) = self.open.get(path.as_ref()) {
+            return index;
+        }
+        let index = self.lines.len();
+        let number = self.next_file_number;
+        self.next_file_number += 1;
+        let mut line = FileLine::new(number, path.clone());
+        if self.pending_removal.remove(path.as_ref()).is_some() {
+            line.apply_step(&Step::Removing);
+        }
+        self.lines.push(Entry::File(line));
+        self.open.insert(path.as_ref().to_path_buf(), index);
+        index
+    }
+
+    fn file_line_for_finish(&mut self, path: Arc<Path>) -> usize {
+        if let Some(&index) = self.open.get(path.as_ref()) {
+            return index;
+        }
+        // A File event without any Step still gets a line.
+        let index = self.lines.len();
+        let number = self.next_file_number;
+        self.next_file_number += 1;
+        let mut line = FileLine::new(number, path.clone());
+        if self.pending_removal.remove(path.as_ref()).is_some() {
+            line.apply_step(&Step::Removing);
+        }
+        self.lines.push(Entry::File(line));
+        index
+    }
+
+    fn push_text(&mut self, text: String) {
+        self.push_plain(PlainKind::Text(text));
+    }
+
+    fn push_plain(&mut self, kind: PlainKind) {
+        let seconds = self.started.elapsed().as_secs();
+        let at = format!("{:02}:{:02}", seconds / 60, seconds % 60);
+        self.lines.push(Entry::Plain(PlainLine { at, kind }));
+    }
+}
+
+fn started_text(files: usize, folders: usize, profiles: usize, trash: usize) -> String {
+    let mut parts = Vec::new();
+    if files > 0 {
+        parts.push(format::plural(files as u64, "file"));
+    }
+    if folders > 0 {
+        parts.push(format::plural(folders as u64, "folder"));
+    }
+    if profiles > 0 {
+        parts.push(format::plural(profiles as u64, "profile"));
+    }
+    if trash > 0 {
+        parts.push(format!("{} bin entries", format::count(trash as u64)));
+    }
+    if parts.is_empty() {
+        "Started".to_owned()
+    } else {
+        format!("Started: {}", parts.join(", "))
+    }
+}
+
+fn finished_text(finished: &Finished, stopped: bool) -> String {
+    let Some(totals) = finished.totals else {
+        return "Finished, but the result is incomplete".to_owned();
+    };
+    let files = totals.files;
+    let mut parts = Vec::new();
+    if files.overwritten > 0 {
+        parts.push(format!("{} overwritten", format::files(files.overwritten)));
+    }
+    if files.may_be_recoverable > 0 {
+        parts.push(format!(
+            "{} may be recoverable",
+            format::files(files.may_be_recoverable)
+        ));
+    }
+    if files.not_deleted > 0 {
+        parts.push(format!("{} not deleted", format::files(files.not_deleted)));
+    }
+    if files.not_started > 0 {
+        parts.push(format!("{} not started", format::files(files.not_started)));
+    }
+    let prefix = if stopped || finished.stopped {
+        "Stopped"
+    } else {
+        "Finished"
+    };
+    if parts.is_empty() {
+        // No file counts reported - but totals exist. Show a truthful summary.
+        match &finished.end {
+            End::Reported { .. } | End::Broke { .. } => prefix.to_owned(),
+        }
+    } else {
+        format!("{prefix}: {}", parts.join(", "))
+    }
+}
