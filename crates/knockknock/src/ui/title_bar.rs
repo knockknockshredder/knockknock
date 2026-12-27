@@ -56,7 +56,11 @@ fn bar_button(
         .focus_visible(|style| style.border_color(theme::WHITE))
         .on_mouse_down(MouseButton::Left, |_, window, cx| {
             window.prevent_default();
-            cx.stop_propagation();
+            // Windows minimises, maximises and closes only for a press that is
+            // not stopped here, and it moves the window by hit testing.
+            if !cfg!(target_os = "windows") {
+                cx.stop_propagation();
+            }
         })
         .child(Icon::empty().path(icon).size(px(icon_size)))
 }
