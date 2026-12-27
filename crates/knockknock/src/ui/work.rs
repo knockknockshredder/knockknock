@@ -1,15 +1,15 @@
 //! What runs off the interface thread: opening, counting, listing and saving.
 
 use std::collections::{HashSet, VecDeque};
+use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
-use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-use gpui_kit::{Context, prelude::*};
+use gpui_kit::{prelude::*, Context};
 
 use super::app::{Mode, Shredder};
 use super::format;
-use super::model::{Key, Selection, Shown, browser_name, keep_selected};
+use super::model::{browser_name, keep_selected, Key, Selection, Shown};
 use super::session::Session;
 use crate::core::computer::{Browser, Running};
 use crate::core::scan::{Event, Places, ScanId, Update};

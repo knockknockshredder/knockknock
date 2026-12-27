@@ -4,20 +4,20 @@
 use std::path::PathBuf;
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{Bounds, Pixels, TestAppContext, px, size};
+use gpui_kit::{px, size, Bounds, Pixels, TestAppContext};
 
 use super::super::app::Page;
 use super::super::edit::tests::{
-    App_, empty_computer, file, open, open_sized, path_item, preset, session,
+    empty_computer, file, open, open_sized, path_item, preset, session, App_,
 };
 use super::super::modal::Modal;
 use super::super::session::Session;
 use super::Stage;
-use crate::core::DataDir;
 use crate::core::computer::Computer;
 use crate::core::pin::Pin;
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
+use crate::core::DataDir;
 
 const PIN: &str = "135790";
 

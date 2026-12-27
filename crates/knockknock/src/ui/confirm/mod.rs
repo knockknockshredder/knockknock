@@ -11,11 +11,11 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::channel;
 
 use gpui_kit::{
-    Context, Entity, FocusHandle, SharedString, Subscription, Task, UniformListScrollHandle,
-    Window, prelude::*,
+    prelude::*, Context, Entity, FocusHandle, SharedString, Subscription, Task,
+    UniformListScrollHandle, Window,
 };
 
-use self::summary::{Facts, Summary, included, summary};
+use self::summary::{included, summary, Facts, Summary};
 use super::app::Shredder;
 use super::deleting::Deletion;
 use super::modal::Modal;
@@ -24,7 +24,7 @@ use super::progress::{ProgressItem, RunProgress};
 use crate::core::pin::{CheckError, Protection};
 use crate::core::review::{ReviewError, Source, TakeError};
 use crate::core::run::{Consents, RunEvent, StartError};
-use crate::core::scan::{CancellationToken, count};
+use crate::core::scan::{count, CancellationToken};
 use crate::core::vault::PresetId;
 
 pub enum Stage {
