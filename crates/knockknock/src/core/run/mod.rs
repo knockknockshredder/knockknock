@@ -3,6 +3,7 @@
 //! - `browsers`: the browser profiles of a run.
 //! - `cleanup`: the free-space cleanup at the end of a run.
 //! - `events`: what a run tells the interface.
+//! - `recovery`: what an earlier start left part way.
 //! - `trash`: the Recycle Bin or Trash of a run.
 //!
 //! One run at a time. It takes its items from a frozen review and nowhere else,
@@ -13,6 +14,7 @@
 mod browsers;
 mod cleanup;
 mod events;
+mod recovery;
 #[cfg(test)]
 mod tests;
 mod trash;
@@ -25,8 +27,7 @@ use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
 use knockknock_engine::shredder::cancel::{begin_global_operation, CancellationToken};
 use knockknock_engine::shredder::journal::JournalStore;
-use knockknock_engine::shredder::policy::ProtectedLocations;
-use knockknock_engine::shredder::recovery::{self, Recovered};
+use knockknock_engine::shredder::recovery::Recovered;
 use knockknock_engine::shredder::root_execution::types::{
     BatchRootResult, ExecuteRootsRequest, TargetKind,
 };
@@ -35,6 +36,7 @@ use knockknock_engine::shredder::{execute_roots_core, ProgressReporter};
 
 pub use cleanup::{Cleanup, CleanupStatus, CleanupStepDto, Consents};
 pub use events::*;
+pub use recovery::{Unfinished, UnfinishedError, UnfinishedReason, UnfinishedRecord};
 
 use browsers::Browsers;
 use cleanup::{Clean, Removed};
@@ -43,7 +45,6 @@ use trash::Trash;
 use super::pin::{CheckError, Pin, PinStore};
 use super::review::{ReviewId, Reviews, Run, TakeError};
 use super::scan::{FailureReason, Protection};
-use super::settings::stored_protect_system_files;
 use super::vault::{Item, PresetId, PresetStore, SaveError};
 use super::{DataDir, LockError};
 
@@ -193,8 +194,9 @@ impl Runner {
         drop(shared.pins.authorize(pin.as_ref())?);
         drop(pin);
         shared.presets.flush()?;
-        let journal = JournalStore::at(shared.dir.path().join(JOURNAL));
-        self.finish_recovery(&journal)?;
+        let journal = self.journal();
+        self.finish_recovery(&journal)
+            .map_err(StartError::Protection)?;
         // Last before the first deletion, so that it sees the latest presets.
         let run = shared.reviews.take(review, selected)?;
         self.execute(&slot, run, consents, &journal, events);
@@ -254,25 +256,6 @@ impl Runner {
             }
             _ => Stopped::AlreadyFinished,
         }
-    }
-
-    /// Finish the deletions an earlier start of the app left part way, before
-    /// anything else is deleted. Once per app start.
-    fn finish_recovery(&self, journal: &JournalStore) -> Result<(), StartError> {
-        let mut recovered = self
-            .0
-            .recovery
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if recovered.is_none() {
-            let protection = Protection {
-                locations: ProtectedLocations::detect()
-                    .map_err(|error| StartError::Protection(error.failure_reason()))?,
-                protect_system_files: stored_protect_system_files(&self.0.dir),
-            };
-            *recovered = Some(recovery::recover(journal, &protection));
-        }
-        Ok(())
     }
 
     /// Nothing returns early from here: `Started` is always followed by

@@ -23,6 +23,7 @@ use crate::core::vault::{Item, PathKind};
 
 mod browsers;
 mod cleanup;
+mod recovery;
 mod stop;
 mod trash;
 
