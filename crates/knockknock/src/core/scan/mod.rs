@@ -264,6 +264,7 @@ impl Drop for Scanner {
 }
 
 fn scan(items: &[Item], places: &Places, cancel: &CancellationToken, send: &mut dyn FnMut(Event)) {
+    let mut checks = item::Checks::new(&places.protection);
     for (index, item) in items.iter().enumerate() {
         let mut report = |result, done| {
             send(Event::Item {
@@ -272,7 +273,9 @@ fn scan(items: &[Item], places: &Places, cancel: &CancellationToken, send: &mut 
                 done,
             })
         };
-        match item::scan(item, places, cancel, &mut |partial| report(partial, false)) {
+        match item::scan(item, places, &mut checks, cancel, &mut |partial| {
+            report(partial, false)
+        }) {
             Some(result) if !cancel.is_cancelled() => report(result, true),
             _ => break,
         }

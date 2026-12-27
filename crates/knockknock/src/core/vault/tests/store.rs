@@ -174,3 +174,24 @@ fn a_save_needs_the_pin_that_is_stored() {
     assert!(matches!(store.flush(), Err(SaveError::OtherPin)));
     assert!(f.files().is_empty());
 }
+
+/// Prints how long a large selection takes to be added and taken out again.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn many_items_at_once() {
+    let (_f, store) = Fixture::without_pin();
+    let id = store.presets()[0].id.clone();
+    let items: Vec<Item> = (0..100_000)
+        .map(|number| file_item(&format!("C:/Users/someone/Pictures/IMG_{number:06}.jpeg")))
+        .collect();
+
+    let start = std::time::Instant::now();
+    let _ = store.add(&id, items.clone()).unwrap();
+    let added = start.elapsed();
+    let start = std::time::Instant::now();
+    let _ = store.remove_items(&id, &items).unwrap();
+    let removed = start.elapsed();
+
+    assert!(store.presets()[0].items.is_empty());
+    eprintln!("100,000 items: added in {added:?}, removed in {removed:?}");
+}

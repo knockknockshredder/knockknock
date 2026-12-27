@@ -1,5 +1,8 @@
 //! The rules for presets. Nothing here touches a file.
 
+use std::collections::hash_map::Entry;
+use std::collections::{HashMap, HashSet};
+
 use super::payload::{Item, Preset, PresetId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
@@ -52,16 +55,30 @@ impl Presets {
 
     pub fn add(&mut self, id: &PresetId, items: Vec<Item>) -> Result<(), EditError> {
         let preset = find(&mut self.list, id)?;
+        // Where each name is, so that many items do not each search all.
+        let owned = |item: &Item| {
+            let (sort, first, second) = name(item);
+            (sort, first.to_string(), second.to_string())
+        };
+        let mut places = HashMap::with_capacity(preset.items.len() + items.len());
+        for (place, old) in preset.items.iter().enumerate() {
+            places.entry(owned(old)).or_insert(place);
+        }
         for item in items {
-            match preset.items.iter_mut().find(|old| is_same(old, &item)) {
-                // A path may lead to something else by now; what was added last
-                // is what the user has seen.
-                Some(old) if *old != item => {
-                    let replaced = std::mem::replace(old, item);
-                    self.removed.push((id.clone(), replaced));
+            match places.entry(owned(&item)) {
+                Entry::Occupied(found) => {
+                    let old = &mut preset.items[*found.get()];
+                    // A path may lead to something else by now; what was added
+                    // last is what the user has seen.
+                    if *old != item {
+                        let replaced = std::mem::replace(old, item);
+                        self.removed.push((id.clone(), replaced));
+                    }
                 }
-                Some(_) => {}
-                None => preset.items.push(item),
+                Entry::Vacant(free) => {
+                    free.insert(preset.items.len());
+                    preset.items.push(item);
+                }
             }
         }
         Ok(())
@@ -70,9 +87,10 @@ impl Presets {
     /// An item that is not in the preset is left out without an error.
     pub fn remove_items(&mut self, id: &PresetId, items: &[Item]) -> Result<(), EditError> {
         let preset = find(&mut self.list, id)?;
+        let names: HashSet<_> = items.iter().map(name).collect();
         let (gone, kept) = std::mem::take(&mut preset.items)
             .into_iter()
-            .partition(|old| items.iter().any(|item| is_same(old, item)));
+            .partition(|old| names.contains(&name(old)));
         preset.items = kept;
         let gone: Vec<Item> = gone;
         self.removed
@@ -109,8 +127,17 @@ fn find<'a>(list: &'a mut [Preset], id: &PresetId) -> Result<&'a mut Preset, Edi
 
 /// Whether two items name one thing in a preset, whatever their kind.
 pub(super) fn is_same(a: &Item, b: &Item) -> bool {
-    match (a, b) {
-        (Item::Path { path: a, .. }, Item::Path { path: b, .. }) => a == b,
-        _ => a == b,
+    name(a) == name(b)
+}
+
+/// What tells one item of a preset from another.
+fn name(item: &Item) -> (u8, &str, &str) {
+    match item {
+        Item::Path { path, .. } => (0, path, ""),
+        Item::BrowserProfile {
+            browser_id,
+            profile_path,
+        } => (1, browser_id, profile_path),
+        Item::RecycleBin => (2, "", ""),
     }
 }

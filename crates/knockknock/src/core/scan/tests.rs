@@ -60,7 +60,9 @@ fn file(path: &Path) -> Item {
 }
 
 fn scan_one(item: &Item, places: &Places) -> ItemScan {
-    item::scan(item, places, &CancellationToken::new(), &mut |_| {}).unwrap()
+    let mut checks = item::Checks::new(&places.protection);
+    let cancel = CancellationToken::new();
+    item::scan(item, places, &mut checks, &cancel, &mut |_| {}).unwrap()
 }
 
 fn tally(files: u64, bytes: u64) -> Tally {
@@ -804,4 +806,80 @@ fn a_profile_neither_takes_what_is_inside_it_nor_stands_for_its_folder() {
         shares(&[&[profile_item(&path), file(&path.join("History"))]]),
         [vec![Share::Counts, Share::Counts]]
     );
+}
+
+/// One scan reuses what items of a folder share. Each folder still gets its own
+/// verdict, whatever was looked at before it.
+#[test]
+fn items_of_different_folders_are_each_judged_in_one_scan() {
+    let temp = temp();
+    let real = temp.root.join("real");
+    fs::create_dir_all(real.join("inner")).unwrap();
+    fs::write(real.join("inner/x"), b"x").unwrap();
+    fs::write(real.join("inner/y"), b"y").unwrap();
+    let linked = temp.root.join("linked");
+    link_folder(&real, &linked);
+    let items = [
+        file(&real.join("inner/x")),
+        file(&linked.join("inner/x")),
+        file(&real.join("inner/y")),
+        file(&linked.join("inner/y")),
+        file(&temp.root.join("nowhere/x")),
+        file(&real.join("inner/x")),
+    ];
+
+    let (send, receiver) = mpsc::channel();
+    let mut scanner = Scanner::default();
+    scanner.start(items.to_vec(), places(), move |update| {
+        send.send(update).unwrap()
+    });
+    let states: Vec<State> = run(&receiver)
+        .into_iter()
+        .filter_map(|update| match update.event {
+            Event::Item { result, done, .. } if done => Some(result.state),
+            _ => None,
+        })
+        .collect();
+
+    let refused = State::Refused(FailureReason::Link);
+    assert_eq!(
+        states,
+        [
+            State::Found,
+            refused,
+            State::Found,
+            refused,
+            State::Missing,
+            State::Found
+        ]
+    );
+}
+
+/// Prints how long items chosen one by one take to be checked and counted.
+#[test]
+#[ignore = "a measurement, not a check"]
+fn many_items_chosen_one_by_one() {
+    const FILES: usize = 2_000;
+    let temp = temp();
+    let paths: Vec<PathBuf> = (0..FILES)
+        .map(|number| {
+            let path = temp.root.join(format!("{number:06}"));
+            fs::write(&path, b"x").unwrap();
+            path
+        })
+        .collect();
+
+    let start = Instant::now();
+    let (items, refused) = check_paths(&paths, &places().protection);
+    let checked = start.elapsed();
+    assert!(refused.is_empty() && items.len() == FILES);
+
+    let (send, receiver) = mpsc::channel();
+    let start = Instant::now();
+    let mut scanner = Scanner::default();
+    scanner.start(items, places(), move |update| send.send(update).unwrap());
+    run(&receiver);
+    let counted = start.elapsed();
+
+    eprintln!("{FILES} items: checked in {checked:?}, counted in {counted:?}");
 }

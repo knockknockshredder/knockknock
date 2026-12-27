@@ -1,13 +1,14 @@
 //! The checks before an item is added or counted: those of the engine's review,
 //! in its order.
 
+use std::collections::HashSet;
 use std::fs::Metadata;
 use std::path::{Component, Path, PathBuf};
 use std::sync::Arc;
 
 use knockknock_engine::browser::cleanup::profile_files;
 use knockknock_engine::shredder::cancel::CancellationToken;
-use knockknock_engine::shredder::policy::check_target;
+use knockknock_engine::shredder::policy::TargetCheck;
 use knockknock_engine::shredder::validation::is_network_drive;
 
 use super::walk::{entry_kind, walk};
@@ -28,8 +29,9 @@ pub struct Refusal {
 pub fn check_paths(paths: &[PathBuf], protection: &Protection) -> (Vec<Item>, Vec<Refusal>) {
     let mut items = Vec::new();
     let mut refused = Vec::new();
+    let mut checks = Checks::new(protection);
     for path in paths {
-        match accept(path, protection) {
+        match checks.accept(path) {
             Ok(item) => items.push(item),
             Err(reason) => refused.push(Refusal {
                 path: path.clone(),
@@ -38,28 +40,6 @@ pub fn check_paths(paths: &[PathBuf], protection: &Protection) -> (Vec<Item>, Ve
         }
     }
     (items, refused)
-}
-
-fn accept(path: &Path, protection: &Protection) -> Result<Item, FailureReason> {
-    check_shape(path)?;
-    // The saved list holds text; a name that is none would come back changed.
-    let text = path.to_str().ok_or(FailureReason::InvalidPath)?;
-    let metadata = entry_metadata(path)?;
-    check_protection(path, protection)?;
-    // A `.lnk` shortcut is ordinary file data and lands here as a file.
-    let kind = if metadata.file_type().is_symlink() {
-        return Err(FailureReason::Link);
-    } else if metadata.is_file() {
-        PathKind::File
-    } else if metadata.is_dir() {
-        PathKind::Directory
-    } else {
-        return Err(FailureReason::SpecialFile);
-    };
-    Ok(Item::Path {
-        path: text.to_string(),
-        kind,
-    })
 }
 
 fn check_shape(path: &Path) -> Result<(), FailureReason> {
@@ -77,31 +57,78 @@ fn entry_metadata(path: &Path) -> Result<Metadata, FailureReason> {
     std::fs::symlink_metadata(exact(path)).map_err(|error| io_reason(&error))
 }
 
-fn check_protection(path: &Path, protection: &Protection) -> Result<(), FailureReason> {
-    check_target(path, &protection.locations, protection.protect_system_files)
+/// The checks of one addition or one scan. What several items share with their
+/// folder is looked at once, so none of it may outlive that.
+pub(super) struct Checks<'a> {
+    target: TargetCheck<'a>,
+    /// Folders below which nothing up to the volume root is a link.
+    unlinked: HashSet<PathBuf>,
 }
 
-/// What deletion asks of a root before it walks it. The check for adding follows
-/// links in the folders above; deletion refuses them.
+impl<'a> Checks<'a> {
+    pub(super) fn new(protection: &'a Protection) -> Self {
+        Self {
+            target: TargetCheck::new(&protection.locations, protection.protect_system_files),
+            unlinked: HashSet::new(),
+        }
+    }
+
+    fn accept(&mut self, path: &Path) -> Result<Item, FailureReason> {
+        check_shape(path)?;
+        // The saved list holds text; a name that is none would come back changed.
+        let text = path.to_str().ok_or(FailureReason::InvalidPath)?;
+        let metadata = entry_metadata(path)?;
+        self.target.check(path)?;
+        // A `.lnk` shortcut is ordinary file data and lands here as a file.
+        let kind = if metadata.file_type().is_symlink() {
+            return Err(FailureReason::Link);
+        } else if metadata.is_file() {
+            PathKind::File
+        } else if metadata.is_dir() {
+            PathKind::Directory
+        } else {
+            return Err(FailureReason::SpecialFile);
+        };
+        Ok(Item::Path {
+            path: text.to_string(),
+            kind,
+        })
+    }
+
+    /// What deletion asks of a root before it walks it. The check for adding
+    /// follows links in the folders above; deletion refuses them.
+    fn root(&mut self, path: &Path) -> Result<(Metadata, EntryKind), FailureReason> {
+        check_shape(path)?;
+        let metadata = entry_metadata(path)?;
+        let kind = entry_kind(&metadata);
+        match kind {
+            EntryKind::Link => return Err(FailureReason::Link),
+            EntryKind::Other => return Err(FailureReason::SpecialFile),
+            EntryKind::File | EntryKind::Folder => {}
+        }
+        self.target.check(path)?;
+        let unknown: Vec<&Path> = path
+            .ancestors()
+            .skip(1)
+            .take_while(|above| above.parent().is_some() && !self.unlinked.contains(*above))
+            .collect();
+        for above in &unknown {
+            if entry_kind(&entry_metadata(above)?) == EntryKind::Link {
+                return Err(FailureReason::Link);
+            }
+        }
+        self.unlinked
+            .extend(unknown.into_iter().map(Path::to_path_buf));
+        Ok((metadata, kind))
+    }
+}
+
+/// [`Checks::root`] for one path on its own, read afresh.
 pub(in crate::core) fn check_root(
     path: &Path,
     protection: &Protection,
 ) -> Result<(Metadata, EntryKind), FailureReason> {
-    check_shape(path)?;
-    let metadata = entry_metadata(path)?;
-    let kind = entry_kind(&metadata);
-    match kind {
-        EntryKind::Link => return Err(FailureReason::Link),
-        EntryKind::Other => return Err(FailureReason::SpecialFile),
-        EntryKind::File | EntryKind::Folder => {}
-    }
-    check_protection(path, protection)?;
-    for above in path.ancestors().skip(1) {
-        if above.parent().is_some() && entry_kind(&entry_metadata(above)?) == EntryKind::Link {
-            return Err(FailureReason::Link);
-        }
-    }
-    Ok((metadata, kind))
+    Checks::new(protection).root(path)
 }
 
 fn state_of(reason: FailureReason) -> State {
@@ -115,6 +142,7 @@ fn state_of(reason: FailureReason) -> State {
 pub(super) fn scan(
     item: &Item,
     places: &Places,
+    checks: &mut Checks,
     cancel: &CancellationToken,
     progress: &mut dyn FnMut(ItemScan),
 ) -> Option<ItemScan> {
@@ -122,7 +150,9 @@ pub(super) fn scan(
         return None;
     }
     match item {
-        Item::Path { path, kind } => scan_path(Path::new(path), *kind, places, cancel, progress),
+        Item::Path { path, kind } => {
+            scan_path(Path::new(path), *kind, places, checks, cancel, progress)
+        }
         Item::BrowserProfile {
             browser_id,
             profile_path,
@@ -135,7 +165,7 @@ pub(super) fn scan(
             {
                 return Some(ItemScan::new(kind, State::Missing));
             }
-            match check_root(path, &places.protection) {
+            match checks.root(path) {
                 Ok((_, EntryKind::Folder)) => Some(scan_profile(path)),
                 Ok(_) => Some(ItemScan::new(
                     kind,
@@ -152,6 +182,7 @@ fn scan_path(
     path: &Path,
     saved: PathKind,
     places: &Places,
+    checks: &mut Checks,
     cancel: &CancellationToken,
     progress: &mut dyn FnMut(ItemScan),
 ) -> Option<ItemScan> {
@@ -159,7 +190,7 @@ fn scan_path(
         PathKind::Directory => Kind::Folder,
         _ => Kind::File,
     };
-    let (metadata, actual) = match check_root(path, &places.protection) {
+    let (metadata, actual) = match checks.root(path) {
         Ok(found) => found,
         Err(reason) => return Some(ItemScan::new(shown, state_of(reason))),
     };

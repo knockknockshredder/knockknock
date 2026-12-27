@@ -6,9 +6,10 @@
 //! handle and, on Linux, by where that path lies inside its filesystem.
 
 use crate::shredder::errors::ShredError;
+use crate::shredder::root_execution::{DirHandle, SecureTreeIo};
 use crate::shredder::types::FailureReason;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -651,40 +652,117 @@ pub fn check_target(
     at: &ProtectedLocations,
     protect_system_files: bool,
 ) -> Result<(), FailureReason> {
-    at.check_requested(path, protect_system_files)?;
-    // A filesystem root has no containing directory: it is opened itself, as
-    // deletion does. Otherwise deletion refuses links on the way, while adding
-    // follows them to the folder that really holds the target.
-    let (parent, name) = match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => (resolve(parent).map_err(|_| FailureReason::Io)?, Some(name)),
-        _ => (path.to_path_buf(), None),
-    };
-    let io = crate::shredder::platform_adapter();
-    let reason = |error: ShredError| error.failure_reason();
-    let dir = io.open_dir_for_check(&parent).map_err(reason)?;
-    let ancestors: Vec<Identity> = io
-        .ancestors(&dir)
-        .map_err(reason)?
-        .iter()
-        .map(|identity| (identity.mount_id(), identity.id()))
-        .collect();
-    let place = at.enter(&ancestors)?;
-    let node = match name {
-        Some(name) => io.inspect_root(&dir, name).map_err(reason)?,
-        None => dir.as_node(),
-    };
-    let identity = io.identity(&node).map_err(reason)?;
-    let parent_mount = ancestors.last().map(|&(mount_id, _)| mount_id);
-    let mount_crossing = name.is_none() || parent_mount != Some(identity.mount_id());
-    at.check_root(
-        place,
-        (identity.mount_id(), identity.id()),
-        &io.reported_path(&node).map_err(reason)?,
-        !io.has_stable_ids(&dir).map_err(reason)?,
-        protect_system_files,
-        mount_crossing,
-    )
-    .map(|_| ())
+    TargetCheck::new(at, protect_system_files).check(path)
+}
+
+/// [`check_target`] for many targets in a row. Those of one folder share its
+/// opened handle and what was found on the way to it, so keep one no longer
+/// than the scan or the addition it serves.
+pub struct TargetCheck<'a> {
+    at: &'a ProtectedLocations,
+    protect_system_files: bool,
+    io: std::sync::Arc<dyn SecureTreeIo>,
+    /// The folder of the last target, under the path it was asked for.
+    last: Option<(PathBuf, Folder)>,
+}
+
+/// An opened folder that holds a target.
+struct Folder {
+    dir: DirHandle,
+    place: Place,
+    mount: Option<u64>,
+    fold_case: bool,
+}
+
+impl<'a> TargetCheck<'a> {
+    pub fn new(at: &'a ProtectedLocations, protect_system_files: bool) -> Self {
+        Self {
+            at,
+            protect_system_files,
+            io: crate::shredder::platform_adapter(),
+            last: None,
+        }
+    }
+
+    pub fn check(&mut self, path: &Path) -> Result<(), FailureReason> {
+        self.at.check_requested(path, self.protect_system_files)?;
+        // A filesystem root has no containing directory: it is opened itself,
+        // as deletion does.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            let folder = self.open(path)?;
+            let checked = self.node(&folder, None);
+            self.io.close(&folder.dir.as_node());
+            return checked;
+        };
+        let folder = match self.last.take() {
+            Some((known, folder)) if known.as_os_str() == parent.as_os_str() => folder,
+            other => {
+                if let Some((_, folder)) = other {
+                    self.io.close(&folder.dir.as_node());
+                }
+                // Deletion refuses links on the way, while adding follows them
+                // to the folder that really holds the target.
+                self.open(&resolve(parent).map_err(|_| FailureReason::Io)?)?
+            }
+        };
+        let checked = self.node(&folder, Some(name));
+        self.last = Some((parent.to_path_buf(), folder));
+        checked
+    }
+
+    fn open(&self, folder: &Path) -> Result<Folder, FailureReason> {
+        let reason = |error: ShredError| error.failure_reason();
+        let dir = self.io.open_dir_for_check(folder).map_err(reason)?;
+        let opened = self.describe(dir);
+        if opened.is_err() {
+            self.io.close(&dir.as_node());
+        }
+        opened
+    }
+
+    fn describe(&self, dir: DirHandle) -> Result<Folder, FailureReason> {
+        let reason = |error: ShredError| error.failure_reason();
+        let ancestors: Vec<Identity> = self
+            .io
+            .ancestors(&dir)
+            .map_err(reason)?
+            .iter()
+            .map(|identity| (identity.mount_id(), identity.id()))
+            .collect();
+        Ok(Folder {
+            dir,
+            place: self.at.enter(&ancestors)?,
+            mount: ancestors.last().map(|&(mount_id, _)| mount_id),
+            fold_case: !self.io.has_stable_ids(&dir).map_err(reason)?,
+        })
+    }
+
+    /// The target `name` in `folder`, or the opened folder itself.
+    fn node(&self, folder: &Folder, name: Option<&OsStr>) -> Result<(), FailureReason> {
+        let reason = |error: ShredError| error.failure_reason();
+        let node = match name {
+            Some(name) => self.io.inspect_root(&folder.dir, name).map_err(reason)?,
+            None => folder.dir.as_node(),
+        };
+        let checked = (|| {
+            let identity = self.io.identity(&node).map_err(reason)?;
+            let mount_crossing = name.is_none() || folder.mount != Some(identity.mount_id());
+            self.at
+                .check_root(
+                    folder.place,
+                    (identity.mount_id(), identity.id()),
+                    &self.io.reported_path(&node).map_err(reason)?,
+                    folder.fold_case,
+                    self.protect_system_files,
+                    mount_crossing,
+                )
+                .map(|_| ())
+        })();
+        if name.is_some() {
+            self.io.close(&node);
+        }
+        checked
+    }
 }
 
 /// Canonical form of a path; a path that does not exist stays as it is.
