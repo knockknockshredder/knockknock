@@ -4,10 +4,11 @@
 //! Anything else there, `desktop.ini` included, belongs to the system.
 
 use super::{entry, is_folder, kind_of, names, Bin, Folder};
+use crate::shredder::cancel::CancellationToken;
 use std::collections::BTreeMap;
 use std::path::Path;
 
-fn own_folder(recycle: &Path, sid: &str) -> Folder {
+fn own_folder(recycle: &Path, sid: &str, cancel: &CancellationToken) -> Folder {
     let mut entries = Vec::new();
     let own = recycle.join(sid);
     if is_folder(recycle, None)? {
@@ -26,18 +27,23 @@ fn own_folder(recycle: &Path, sid: &str) -> Folder {
             let record = records
                 .remove(&name.as_encoded_bytes()[2..])
                 .map(|(name, metadata)| (own.join(name), kind_of(&metadata)));
-            entries.push(entry("item", &own, &name, &metadata, record));
+            entries.push(entry("item", &own, &name, &metadata, record, cancel));
         }
         // A record without content still holds the item's original name.
         for (name, metadata) in records.into_values() {
-            entries.push(entry("record", &own, &name, &metadata, None));
+            entries.push(entry("record", &own, &name, &metadata, None, cancel));
         }
     }
     Ok((entries, Vec::new()))
 }
 
-pub(super) fn scan_recycle_bin_root(root: &Path, sid: &str, drive: String) -> Bin {
-    Bin::new(drive, own_folder(&root.join("$Recycle.Bin"), sid))
+pub(super) fn scan_recycle_bin_root(
+    root: &Path,
+    sid: &str,
+    drive: String,
+    cancel: &CancellationToken,
+) -> Bin {
+    Bin::new(drive, own_folder(&root.join("$Recycle.Bin"), sid, cancel))
 }
 
 #[cfg(windows)]
@@ -48,7 +54,9 @@ const DRIVE_FIXED: u32 = 3;
 const DRIVE_RAMDISK: u32 = 6;
 
 #[cfg(windows)]
-pub(super) fn scan_local_drives() -> Result<Vec<Bin>, super::TrashReason> {
+pub(super) fn scan_local_drives(
+    cancel: &CancellationToken,
+) -> Result<Vec<Bin>, super::TrashReason> {
     use windows_sys::Win32::Foundation::ERROR_NOT_READY;
     use windows_sys::Win32::Storage::FileSystem::GetDriveTypeW;
 
@@ -66,7 +74,8 @@ pub(super) fn scan_local_drives() -> Result<Vec<Bin>, super::TrashReason> {
         };
         if matches!(drive_type, DRIVE_FIXED | DRIVE_REMOVABLE | DRIVE_RAMDISK) && !no_medium() {
             let drive = format!("{}:", letter as char);
-            bins.push(scan_recycle_bin_root(Path::new(&root_text), &sid, drive));
+            let root = Path::new(&root_text);
+            bins.push(scan_recycle_bin_root(root, &sid, drive, cancel));
         }
     }
     Ok(bins)
@@ -88,7 +97,7 @@ mod tests {
     }
 
     fn scan(root: &Path, sid: &str) -> Bin {
-        scan_recycle_bin_root(root, sid, "C:".to_string())
+        scan_recycle_bin_root(root, sid, "C:".to_string(), &CancellationToken::new())
     }
 
     fn entries(bin: &Bin) -> Vec<&Entry> {

@@ -3,6 +3,7 @@
 //! `files/NAME` is a trashed item and `info/NAME.trashinfo` is its record.
 
 use super::{entry, is_folder, kind_of, names, Bin, Folder, Leftover, TrashReason};
+use crate::shredder::cancel::CancellationToken;
 use crate::shredder::policy::{is_network_filesystem, Mount};
 use rustix::fs::{accessat, Access, AtFlags, CWD};
 use rustix::io::Errno;
@@ -12,20 +13,20 @@ use std::os::unix::fs::MetadataExt;
 use std::path::{Path, PathBuf};
 
 #[cfg(target_os = "linux")]
-pub(super) fn scan_local_trash() -> Result<Vec<Bin>, TrashReason> {
+pub(super) fn scan_local_trash(cancel: &CancellationToken) -> Result<Vec<Bin>, TrashReason> {
     let home = crate::shredder::policy::account_home().map_err(|_| TrashReason::Io)?;
     let xdg_data_home = std::env::var_os("XDG_DATA_HOME").map(PathBuf::from);
     let trash = home_trash_dir(xdg_data_home.as_deref(), &home);
     // A bind mount shows one folder at two places; it is listed once.
     let mut seen = HashSet::from_iter(identity(&trash));
-    let mut bins = vec![scan_home_trash(&trash)];
+    let mut bins = vec![scan_home_trash(&trash, cancel)];
 
     let uid = rustix::process::getuid().as_raw();
     let (_, table) = crate::shredder::policy::mounts().map_err(|_| TrashReason::Io)?;
     bins.extend(
         local_points(table)
             .iter()
-            .filter_map(|point| scan_mount_trash(point, uid, &mut seen)),
+            .filter_map(|point| scan_mount_trash(point, uid, &mut seen, cancel)),
     );
     Ok(bins)
 }
@@ -62,7 +63,7 @@ fn home_trash_dir(xdg_data_home: Option<&Path>, home: &Path) -> PathBuf {
 
 /// One trash directory: `files`, `info` and the folder size cache, which
 /// names the folders in it.
-fn trash_dir(dir: &Path, scope: &str, owner: Option<u32>) -> Folder {
+fn trash_dir(dir: &Path, scope: &str, owner: Option<u32>, cancel: &CancellationToken) -> Folder {
     if !is_folder(dir, owner)? {
         return Ok((Vec::new(), Vec::new()));
     }
@@ -82,12 +83,12 @@ fn trash_dir(dir: &Path, scope: &str, owner: Option<u32>) -> Folder {
         let record = records
             .remove(&record_name)
             .map(|metadata| (info.join(&record_name), kind_of(&metadata)));
-        entries.push(entry(scope, &files, &name, &metadata, record));
+        entries.push(entry(scope, &files, &name, &metadata, record, cancel));
     }
     // A record without content still holds the item's original name.
     let orphan_scope = format!("{scope}-record");
     for (name, metadata) in records {
-        entries.push(entry(&orphan_scope, &info, &name, &metadata, None));
+        entries.push(entry(&orphan_scope, &info, &name, &metadata, None, cancel));
     }
     let sizes = Leftover {
         path: dir.join("directorysizes"),
@@ -96,11 +97,16 @@ fn trash_dir(dir: &Path, scope: &str, owner: Option<u32>) -> Folder {
     Ok((entries, vec![sizes]))
 }
 
-fn scan_home_trash(dir: &Path) -> Bin {
-    Bin::new("Home".to_string(), trash_dir(dir, "home", None))
+fn scan_home_trash(dir: &Path, cancel: &CancellationToken) -> Bin {
+    Bin::new("Home".to_string(), trash_dir(dir, "home", None, cancel))
 }
 
-fn scan_mount_trash(topdir: &Path, uid: u32, seen: &mut HashSet<(u64, u64)>) -> Option<Bin> {
+fn scan_mount_trash(
+    topdir: &Path,
+    uid: u32,
+    seen: &mut HashSet<(u64, u64)>,
+    cancel: &CancellationToken,
+) -> Option<Bin> {
     // A mount point the user cannot enter, as most kernel and system mounts,
     // cannot hold a bin of theirs.
     if accessat(CWD, topdir, Access::EXEC_OK, AtFlags::empty()) == Err(Errno::ACCESS) {
@@ -132,7 +138,7 @@ fn scan_mount_trash(topdir: &Path, uid: u32, seen: &mut HashSet<(u64, u64)>) -> 
         None => folders.iter().try_fold(
             (Vec::new(), Vec::new()),
             |(mut entries, mut leftovers), (scope, dir)| {
-                let (found, lists) = trash_dir(dir, scope, Some(uid))?;
+                let (found, lists) = trash_dir(dir, scope, Some(uid), cancel)?;
                 entries.extend(found);
                 leftovers.extend(lists);
                 Ok((entries, leftovers))
@@ -182,6 +188,14 @@ mod tests {
         fs::create_dir_all(trash.join("files")).unwrap();
         fs::create_dir_all(trash.join("info")).unwrap();
         trash.to_path_buf()
+    }
+
+    fn scan_home_trash(dir: &Path) -> Bin {
+        super::scan_home_trash(dir, &CancellationToken::new())
+    }
+
+    fn scan_mount_trash(topdir: &Path, uid: u32, seen: &mut HashSet<(u64, u64)>) -> Option<Bin> {
+        super::scan_mount_trash(topdir, uid, seen, &CancellationToken::new())
     }
 
     fn mount_trash(topdir: &Path, uid: u32) -> Option<Bin> {

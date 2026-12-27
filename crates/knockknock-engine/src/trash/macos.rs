@@ -2,33 +2,34 @@
 //! `.DS_Store` there holds what "Put Back" needs, the original names included.
 
 use super::{entry, is_folder, names, Bin, Folder, Leftover, TrashReason};
+use crate::shredder::cancel::CancellationToken;
 use std::path::Path;
 #[cfg(target_os = "macos")]
 use std::path::PathBuf;
 
 #[cfg(target_os = "macos")]
-pub(super) fn scan_local_trash() -> Result<Vec<Bin>, TrashReason> {
+pub(super) fn scan_local_trash(cancel: &CancellationToken) -> Result<Vec<Bin>, TrashReason> {
     let home = crate::shredder::policy::account_home().map_err(|_| TrashReason::Io)?;
     let uid = rustix::process::getuid().as_raw();
-    let mut bins = vec![scan_home_trash(&home)];
+    let mut bins = vec![scan_home_trash(&home, cancel)];
     let mut mounts = local_mounts()?;
     mounts.sort();
     mounts.dedup();
     bins.extend(
         mounts
             .iter()
-            .filter_map(|mount| scan_volume_trash(mount, uid)),
+            .filter_map(|mount| scan_volume_trash(mount, uid, cancel)),
     );
     Ok(bins)
 }
 
 /// The name list is left while any item remains, since the system still needs
 /// it for that item.
-fn trash_folder(folder: &Path, owner: Option<u32>) -> Folder {
+fn trash_folder(folder: &Path, owner: Option<u32>, cancel: &CancellationToken) -> Folder {
     let entries = names(folder, owner)?
         .into_iter()
         .filter(|(name, _)| name != ".DS_Store")
-        .map(|(name, metadata)| entry("item", folder, &name, &metadata, None))
+        .map(|(name, metadata)| entry("item", folder, &name, &metadata, None, cancel))
         .collect();
     let list = Leftover {
         path: folder.join(".DS_Store"),
@@ -37,17 +38,18 @@ fn trash_folder(folder: &Path, owner: Option<u32>) -> Folder {
     Ok((entries, vec![list]))
 }
 
-fn scan_home_trash(home: &Path) -> Bin {
-    Bin::new("Home".to_string(), trash_folder(&home.join(".Trash"), None))
+fn scan_home_trash(home: &Path, cancel: &CancellationToken) -> Bin {
+    let folder = trash_folder(&home.join(".Trash"), None, cancel);
+    Bin::new("Home".to_string(), folder)
 }
 
 /// `.Trashes` can be entered but not listed (mode 1333), so the user's folder
 /// in it is read by its path.
-fn scan_volume_trash(mount: &Path, uid: u32) -> Option<Bin> {
+fn scan_volume_trash(mount: &Path, uid: u32, cancel: &CancellationToken) -> Option<Bin> {
     let trashes = mount.join(".Trashes");
     let listing = match is_folder(&trashes, None) {
         Ok(false) => return None,
-        Ok(true) => trash_folder(&trashes.join(uid.to_string()), Some(uid)),
+        Ok(true) => trash_folder(&trashes.join(uid.to_string()), Some(uid), cancel),
         Err(reason) => Err(reason),
     };
     Some(Bin::new(mount.to_string_lossy().into_owned(), listing))
@@ -70,6 +72,14 @@ mod tests {
     use std::fs;
     use std::os::unix::fs::{symlink, PermissionsExt};
     use std::path::PathBuf;
+
+    fn scan_home_trash(home: &Path) -> Bin {
+        super::scan_home_trash(home, &CancellationToken::new())
+    }
+
+    fn scan_volume_trash(mount: &Path, uid: u32) -> Option<Bin> {
+        super::scan_volume_trash(mount, uid, &CancellationToken::new())
+    }
 
     fn current_uid() -> u32 {
         rustix::process::getuid().as_raw()
