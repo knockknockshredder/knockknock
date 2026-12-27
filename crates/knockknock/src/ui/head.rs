@@ -1,7 +1,6 @@
 //! The heading, the summary line and the Add menu.
 
-use gpui_kit::component::menu::{DropdownMenu as _, PopupMenuItem};
-use gpui_kit::component::{Disableable as _, Icon};
+use gpui_kit::component::Icon;
 use gpui_kit::{div, prelude::*, px, Context, FontFeatures, FontWeight, IntoElement};
 
 use super::app::Shredder;
@@ -15,7 +14,9 @@ impl Shredder {
         let (heading, sub, red): (String, String, bool) = match self.mode {
             Mode::Ready => {
                 let selection = &self.selection;
-                let sub = if selection.entries.is_empty() {
+                let sub = if self.presets.is_empty() {
+                    "Choose what to delete".into()
+                } else if selection.entries.is_empty() {
                     "This preset is empty".into()
                 } else {
                     format!(
@@ -99,42 +100,36 @@ impl Shredder {
                 ),
                 mode => {
                     let single = self.selected.len() == 1 && !matches!(mode, Mode::Running(_));
-                    let view = cx.entity().downgrade();
                     this.when(single, |this| {
-                        // Renaming a preset comes with the dialogs of stage 3c.
                         this.child(
                             framed("rename", cx)
                                 .w(px(44.))
                                 .accessibility_label("Rename preset")
-                                .disabled(true)
-                                .child(Icon::empty().path("icons/pencil.svg").size(px(18.))),
+                                .tooltip("Rename or remove preset")
+                                .child(Icon::empty().path("icons/pencil.svg").size(px(18.)))
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_rename(window, cx)),
+                                ),
+                        )
+                        .child(
+                            framed("add", cx)
+                                .pl(px(13.))
+                                .pr(px(18.))
+                                .accessibility_label("Add")
+                                .child(
+                                    div()
+                                        .flex()
+                                        .items_center()
+                                        .gap(px(8.))
+                                        .text_size(px(15.))
+                                        .child(Icon::empty().path("icons/plus.svg").size(px(18.)))
+                                        .child("Add"),
+                                )
+                                .on_click(
+                                    cx.listener(|this, _, window, cx| this.open_add(window, cx)),
+                                ),
                         )
                     })
-                    .child(
-                        framed("add", cx)
-                            .pl(px(13.))
-                            .pr(px(18.))
-                            .accessibility_label("Add")
-                            .child(
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(8.))
-                                    .text_size(px(15.))
-                                    .child(Icon::empty().path("icons/plus.svg").size(px(18.)))
-                                    .child("Add"),
-                            )
-                            .dropdown_menu(move |menu, _, _| {
-                                let item = |label: &'static str, folders: bool| {
-                                    let view = view.clone();
-                                    PopupMenuItem::new(label).on_click(move |_, _, cx| {
-                                        view.update(cx, |this, cx| this.pick_paths(folders, cx))
-                                            .ok();
-                                    })
-                                };
-                                menu.item(item("Files", false)).item(item("Folders", true))
-                            }),
-                    )
                 }
             })
     }

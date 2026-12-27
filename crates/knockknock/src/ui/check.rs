@@ -39,6 +39,11 @@ impl ShimmerCheck {
             on_toggle: Box::new(on_toggle),
         }
     }
+
+    pub fn height(mut self, height: Pixels) -> Self {
+        self.height = height;
+        self
+    }
 }
 
 impl RenderOnce for ShimmerCheck {

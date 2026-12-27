@@ -2,26 +2,28 @@
 //! title bar draw their parts in their own modules.
 
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    div, prelude::*, px, Context, Entity, ExternalPaths, FontWeight, IntoElement, MouseMoveEvent,
-    Pixels, Point, Render, ScrollStrategy, SharedString, Subscription, Task,
+    div, prelude::*, px, Context, Entity, ExternalPaths, FocusHandle, FontWeight, IntoElement,
+    MouseMoveEvent, Pixels, Point, Render, ScrollStrategy, SharedString, Subscription, Task,
     UniformListScrollHandle, Window,
 };
 
+use super::content::{Listings, Names};
 use super::gate::StartScreen;
 use super::list::{rows, Filter, Row};
 use super::log::Log;
 use super::map_view::MapCache;
+use super::modal::Modal;
 use super::model::{Key, Scans, Selection, Shown};
 use super::session::{Failure, Gate, Session};
 use super::shimmer::Light;
 use super::theme;
-use crate::core::scan::{FailureReason, Listing};
+use crate::core::computer::Browser;
 use crate::system;
 
 pub use super::run::Mode;
@@ -31,9 +33,6 @@ pub enum Page {
     Files,
     Settings,
 }
-
-/// What an expanded folder holds, once it has been read.
-pub type Listings = HashMap<usize, Result<Arc<Listing>, FailureReason>>;
 
 pub struct Shredder {
     pub(super) gate: Gate,
@@ -59,6 +58,20 @@ pub struct Shredder {
     /// arrives late is dropped.
     pub(super) generation: u64,
     pub(super) listings: Listings,
+    /// Names of the Trash rows that have been on screen.
+    pub(super) names: Names,
+    /// What the last look found; `None` before the first.
+    pub(super) browsers: Option<Vec<Browser>>,
+    pub(super) modal: Option<Modal>,
+    pub(super) modal_focus: FocusHandle,
+    /// Where the keyboard was before the dialog opened.
+    pub(super) return_focus: Option<FocusHandle>,
+    /// Counts the panels, to tell a late answer for a closed one.
+    pub(super) panels: u64,
+    /// One short line about what was not done.
+    pub(super) notice: Option<SharedString>,
+    /// The last change is only in memory because writing it failed.
+    pub(super) save_failed: bool,
     pub(super) filter: Filter,
     pub(super) rows: Vec<Row>,
     pub(super) hovered: Option<usize>,
@@ -99,6 +112,10 @@ impl Shredder {
             cx.observe_window_activation(window, |this, window, cx| {
                 if window.is_window_active() {
                     this.follow_motion_setting(cx);
+                    // A browser may have been opened or closed meanwhile.
+                    if this.gate == Gate::Open {
+                        this.detect_browsers(cx);
+                    }
                 }
             }),
         ];
@@ -121,6 +138,14 @@ impl Shredder {
             version: 0,
             generation: 0,
             listings: Listings::new(),
+            names: Names::new(),
+            browsers: None,
+            modal: None,
+            modal_focus: cx.focus_handle(),
+            return_focus: None,
+            panels: 0,
+            notice: None,
+            save_failed: false,
             filter: Filter::default(),
             rows: Vec::new(),
             hovered: None,
@@ -156,6 +181,8 @@ impl Shredder {
 
     pub(super) fn show(&mut self, page: Page, cx: &mut Context<Self>) {
         self.page = page;
+        // The title bar stays usable over a dialog.
+        self.modal = None;
         cx.notify();
     }
 
@@ -194,19 +221,6 @@ impl Shredder {
         }
     }
 
-    // Commands.
-
-    fn render_empty(&self) -> impl IntoElement {
-        div()
-            .flex_1()
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(22.))
-            .font_weight(FontWeight::SEMIBOLD)
-            .child("Drop files or folders here")
-    }
-
     fn render_files(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let empty = self.selection.entries.is_empty();
         div()
@@ -217,7 +231,7 @@ impl Shredder {
             .child(self.render_head(short, cx))
             .map(|this| {
                 if empty {
-                    this.child(self.render_empty())
+                    this.child(self.render_empty(cx))
                 } else {
                     this.child(self.render_map(short, cx))
                         .child(self.render_filter_bar(cx))
@@ -235,6 +249,7 @@ impl Render for Shredder {
             .flex()
             .flex_col()
             .bg(theme::BLACK)
+            .relative()
             .text_color(theme::TEXT)
             .line_height(gpui_kit::relative(1.3));
         if self.gate != Gate::Open {
@@ -259,6 +274,7 @@ impl Render for Shredder {
                     .when(self.log_open, |this| {
                         this.child(self.render_terminal(if short { 170. } else { 250. }, cx))
                     })
+                    .child(self.render_notices(cx))
                     .child(self.render_footer(cx)),
                 // The settings themselves come in a later stage.
                 Page::Settings => this.child(
@@ -275,7 +291,7 @@ impl Render for Shredder {
             this.pointer_moved(event.position, window, cx);
         }))
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
-            this.add_paths(paths.paths(), cx);
+            this.dropped(paths.paths(), cx);
         }))
         .child(self.render_title_bar(cx))
         .child(
@@ -286,5 +302,6 @@ impl Render for Shredder {
                 .child(self.render_sidebar(short, cx))
                 .child(main),
         )
+        .children(self.render_modal(window, cx))
     }
 }

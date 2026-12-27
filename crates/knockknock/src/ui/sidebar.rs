@@ -51,7 +51,7 @@ impl Shredder {
                             .child(Icon::empty().path("icons/plus.svg").size(px(18.)))
                             .child("New preset"),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| this.new_preset(cx))),
+                    .on_click(cx.listener(|this, _, window, cx| this.open_new(window, cx))),
             )
     }
 

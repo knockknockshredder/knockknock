@@ -10,12 +10,14 @@ use gpui_kit::{
     SharedString,
 };
 
-use super::app::{Listings, Mode, Shredder};
+use super::app::{Mode, Shredder};
 use super::button::ghost;
+use super::content::Listings;
 use super::format;
-use super::model::{reason_text, Browser, Kind, Note, Outcome, Selection};
+use super::model::{Browser, Kind, Note, Outcome, Selection};
 use super::theme;
-use crate::core::scan::EntryKind;
+use crate::core::computer::Running;
+use crate::core::vault::Item;
 
 #[derive(Clone, Copy, PartialEq, Eq, Default)]
 pub enum Tab {
@@ -67,16 +69,9 @@ pub fn rows(selection: &Selection, filter: &Filter, listings: &Listings) -> Vec<
             if !filter.expanded.contains(&i) {
                 continue;
             }
-            match listings.get(&i) {
-                Some(Ok(listing)) => {
-                    rows.extend((0..listing.children.len()).map(|k| Row::Child(i, k)));
-                    if listing.unreadable > 0 {
-                        rows.push(Row::Unread(i));
-                    }
-                }
-                Some(Err(_)) => rows.push(Row::Unread(i)),
-                // Still being read.
-                None => {}
+            // Nothing while it is still being read.
+            if let Some(content) = listings.get(&i) {
+                content.rows(i, &mut rows);
             }
         }
     }
@@ -92,7 +87,7 @@ enum Status {
     Done(Outcome),
 }
 
-fn icon_path(kind: Kind) -> &'static str {
+pub fn icon_path(kind: Kind) -> &'static str {
     match kind {
         Kind::Profile(Browser::Chrome) => "browsers/chrome.svg",
         Kind::Profile(Browser::Firefox) => "browsers/firefox.svg",
@@ -113,7 +108,7 @@ const BROWSER_TINT: Rgba = Rgba {
     a: 1.,
 };
 
-fn row_shell(indent: f32) -> gpui_kit::Div {
+pub fn row_shell(indent: f32) -> gpui_kit::Div {
     div()
         .w_full()
         .h(theme::ROW_HEIGHT)
@@ -127,7 +122,7 @@ fn row_shell(indent: f32) -> gpui_kit::Div {
 }
 
 /// Right-aligned gray column.
-fn column(width: f32, text: impl Into<SharedString>) -> gpui_kit::Div {
+pub fn column(width: f32, text: impl Into<SharedString>) -> gpui_kit::Div {
     div()
         .flex_none()
         .w(px(width))
@@ -178,6 +173,25 @@ impl Shredder {
                 .child(Icon::empty().path(icon).size(px(14.)))
                 .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx))),
         )
+    }
+
+    /// Whether the browser of a profile item runs, as far as the last look
+    /// tells.
+    fn running_state(&self, preset: usize, item: usize) -> Running {
+        let Item::BrowserProfile {
+            browser_id,
+            profile_path,
+        } = &self.presets[preset].items[item]
+        else {
+            return Running::Closed;
+        };
+        self.browsers
+            .iter()
+            .flatten()
+            .filter(|browser| browser.id == *browser_id)
+            .flat_map(|browser| &browser.profiles)
+            .find(|profile| profile.path.to_str() == Some(profile_path))
+            .map_or(Running::Closed, |profile| profile.running)
     }
 
     pub(super) fn render_row(&self, n: usize, cx: &mut Context<Self>) -> gpui_kit::AnyElement {
@@ -240,6 +254,14 @@ impl Shredder {
             theme::SOFT
         };
         let mut say = |text: &'static str, color| (note, note_color) = (text.into(), color);
+        // What the last look at the browsers found about this profile.
+        if status == Status::Idle && item.note.is_none() {
+            match self.running_state(item.preset, item.item) {
+                Running::Closed => {}
+                Running::Open => say("Will close", theme::SOFT),
+                Running::Unknown => say("May be open", theme::SOFT),
+            }
+        }
         match status {
             Status::Done(Outcome::Overwritten) => say("Overwritten", theme::MUTED),
             Status::Done(Outcome::NotDeleted) => say("In use by another program", theme::ERROR),
@@ -271,8 +293,7 @@ impl Shredder {
         let calm = matches!(self.mode, Mode::Ready);
         let bytes = item.size_text();
         let count = item.count_text();
-        // Only a counted folder has what showing its content needs.
-        let expands = item.folders.is_some() && !matches!(item.note, Some(Note::Inside(_)));
+        let expands = item.expands();
 
         row_shell(0.)
             .id(("row", i))
@@ -285,7 +306,7 @@ impl Shredder {
             }))
             .child(if expands {
                 let label = format!(
-                    "{} files in {}",
+                    "{} what is in {}",
                     if open { "Hide" } else { "Show" },
                     item.name
                 );
@@ -350,75 +371,6 @@ impl Shredder {
             }))
     }
 
-    fn render_child(&self, i: usize, k: usize) -> impl IntoElement {
-        let child = self
-            .listings
-            .get(&i)
-            .and_then(|listing| listing.as_ref().ok())
-            .and_then(|listing| listing.children.get(k));
-        let Some(child) = child else {
-            return row_shell(26.);
-        };
-        let folder = child.kind == EntryKind::Folder;
-        let count = child
-            .tally
-            .filter(|_| folder)
-            .map(|tally| format::files(tally.files))
-            .unwrap_or_default();
-        let bytes = child
-            .tally
-            .map(|tally| format::size(tally.bytes))
-            .unwrap_or_default();
-        // A link is deleted itself; what it points to is not.
-        let note = match child.kind {
-            EntryKind::Link => "A link",
-            EntryKind::Other => "Special file",
-            EntryKind::File | EntryKind::Folder => "",
-        };
-        row_shell(26.)
-            .child(div().flex_none().w(px(18.)))
-            .child(
-                svg()
-                    .flex_none()
-                    .size(px(19.))
-                    .path(icon_path(if folder { Kind::Folder } else { Kind::File }))
-                    .text_color(theme::SOFT),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(child.name.to_string_lossy().into_owned()),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::SOFT)
-                    .child(note),
-            )
-            .child(column(88., count))
-            .child(column(70., bytes))
-            .child(div().flex_none().w(px(21.)))
-    }
-
-    fn render_unread(&self, i: usize) -> impl IntoElement {
-        let text = match self.listings.get(&i) {
-            Some(Ok(listing)) => format!("{} unreadable", listing.unreadable),
-            Some(Err(reason)) => format!("Can't show the content: {}", reason_text(*reason)),
-            None => String::new(),
-        };
-        row_shell(26.)
-            .text_size(px(14.))
-            .text_color(theme::MUTED)
-            .child(div().flex_none().w(px(18.)))
-            .child(text)
-    }
-
     /// The scrolling list, or a word when a filter leaves nothing.
     pub(super) fn render_list(&self, cx: &mut Context<Self>) -> impl IntoElement {
         div()
@@ -433,6 +385,7 @@ impl Shredder {
                     "files",
                     self.rows.len(),
                     cx.processor(|this, range: Range<usize>, _, cx| {
+                        this.read_names(range.clone(), cx);
                         range.map(|n| this.render_row(n, cx)).collect()
                     }),
                 )

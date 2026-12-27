@@ -10,6 +10,7 @@ use std::sync::Arc;
 use crate::core::scan::{
     overlap, Detail, FailureReason, Folders, ItemScan, ListedBin, Share, State, Tally,
 };
+
 use crate::core::vault::{Item, Preset, PresetId};
 
 use super::format;
@@ -108,6 +109,10 @@ fn browser(id: &str) -> (Browser, &str) {
         "chromium" => (Browser::Other, "Chromium"),
         other => (Browser::Other, other),
     }
+}
+
+pub fn browser_name(id: &str) -> &str {
+    browser(id).1
 }
 
 pub fn trash_name() -> &'static str {
@@ -286,6 +291,7 @@ pub struct Entry {
     pub outcome: Outcome,
     /// What showing the content of a counted folder needs.
     pub folders: Option<Arc<Folders>>,
+    pub bins: Option<Arc<Vec<ListedBin>>>,
     /// The folder that counts this item, if any.
     inside: Option<String>,
     /// Lower-case name and place, so typing in Find does not allocate per item.
@@ -339,6 +345,7 @@ impl Entry {
             note: inside.clone().map(Note::Inside),
             outcome: Outcome::Overwritten,
             folders: None,
+            bins: None,
             inside,
             haystack,
         }
@@ -368,10 +375,25 @@ impl Entry {
         match &result.detail {
             Detail::Folders(folders) => self.folders = Some(folders.clone()),
             Detail::Bins(bins) => {
+                self.bins = Some(bins.clone());
                 self.place = drives(bins);
                 self.haystack = format!("{} {}", self.name, self.place).to_lowercase();
             }
             Detail::None => {}
+        }
+    }
+
+    /// Whether the row has something to show below it: what was counted in a
+    /// folder, a profile or the Trash.
+    pub fn expands(&self) -> bool {
+        if self.inside.is_some() {
+            return false;
+        }
+        match self.kind {
+            Kind::Folder => self.folders.is_some(),
+            Kind::Profile(_) => self.bytes.is_some(),
+            Kind::Bin => self.bins.is_some(),
+            Kind::File => false,
         }
     }
 

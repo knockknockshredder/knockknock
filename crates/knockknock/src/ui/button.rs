@@ -37,6 +37,24 @@ pub fn framed(id: impl Into<ElementId>, cx: &App) -> Button {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
+/// The design's plain primary button: white with black text.
+pub fn solid(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button {
+    Button::new(id)
+        .custom(
+            ButtonCustomVariant::new(cx)
+                .color(theme::TEXT.into())
+                .foreground(theme::BLACK.into())
+                .hover(theme::SOFT.into())
+                .active(theme::STEP_DONE.into()),
+        )
+        .h(px(44.))
+        .px(px(20.))
+        .rounded(px(8.))
+        .font_weight(FontWeight::BOLD)
+        .accessibility_label(label)
+        .child(label)
+}
+
 /// The focus of a hand-made button, kept between frames.
 pub fn focus_of(id: &'static str, window: &mut Window, cx: &mut App) -> FocusHandle {
     window

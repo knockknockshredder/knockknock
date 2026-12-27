@@ -16,6 +16,7 @@ icon_assets!(
         ChevronUp,
         File,
         Folder,
+        Globe,
         Minus,
         Pencil,
         Plus,

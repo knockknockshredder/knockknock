@@ -9,15 +9,16 @@ use gpui_kit::{prelude::*, Context};
 
 use super::app::{Mode, Shredder};
 use super::format;
-use super::model::{keep_selected, Key, Selection, Shown};
+use super::model::{browser_name, keep_selected, Key, Selection, Shown};
 use super::session::Session;
-use crate::core::scan::{children, Event, Places, ScanId, Update};
-use crate::core::vault::{Item, Unsaved};
+use crate::core::computer::{Browser, Running};
+use crate::core::scan::{Event, Places, ScanId, Update};
+use crate::core::vault::Item;
 use gpui_kit::Window;
 
 /// How often a running count is taken over: the core reports at most every
 /// 0.1 s, so more often finds nothing new.
-const POLL: Duration = Duration::from_millis(100);
+pub const POLL: Duration = Duration::from_millis(100);
 
 impl Shredder {
     /// Finds out which screen to show, and finishes what an earlier start left
@@ -67,18 +68,19 @@ impl Shredder {
         self.mode = Mode::Ready;
         self.reselect(cx);
         self.count(cx);
+        if self.browsers.is_none() {
+            self.detect_browsers(cx);
+        }
     }
 
     /// Recomputes everything that follows from the checked presets.
     pub(super) fn reselect(&mut self, cx: &mut Context<Self>) {
         self.selection = Arc::new(Selection::new(&self.presets, &self.selected, &self.scans));
         self.version += 1;
-        self.generation += 1;
         self.hovered = None;
         self.hovered_panel = None;
         // Item numbers change with the selection.
-        self.filter.expanded.clear();
-        self.listings.clear();
+        self.forget_content();
         self.rebuild_rows(cx);
     }
 
@@ -107,8 +109,8 @@ impl Shredder {
             self.counting = None;
             return;
         }
-        let dir = session.dir.clone();
-        let places = cx.background_spawn(async move { Places::system(&dir) });
+        let (computer, dir) = (session.computer.clone(), session.dir.clone());
+        let places = cx.background_spawn(async move { computer.places(&dir) });
         self.counting = Some(cx.spawn(async move |this, cx| {
             let Ok(places) = places.await else {
                 this.update(cx, |this, cx| {
@@ -190,9 +192,7 @@ impl Shredder {
                 preset.holders(&mut self.holders);
             }
             self.selection = Arc::new(Selection::new(&self.presets, &self.selected, &self.scans));
-            self.filter.expanded.clear();
-            self.listings.clear();
-            self.generation += 1;
+            self.forget_content();
         }
         if changed {
             for preset in &mut self.presets {
@@ -214,46 +214,24 @@ impl Shredder {
         finished
     }
 
-    /// Shows or hides what a counted folder holds.
-    pub(super) fn toggle_content(&mut self, i: usize, cx: &mut Context<Self>) {
-        if self.filter.expanded.remove(&i) {
-            self.rebuild_rows(cx);
-            return;
-        }
-        self.filter.expanded.insert(i);
-        self.rebuild_rows(cx);
-        let entry = self.selection.entry(i);
-        let (Some(folders), Item::Path { path, .. }) = (
-            entry.folders.clone(),
-            &self.presets[entry.preset].items[entry.item],
-        ) else {
+    /// Looks at the browsers off the interface thread. The first look is said in
+    /// the log.
+    pub(super) fn detect_browsers(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
             return;
         };
-        let (path, generation) = (std::path::PathBuf::from(path), self.generation);
-        let listing = cx.background_spawn(async move { children(&path, &folders) });
+        let computer = session.computer.clone();
+        let detecting = cx.background_spawn(async move { computer.browsers() });
         cx.spawn(async move |this, cx| {
-            let listing = listing.await.map(Arc::new);
+            let found = detecting.await;
             this.update(cx, |this, cx| {
-                if this.generation == generation {
-                    this.listings.insert(i, listing);
-                    this.rebuild_rows(cx);
+                if this.browsers.is_none() && !found.is_empty() {
+                    this.log.say(found_line(&found));
                 }
+                this.browsers = Some(found);
+                this.count_choices(cx);
+                cx.notify();
             })
-        })
-        .detach();
-    }
-
-    /// Writes a change of the presets.
-    pub(super) fn save(&mut self, unsaved: Unsaved, cx: &mut Context<Self>) {
-        let saving = cx.background_spawn(async move { unsaved.save() });
-        cx.spawn(async move |this, cx| {
-            if saving.await.is_err() {
-                this.update(cx, |this, cx| {
-                    this.log.say("Couldn't save the presets");
-                    cx.notify();
-                })
-                .ok();
-            }
         })
         .detach();
     }
@@ -261,4 +239,24 @@ impl Shredder {
     pub(super) fn session_mut(&mut self) -> Option<&mut Session> {
         self.session.as_mut()
     }
+}
+
+/// What a look at the browsers found, for the log.
+fn found_line(browsers: &[Browser]) -> String {
+    let profiles = browsers.iter().map(|browser| browser.profiles.len() as u64);
+    let mut line = format!(
+        "Found {} with {}",
+        format::plural(browsers.len() as u64, "browser"),
+        format::plural(profiles.sum(), "profile")
+    );
+    for browser in browsers {
+        if browser
+            .profiles
+            .iter()
+            .any(|profile| profile.running == Running::Open)
+        {
+            line += &format!(". {} is open", browser_name(&browser.id));
+        }
+    }
+    line
 }
