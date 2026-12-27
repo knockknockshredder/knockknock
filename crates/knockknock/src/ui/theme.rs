@@ -51,6 +51,11 @@ pub const BUTTON_TOP: Rgba = hex(0x2A2A2A);
 pub const BUTTON_BOTTOM: Rgba = hex(0x191919);
 pub const CHECK_TOP: Rgba = hex(0x242424);
 pub const CHECK_BOTTOM: Rgba = hex(0x161616);
+/// The box that asks to confirm a reset, and its red button.
+pub const RESET_PANEL: Rgba = hex(0x111111);
+pub const RED_TOP: Rgba = hex(0xC4122F);
+pub const RED_BOTTOM: Rgba = hex(0x84091D);
+pub const RED_LINE: Rgba = hex(0xFF8A7A);
 
 /// The shimmer's colors, also used for the steps of the running file.
 pub const CYAN: Rgba = hex(0x8AF3FF);

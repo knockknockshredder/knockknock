@@ -15,6 +15,7 @@ mod log;
 mod map;
 mod map_view;
 mod model;
+mod pin_entry;
 mod run;
 pub mod session;
 mod shimmer;

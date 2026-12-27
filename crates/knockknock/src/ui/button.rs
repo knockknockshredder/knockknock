@@ -1,10 +1,12 @@
 //! The main button with its shimmering rim and label, and the looks shared by
 //! the kit buttons used elsewhere.
 
+use gpui_kit::base::{A11yDisabledExt as _, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::{
     canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, App, BoxShadow,
-    ClickEvent, ElementId, FontWeight, HighlightStyle, Role, SharedString, StyledText, Window,
+    ClickEvent, ElementId, FocusHandle, FontWeight, HighlightStyle, Role, SharedString, StyledText,
+    Window,
 };
 
 use super::shimmer::{self, Light};
@@ -35,12 +37,22 @@ pub fn framed(id: impl Into<ElementId>, cx: &App) -> Button {
         .font_weight(FontWeight::SEMIBOLD)
 }
 
+/// The focus of a hand-made button, kept between frames.
+pub fn focus_of(id: &'static str, window: &mut Window, cx: &mut App) -> FocusHandle {
+    window
+        .use_keyed_state(id, cx, |_, cx| cx.focus_handle().tab_stop(true))
+        .read(cx)
+        .clone()
+}
+
 type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
 #[derive(IntoElement)]
 pub struct ShimmerButton {
     label: SharedString,
     light: Light,
+    disabled: bool,
+    wide: bool,
     on_click: ClickHandler,
 }
 
@@ -53,13 +65,28 @@ impl ShimmerButton {
         Self {
             label: label.into(),
             light,
+            disabled: false,
+            wide: false,
             on_click: Box::new(on_click),
         }
+    }
+
+    /// Dimmed, not clickable and skipped by the keyboard.
+    pub fn disabled(mut self, disabled: bool) -> Self {
+        self.disabled = disabled;
+        self
+    }
+
+    /// As wide as its parent, as on the screens before the presets are open.
+    pub fn wide(mut self) -> Self {
+        self.wide = true;
+        self
     }
 }
 
 impl RenderOnce for ShimmerButton {
-    fn render(self, _: &mut Window, _: &mut App) -> impl IntoElement {
+    fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
+        let focus = focus_of("main-button-focus", window, cx);
         let light = self.light;
         // One color per character: GPUI text has no gradient fill.
         let count = self.label.chars().count().max(1) as f32;
@@ -88,11 +115,16 @@ impl RenderOnce for ShimmerButton {
             .id("main-button")
             .role(Role::Button)
             .aria_label(self.label.clone())
-            .tab_stop(true)
-            .focusable()
+            .test_support()
             .relative()
             .flex_none()
-            .w(px(300.))
+            .map(|this| {
+                if self.wide {
+                    this.w_full()
+                } else {
+                    this.w(px(300.))
+                }
+            })
             .h(px(60.))
             .flex()
             .items_center()
@@ -123,6 +155,13 @@ impl RenderOnce for ShimmerButton {
                 .size_full(),
             )
             .child(StyledText::new(self.label).with_highlights(colors))
-            .on_click(self.on_click)
+            .map(|this| {
+                if self.disabled {
+                    this.opacity(0.45)
+                } else {
+                    this.track_focus(&focus).on_click(self.on_click)
+                }
+            })
+            .a11y_disabled(self.disabled)
     }
 }

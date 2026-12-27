@@ -1,6 +1,6 @@
 //! The one owner of the core's objects, and which screen the app starts with.
 
-use crate::core::pin::{PinStore, Protection};
+use crate::core::pin::{FileError, PinStore, Protection};
 use crate::core::review::Reviews;
 use crate::core::run::{Runner, Unfinished, UnfinishedError};
 use crate::core::scan::Scanner;
@@ -15,6 +15,8 @@ pub enum Failure {
     CannotLock,
     NoDataFolder,
     PinUnreadable,
+    PinDamaged,
+    ListUnreadable,
     PresetsUnavailable,
 }
 
@@ -26,6 +28,8 @@ impl Failure {
             Self::CannotLock => "The data folder can't be locked",
             Self::NoDataFolder => "The data folder can't be created",
             Self::PinUnreadable => "The PIN file can't be read",
+            Self::PinDamaged => "The PIN file is damaged",
+            Self::ListUnreadable => "The saved list can't be read",
             Self::PresetsUnavailable => "The presets can't be opened",
         }
     }
@@ -41,6 +45,9 @@ impl From<DataDirError> for Failure {
         }
     }
 }
+
+/// The saved list, as the core names it in its errors.
+const VAULT_FILE: &str = "vault.json";
 
 /// What the window shows.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -91,7 +98,11 @@ pub fn gate(pins: &PinStore, presets: &PresetStore) -> Gate {
         return Gate::Open;
     }
     match pins.protection() {
-        Err(_) => Gate::Failed(Failure::PinUnreadable),
+        Err(FileError::Damaged(_)) => Gate::Failed(Failure::PinDamaged),
+        Err(FileError::Unreadable(file, _)) if file == VAULT_FILE => {
+            Gate::Failed(Failure::ListUnreadable)
+        }
+        Err(FileError::Unreadable(..)) => Gate::Failed(Failure::PinUnreadable),
         Ok(Protection::NeverChosen) => Gate::FirstStart,
         Ok(Protection::On) => Gate::Locked,
         Ok(Protection::ListWithoutPin) => Gate::ListWithoutPin,
@@ -129,7 +140,7 @@ mod tests {
         assert_eq!(gate_of(&dir), Gate::Open);
 
         std::fs::write(temp.path().join("pin.json"), "not json").unwrap();
-        assert_eq!(gate_of(&dir), Gate::Failed(Failure::PinUnreadable));
+        assert_eq!(gate_of(&dir), Gate::Failed(Failure::PinDamaged));
     }
 
     #[test]

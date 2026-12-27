@@ -10,9 +10,10 @@ use gpui_kit::{prelude::*, Context};
 use super::app::{Mode, Shredder};
 use super::format;
 use super::model::{keep_selected, Key, Selection, Shown};
-use super::session::{self, Gate, Session};
+use super::session::Session;
 use crate::core::scan::{children, Event, Places, ScanId, Update};
 use crate::core::vault::{Item, Unsaved};
+use gpui_kit::Window;
 
 /// How often a running count is taken over: the core reports at most every
 /// 0.1 s, so more often finds nothing new.
@@ -21,17 +22,11 @@ const POLL: Duration = Duration::from_millis(100);
 impl Shredder {
     /// Finds out which screen to show, and finishes what an earlier start left
     /// part way, as 0.7.1 does at every start.
-    pub(super) fn begin(&mut self, cx: &mut Context<Self>) {
+    pub(super) fn begin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.find_gate(window, cx);
         let Some(session) = &self.session else {
             return;
         };
-        let (pins, presets) = (session.pins.clone(), session.presets.clone());
-        let opening = cx.background_spawn(async move { session::gate(&pins, &presets) });
-        cx.spawn(async move |this, cx| {
-            let gate = opening.await;
-            this.update(cx, |this, cx| this.opened(gate, cx))
-        })
-        .detach();
 
         let runner = session.runner.clone();
         let recovery = cx.background_spawn(async move { runner.unfinished() });
@@ -44,14 +39,6 @@ impl Shredder {
             })
         })
         .detach();
-    }
-
-    fn opened(&mut self, gate: Gate, cx: &mut Context<Self>) {
-        self.gate = gate;
-        if gate == Gate::Open {
-            self.reload(cx);
-        }
-        cx.notify();
     }
 
     /// Takes the presets from the store again, keeping what is checked.

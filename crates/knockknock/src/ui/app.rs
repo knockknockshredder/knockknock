@@ -13,6 +13,7 @@ use gpui_kit::{
     UniformListScrollHandle, Window,
 };
 
+use super::gate::StartScreen;
 use super::list::{rows, Filter, Row};
 use super::log::Log;
 use super::map_view::MapCache;
@@ -37,6 +38,8 @@ pub type Listings = HashMap<usize, Result<Arc<Listing>, FailureReason>>;
 pub struct Shredder {
     pub(super) gate: Gate,
     pub(super) session: Option<Session>,
+    /// The fields of the screen shown before the presets are open.
+    pub(super) start: StartScreen,
     pub(super) page: Page,
     pub(super) presets: Vec<Shown>,
     /// What has been counted, by item.
@@ -106,6 +109,7 @@ impl Shredder {
         let mut this = Self {
             gate,
             session,
+            start: StartScreen::default(),
             page: Page::Files,
             presets: Vec::new(),
             scans: Scans::default(),
@@ -136,7 +140,7 @@ impl Shredder {
             _subscriptions: subscriptions,
         };
         this.follow_motion_setting(cx);
-        this.begin(cx);
+        this.begin(window, cx);
         this
     }
 
@@ -234,9 +238,13 @@ impl Render for Shredder {
             .text_color(theme::TEXT)
             .line_height(gpui_kit::relative(1.3));
         if self.gate != Gate::Open {
+            // The main button shimmers here too.
             return root
+                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
+                    this.pointer_moved(event.position, window, cx);
+                }))
                 .child(self.render_title_bar(cx))
-                .child(self.render_gate());
+                .child(self.render_gate(window, cx));
         }
         let short = window.viewport_size().height < theme::SHORT_WINDOW;
         let main = div()

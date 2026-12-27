@@ -117,7 +117,8 @@ impl Shredder {
                 div()
                     .id("home")
                     .role(Role::Button)
-                    .tab_stop(true)
+                    // Before the presets are open it leads nowhere.
+                    .tab_stop(open)
                     .focusable()
                     .occlude()
                     .flex()
