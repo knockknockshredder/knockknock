@@ -80,6 +80,9 @@ pub enum StartError {
     Save(#[from] SaveError),
     #[error("the protected locations cannot be read")]
     Protection(FailureReason),
+    /// The selected presets or the settings are not those of the review.
+    #[error("the presets or settings changed since the review")]
+    Changed,
     /// A refusal by the review itself uses the review up.
     #[error(transparent)]
     Review(#[from] TakeError),
@@ -215,6 +218,20 @@ impl Runner {
         }))
     }
 
+    /// What a confirmation dialog starts: as [`Runner::start`], but nothing
+    /// starts when the selected presets or the settings are no longer what the
+    /// review showed.
+    pub fn confirm(
+        &self,
+        review: ReviewId,
+        selected: &[PresetId],
+        pin: Option<Pin>,
+        consents: Consents,
+        events: Sender<RunEvent>,
+    ) -> Result<(), StartError> {
+        self.begin(review, selected, pin, consents, events, true)
+    }
+
     /// Delete what the review holds and the presets selected now still hold.
     /// Returns when the run is over, so call it off the interface thread. An
     /// error means that no run began; otherwise `events` got `Started` and, last,
@@ -224,13 +241,26 @@ impl Runner {
     /// The start is the cut-off for files and folders: an item removed from a
     /// preset while files are already being deleted is still deleted. The
     /// interface locks presets during a run.
-    pub fn start(
+    #[cfg(test)]
+    pub(in crate::core) fn start(
         &self,
         review: ReviewId,
         selected: &[PresetId],
         pin: Option<Pin>,
         consents: Consents,
         events: Sender<RunEvent>,
+    ) -> Result<(), StartError> {
+        self.begin(review, selected, pin, consents, events, false)
+    }
+
+    fn begin(
+        &self,
+        review: ReviewId,
+        selected: &[PresetId],
+        pin: Option<Pin>,
+        consents: Consents,
+        events: Sender<RunEvent>,
+        unchanged: bool,
     ) -> Result<(), StartError> {
         let shared = &*self.0;
         // The token exists from here on, so a Stop during the checks below is
@@ -247,7 +277,10 @@ impl Runner {
         let journal = self.journal();
         self.finish_recovery(&journal)
             .map_err(StartError::Protection)?;
-        // Last before the first deletion, so that it sees the latest presets.
+        if unchanged && !shared.reviews.is_current(review, selected) {
+            return Err(StartError::Changed);
+        }
+        // Last before the first deletion, so that these see the latest presets.
         let run = shared.reviews.take(review, selected)?;
         self.execute(&slot, run, consents, &journal, events);
         Ok(())

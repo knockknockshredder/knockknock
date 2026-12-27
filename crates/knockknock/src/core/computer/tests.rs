@@ -8,8 +8,8 @@ use std::sync::mpsc::channel;
 use super::{Browser, Computer, Profile, Running};
 use crate::core::elevation::Unavailable;
 use crate::core::pin::NoPinConfirmed;
-use crate::core::review::{Excluded, Source, Status};
-use crate::core::run::{Cleanup, CleanupStatus, Consents, End, RunEvent};
+use crate::core::review::{Excluded, Source, Status, TakeError};
+use crate::core::run::{Cleanup, CleanupStatus, Consents, End, RunEvent, StartError};
 use crate::core::scan::{FailureReason, ListedBin, ListedEntry};
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind, PresetStore};
@@ -173,4 +173,92 @@ fn a_demo_computer_cannot_be_built_around_something_outside_its_folder() {
     let browsers = vec![chrome(&profile, Running::Closed)];
     assert!(Computer::standing_in(&fixture.demo, browsers, Vec::new()).is_err());
     assert!(Computer::standing_in(&fixture.demo, Vec::new(), bin(&binned)).is_err());
+}
+
+/// One file in one preset of a demo computer, reviewed.
+fn reviewed(fixture: &Fixture) -> (PathBuf, PresetStore, crate::core::vault::PresetId, DataDir) {
+    let inside = file(fixture.demo.join("files").join("inside.txt"));
+    let dir = DataDir::new(fixture.demo.join("data"));
+    let presets = PresetStore::new(dir.clone());
+    presets.start_without_pin(NoPinConfirmed).unwrap();
+    let (id, _) = presets.create("All").unwrap();
+    let _ = presets.add(&id, vec![path_item(&inside)]).unwrap();
+    (inside, presets, id, dir)
+}
+
+#[test]
+fn a_confirmation_starts_nothing_once_the_presets_or_the_settings_differ() {
+    for change in ["item", "setting", "selection", "cancel"] {
+        let fixture = Fixture::new();
+        let (inside, presets, id, dir) = reviewed(&fixture);
+        let computer = Computer::standing_in(&fixture.demo, Vec::new(), Vec::new()).unwrap();
+        let (reviews, runner) = computer.core(&dir, &presets);
+        let review = reviews
+            .request(Source::Presets(vec![id.clone()]))
+            .run()
+            .unwrap();
+        let mut selected = vec![id.clone()];
+        match change {
+            "item" => {
+                let added = file(fixture.demo.join("files").join("added.txt"));
+                let _ = presets.add(&id, vec![path_item(&added)]).unwrap();
+            }
+            "setting" => {
+                fs::write(dir.path().join("settings.json"), r#"{"write_check":"off"}"#).unwrap()
+            }
+            "selection" => {
+                let (other, _) = presets.create("Other").unwrap();
+                selected.push(other);
+            }
+            _ => reviews.discard(),
+        }
+
+        let (sender, events) = channel();
+        let refused = runner
+            .confirm(
+                review.id(),
+                &selected,
+                None,
+                Consents {
+                    free_space_cleanup: false,
+                },
+                sender,
+            )
+            .unwrap_err();
+
+        let expected = if change == "cancel" {
+            matches!(refused, StartError::Review(TakeError::Stale))
+        } else {
+            matches!(refused, StartError::Changed)
+        };
+        assert!(expected, "{change}: {refused:?}");
+        assert!(events.try_iter().next().is_none(), "{change}");
+        assert!(inside.exists(), "{change}");
+    }
+}
+
+#[test]
+fn a_confirmation_of_what_is_still_there_runs() {
+    let fixture = Fixture::new();
+    let (inside, presets, id, dir) = reviewed(&fixture);
+    let computer = Computer::standing_in(&fixture.demo, Vec::new(), Vec::new()).unwrap();
+    let (reviews, runner) = computer.core(&dir, &presets);
+    let review = reviews
+        .request(Source::Presets(vec![id.clone()]))
+        .run()
+        .unwrap();
+
+    let (sender, events) = channel();
+    let consents = Consents {
+        free_space_cleanup: false,
+    };
+    runner
+        .confirm(review.id(), &[id], None, consents, sender)
+        .unwrap();
+
+    assert!(!inside.exists());
+    assert!(matches!(
+        events.try_iter().last(),
+        Some(RunEvent::Finished(_))
+    ));
 }

@@ -23,7 +23,8 @@ use knockknock_engine::shredder::types::DeletionPolicy;
 #[cfg(any(test, feature = "driver"))]
 use super::computer::StandIns;
 use super::scan::{FailureReason, TrashBin, TrashReason};
-use super::vault::{Item, Mark, PresetId, PresetStore};
+use super::settings::{stored, Settings};
+use super::vault::{Item, Mark, Preset, PresetId, PresetStore};
 use super::{DataDir, DeletionMethod, WriteCheck};
 
 #[cfg(test)]
@@ -274,6 +275,15 @@ struct Latest {
     /// The number of the last review asked for.
     asked: u64,
     ready: Option<Arc<Frozen>>,
+    /// What the ready review was asked for, read before it was made.
+    seen: Option<Seen>,
+}
+
+/// The presets and settings a confirmation was shown for.
+#[derive(PartialEq)]
+struct Seen {
+    presets: Vec<Preset>,
+    settings: Settings,
 }
 
 struct Shared {
@@ -362,6 +372,14 @@ impl Pending {
 
     /// Reads the drives, so call it off the interface thread.
     pub fn run(self) -> Result<Review, ReviewError> {
+        // Read first, so that a change during the review counts as one.
+        let seen = match &self.source {
+            Source::Presets(selected) => self.shared.seen(selected),
+            Source::Retry(retry) => {
+                let held: Vec<PresetId> = retry.items.iter().map(|(id, _)| id.clone()).collect();
+                self.shared.seen(&held)
+            }
+        };
         let built = build::build(&self.shared, self.id, self.source);
         let mut latest = self.shared.latest();
         if latest.asked != self.id.0 {
@@ -369,11 +387,42 @@ impl Pending {
         }
         let frozen = Arc::new(built?);
         latest.ready = Some(frozen.clone());
+        latest.seen = seen;
         Ok(Review(frozen))
     }
 }
 
+impl Reviews {
+    /// Drops the review and the one being made: neither can be started.
+    pub fn discard(&self) {
+        let mut latest = self.0.latest();
+        latest.asked += 1;
+        latest.ready = None;
+    }
+
+    /// Whether `selected` and the settings are still what review `id` was made
+    /// of. `true` for a review that is not the ready one: `take` refuses it.
+    pub(in crate::core) fn is_current(&self, id: ReviewId, selected: &[PresetId]) -> bool {
+        let now = self.0.seen(selected);
+        let latest = self.0.latest();
+        if latest.ready.as_ref().is_none_or(|ready| ready.id != id) {
+            return true;
+        }
+        now.is_some() && now == latest.seen
+    }
+}
+
 impl Shared {
+    /// `None` when the presets are closed or the settings cannot be read.
+    fn seen(&self, selected: &[PresetId]) -> Option<Seen> {
+        let mut presets = self.presets.snapshot()?.0;
+        presets.retain(|preset| selected.contains(&preset.id));
+        Some(Seen {
+            presets,
+            settings: stored(&self.dir).ok()?,
+        })
+    }
+
     fn latest(&self) -> MutexGuard<'_, Latest> {
         self.latest.lock().unwrap_or_else(PoisonError::into_inner)
     }

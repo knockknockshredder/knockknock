@@ -18,7 +18,7 @@ use std::time::Duration;
 
 use knockknock_engine::browser::paths::{browser_by_id, find_browser_profiles};
 use knockknock_engine::browser::types::BrowserDataType;
-use knockknock_engine::shredder::cancel::CancellationToken;
+pub use knockknock_engine::shredder::cancel::CancellationToken;
 use knockknock_engine::shredder::policy::ProtectedLocations;
 
 use super::settings::stored_protect_system_files;
@@ -285,6 +285,21 @@ impl Drop for Scanner {
     fn drop(&mut self) {
         self.cancel();
     }
+}
+
+/// Counts on the calling thread, one result for each item. `None` when
+/// cancelled.
+pub fn count(items: &[Item], places: &Places, cancel: &CancellationToken) -> Option<Vec<ItemScan>> {
+    let mut found = Vec::with_capacity(items.len());
+    scan(items, places, cancel, &mut |event| {
+        if let Event::Item {
+            result, done: true, ..
+        } = event
+        {
+            found.push(result);
+        }
+    });
+    (found.len() == items.len()).then_some(found)
 }
 
 fn scan(items: &[Item], places: &Places, cancel: &CancellationToken, send: &mut dyn FnMut(Event)) {
