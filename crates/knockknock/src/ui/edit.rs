@@ -80,7 +80,8 @@ impl Shredder {
     }
 
     pub(super) fn say(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
-        self.log.say(text);
+        let text: SharedString = text.into();
+        self.log.say(text.as_ref());
         cx.notify();
     }
 
@@ -115,8 +116,12 @@ impl Shredder {
         name: &str,
         cx: &mut Context<Self>,
     ) {
+        let shown = match self.path_display {
+            crate::core::settings::PathDisplay::Full => name.to_owned(),
+            _ => "An item".to_owned(),
+        };
         match self.update_presets(cx, |store| store.remove_items(preset, &[item])) {
-            Ok(()) => self.say(format!("Removed {name} from the preset"), cx),
+            Ok(()) => self.say(format!("Removed {shown} from the preset"), cx),
             Err(refused) => self.tell(refused.text(), cx),
         }
     }
@@ -189,16 +194,20 @@ impl Shredder {
             return;
         }
         for refusal in refused {
+            let path = match self.path_display {
+                crate::core::settings::PathDisplay::Full => refusal.path.display().to_string(),
+                _ => "An item".to_string(),
+            };
             self.say(
                 format!(
                     "Not added, {}: {}",
                     reason_text(refusal.reason).to_lowercase(),
-                    refusal.path.display()
+                    path
                 ),
                 cx,
             );
         }
-        if let Some(line) = refusal_line(refused) {
+        if let Some(line) = refusal_line(refused, self.path_display) {
             self.report(&dest, line, cx);
         }
         if items.is_empty() {
@@ -337,13 +346,20 @@ impl Shredder {
 }
 
 /// What to say about refused paths, once and short.
-pub fn refusal_line(refused: &[Refusal]) -> Option<String> {
+pub fn refusal_line(
+    refused: &[Refusal],
+    mode: crate::core::settings::PathDisplay,
+) -> Option<String> {
     let first = refused.first()?;
-    let name = first
-        .path
-        .file_name()
-        .unwrap_or(first.path.as_os_str())
-        .to_string_lossy();
+    let name = match mode {
+        crate::core::settings::PathDisplay::Full => first
+            .path
+            .file_name()
+            .unwrap_or(first.path.as_os_str())
+            .to_string_lossy()
+            .into_owned(),
+        _ => "An item".to_owned(),
+    };
     let mut line = format!(
         "Not added: {name}, {}",
         reason_text(first.reason).to_lowercase()

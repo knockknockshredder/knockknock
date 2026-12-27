@@ -108,6 +108,9 @@ impl Shredder {
 
     /// Follows the real run's working item once per item change.
     pub(super) fn follow_real_run(&mut self) {
+        if self.log_open && self.log_scroll.is_scrolled_to_end() != Some(false) {
+            self.log_scroll.scroll_to_bottom();
+        }
         if !self.follow_deletion {
             return;
         }

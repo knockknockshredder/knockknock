@@ -14,7 +14,7 @@ impl Shredder {
         let toggle_text: SharedString = if self.log_open {
             "Hide log".into()
         } else {
-            self.log.last()
+            self.log.last_text(self.path_display).into()
         };
         // The small log belongs to the simulated run of the measurements.
         let mini = matches!(self.mode, Mode::Running(_)) && !self.log_open;

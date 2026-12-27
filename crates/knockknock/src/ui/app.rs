@@ -17,7 +17,7 @@ use super::content::{Listings, Names};
 use super::deleting::Deletion;
 use super::gate::StartScreen;
 use super::list::{rows, Filter, Row};
-use super::log::Log;
+use super::log_book::LogBook;
 use super::map_view::MapCache;
 use super::modal::Modal;
 use super::model::{Key, Scans, Selection, Shown};
@@ -25,6 +25,7 @@ use super::session::{Failure, Gate, Session};
 use super::shimmer::Light;
 use super::theme;
 use crate::core::computer::Browser;
+use crate::core::settings::PathDisplay;
 use crate::system;
 
 pub use super::run::Mode;
@@ -86,9 +87,13 @@ pub struct Shredder {
     /// The item the list last scrolled to during a real run.
     pub(super) followed_item: Option<usize>,
     /// Drives the running file's animation.
+    #[cfg_attr(not(feature = "driver"), allow(dead_code))]
     pub(super) clock: f64,
-    pub(super) log: Log,
+    pub(super) log: LogBook,
     pub(super) log_open: bool,
+    pub(super) path_display: PathDisplay,
+    #[allow(dead_code)] // settings page will set it; clear reads stored value
+    pub(super) auto_clear_log: bool,
     pub(super) light: Light,
     pub(super) pointer: Option<Point<Pixels>>,
     pub(super) map: Rc<RefCell<Option<MapCache>>>,
@@ -132,6 +137,14 @@ impl Shredder {
             Ok(session) => (Gate::Opening, Some(session)),
             Err(failure) => (Gate::Failed(failure), None),
         };
+        let (path_display, auto_clear_log) = session
+            .as_ref()
+            .map(|s| {
+                let store = crate::core::settings::SettingsStore::load(s.dir.clone());
+                let st = store.settings();
+                (st.path_display, st.auto_clear_log)
+            })
+            .unwrap_or_default();
         let mut this = Self {
             gate,
             session,
@@ -164,8 +177,10 @@ impl Shredder {
             follow_deletion: false,
             followed_item: None,
             clock: 0.,
-            log: Log::new("Counting files"),
+            log: LogBook::new(),
             log_open: false,
+            path_display,
+            auto_clear_log,
             light: Light::default(),
             pointer: None,
             map: Rc::default(),
@@ -176,6 +191,7 @@ impl Shredder {
             reduce_motion: false,
             _subscriptions: subscriptions,
         };
+        this.log.say("Counting files");
         this.follow_motion_setting(cx);
         this.begin(window, cx);
         this

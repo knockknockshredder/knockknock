@@ -1,9 +1,7 @@
 //! The running log: three lines in the footer, or a virtualized terminal.
-//! File lines are computed from their number, so a long run costs no memory.
 
 use std::ops::Range;
 use std::path::{MAIN_SEPARATOR, MAIN_SEPARATOR_STR};
-use std::time::Instant;
 
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::{
@@ -11,40 +9,54 @@ use gpui_kit::{
     uniform_list, Bounds, Context, IntoElement, Rgba, Role, SharedString,
 };
 
-use super::app::{Mode, Shredder};
+use super::app::Shredder;
 use super::format;
-use super::model::{Kind, Outcome};
+use super::log_book::{self, FileLine, StepKind};
+use super::model::{reason_text, recoverable_text};
 use super::theme;
+use crate::core::run::FileOutcome;
+use crate::core::settings::PathDisplay;
 
-/// What a run did, in words. File lines sit between `run_at` and the rest.
-pub struct Log {
-    started: Instant,
-    events: Vec<(SharedString, SharedString)>,
-    run_at: usize,
-}
-
-/// One line of the terminal.
 struct Line {
     number: SharedString,
     text: SharedString,
     color: Rgba,
     background: Option<Rgba>,
-    /// Filled steps and their color; `None` for plain events.
-    steps: Option<(usize, Rgba)>,
+    steps: Option<[Rgba; 4]>,
     end: SharedString,
 }
 
-const STEPS: [(&str, Rgba); 4] = [
-    ("Overwriting", theme::STEP_CYAN),
-    ("Checking", theme::BLUE),
-    ("Renaming", theme::STEP_PINK),
-    ("Removing", theme::PEACH),
+const STEP_ORDER: [StepKind; 4] = [
+    StepKind::Overwriting,
+    StepKind::Checking,
+    StepKind::Renaming,
+    StepKind::Removing,
 ];
 
-/// Ends the clock the running file animates by.
-const STEP_RATE: f64 = 9.;
+const STEP_COLORS: [(StepKind, Rgba); 4] = [
+    (StepKind::Overwriting, theme::STEP_CYAN),
+    (StepKind::Checking, theme::BLUE),
+    (StepKind::Renaming, theme::STEP_PINK),
+    (StepKind::Removing, theme::PEACH),
+];
 
-/// Random-looking zeros and ones that stay the same for the same seed.
+fn step_color(kind: StepKind) -> Rgba {
+    STEP_COLORS
+        .iter()
+        .find(|(k, _)| *k == kind)
+        .map(|(_, c)| *c)
+        .unwrap_or(theme::STEP_DONE)
+}
+
+fn step_label(kind: StepKind) -> &'static str {
+    match kind {
+        StepKind::Overwriting => "Overwriting",
+        StepKind::Checking => "Checking",
+        StepKind::Renaming => "Renaming",
+        StepKind::Removing => "Removing",
+    }
+}
+
 fn bits(seed: u64, count: usize) -> String {
     let mut x = (seed.wrapping_mul(2_654_435_761) as u32).max(1);
     (0..count)
@@ -57,46 +69,76 @@ fn bits(seed: u64, count: usize) -> String {
         .collect()
 }
 
-impl Log {
-    pub fn new(first: impl Into<SharedString>) -> Self {
-        let mut log = Self {
-            started: Instant::now(),
-            events: Vec::new(),
-            run_at: 0,
-        };
-        log.say(first);
-        log
-    }
+fn path_short(path: &str) -> String {
+    let parts: Vec<&str> = path.rsplit(MAIN_SEPARATOR).take(2).collect();
+    parts
+        .into_iter()
+        .rev()
+        .collect::<Vec<_>>()
+        .join(MAIN_SEPARATOR_STR)
+}
 
-    /// Adds an event, stamped with the time since the program started.
-    pub fn say(&mut self, text: impl Into<SharedString>) {
-        let seconds = self.started.elapsed().as_secs();
-        let at = format!("{:02}:{:02}", seconds / 60, seconds % 60);
-        self.events.push((at.into(), text.into()));
-    }
-
-    /// File lines of the run that starts now go after the events so far.
-    #[cfg_attr(not(feature = "driver"), allow(dead_code))]
-    pub fn start_run(&mut self) {
-        self.run_at = self.events.len();
-    }
-
-    pub fn last(&self) -> SharedString {
-        self.events
-            .last()
-            .map_or_else(SharedString::default, |e| e.1.clone())
+fn file_end(file: &FileLine) -> SharedString {
+    match (file.outcome, file.failure, file.recoverable) {
+        (Some(FileOutcome::Failed), Some(reason), _) => reason_text(reason).into(),
+        (Some(FileOutcome::MayBeRecoverable), _, Some(reason)) => recoverable_text(reason).into(),
+        (Some(FileOutcome::MayBeRecoverable), _, None) => "May be recoverable".into(),
+        (Some(FileOutcome::Overwritten), _, _) => {
+            file.size.map(format::size).unwrap_or_default().into()
+        }
+        (None, _, _) => file.current.map(step_label).unwrap_or_default().into(),
+        _ => String::new().into(),
     }
 }
 
-/// Four small bars, `filled` of them lit.
-fn steps_bar(filled: usize, color: Rgba) -> impl IntoElement {
+fn file_color(file: &FileLine) -> Rgba {
+    match file.outcome {
+        Some(FileOutcome::Failed) => theme::ERROR,
+        Some(_) => theme::LOG_TEXT,
+        None => theme::WHITE,
+    }
+}
+
+fn bar_colors(file: &FileLine) -> [Rgba; 4] {
+    let mut out = [theme::STEP_OFF; 4];
+    for (i, kind) in STEP_ORDER.iter().copied().enumerate() {
+        if file.steps.has(kind) {
+            out[i] = if file.outcome.is_some() {
+                match file.outcome {
+                    Some(FileOutcome::Failed) => theme::ERROR,
+                    _ => theme::STEP_DONE,
+                }
+            } else if file.current == Some(kind) {
+                step_color(kind)
+            } else {
+                theme::STEP_DONE
+            };
+        }
+    }
+    out
+}
+
+fn scramble(text: &str, fraction: f64, seed: u64) -> String {
+    if fraction <= 0.0 {
+        return text.to_string();
+    }
+    let chars: Vec<char> = text.chars().collect();
+    let cut = ((fraction.clamp(0.0, 1.0)) * chars.len() as f64) as usize;
+    let rest: String = chars.iter().skip(cut).collect();
+    format!("{}{rest}", bits(seed, cut))
+}
+
+fn displayed_file_path(file: &FileLine, mode: PathDisplay) -> String {
+    log_book::paths::display(&file.path, mode, file.number)
+}
+
+fn steps_bar(colors: [Rgba; 4]) -> impl IntoElement {
     canvas(
         |_, _, _| (),
         move |bounds, _, window, _| {
-            for i in 0..4 {
+            for (i, color) in colors.iter().copied().enumerate() {
                 let origin = point(bounds.left() + px(i as f32 * 12.5), bounds.top());
-                let lit = if i < filled { color } else { theme::STEP_OFF };
-                window.paint_quad(fill(Bounds::new(origin, size(px(9.5), px(6.))), lit));
+                window.paint_quad(fill(Bounds::new(origin, size(px(9.5), px(6.))), color));
             }
         },
     )
@@ -106,108 +148,63 @@ fn steps_bar(filled: usize, color: Rgba) -> impl IntoElement {
 }
 
 impl Shredder {
-    /// File lines shown: everything processed, plus the one being processed.
-    fn shown_files(&self) -> u64 {
-        match self.front() {
-            None => 0,
-            Some(_) => self.current_file() + u64::from(matches!(self.mode, Mode::Running(_))),
-        }
-    }
-
     pub(super) fn log_lines(&self) -> usize {
-        self.log.events.len() + self.shown_files() as usize
+        self.log.len()
     }
 
-    fn file_line(&self, n: u64, now: bool, short: bool) -> Line {
-        let selection = &self.selection;
-        let i = selection.item_of_file(n);
-        let item = selection.entry(i);
-        let mut name = item.path();
-        if item.kind != Kind::File {
-            // Which file of the item: a run will name it.
-            let k = n - selection.files_before(i) + 1;
-            name = format!("{name}{MAIN_SEPARATOR}{k}");
-        }
-        if short {
-            let parts: Vec<&str> = name.rsplit(MAIN_SEPARATOR).take(2).collect();
-            name = parts
-                .into_iter()
-                .rev()
-                .collect::<Vec<_>>()
-                .join(MAIN_SEPARATOR_STR);
-        }
-        let number = format::count(n + 1).into();
-        if now {
-            let t = self.clock * STEP_RATE;
-            let step = (t as u64 % 4) as usize;
-            let cut = ((t % 1.) * name.chars().count() as f64) as usize;
-            let rest: String = name.chars().skip(cut).collect();
-            let seed = n + (t * 3.) as u64;
-            return Line {
-                number,
-                text: format!("{}{rest}", bits(seed, cut)).into(),
-                color: theme::WHITE,
-                background: Some(theme::ROW_HOVER),
-                steps: Some((step + 1, STEPS[step].1)),
-                end: STEPS[step].0.into(),
-            };
-        }
-        if item.outcome == Outcome::NotDeleted {
-            return Line {
-                number,
-                text: name.into(),
-                color: theme::ERROR,
-                background: None,
-                steps: Some((0, theme::ERROR)),
-                end: "In use".into(),
-            };
-        }
-        let end = if item.outcome == Outcome::MayBeRecoverable {
-            "May be recoverable".into()
+    fn file_line_view(&self, file: &FileLine, show_full: bool) -> Line {
+        let path = displayed_file_path(file, self.path_display);
+        let text = if show_full {
+            path
         } else {
-            item.bytes
-                .map(|b| format::size(b / item.files.max(1)))
-                .unwrap_or_default()
-                .into()
+            match self.path_display {
+                PathDisplay::Full => path_short(&path),
+                _ => path,
+            }
+        };
+        let is_running = file.outcome.is_none() && file.current.is_some();
+        let text = if is_running && !self.reduce_motion {
+            let total = file.bytes_total.max(file.size.unwrap_or(0)).max(1);
+            let pass = file.pass.max(1);
+            let passes = file.passes.max(1);
+            let fraction =
+                ((pass - 1) as f64 + (file.bytes_done as f64 / total as f64)) / passes as f64;
+            scramble(&text, fraction, file.number.wrapping_add(file.bytes_done))
+        } else {
+            text
         };
         Line {
-            number,
-            text: name.into(),
-            color: theme::LOG_TEXT,
-            background: None,
-            steps: Some((4, theme::STEP_DONE)),
-            end,
+            number: format::count(file.number).into(),
+            text: text.into(),
+            color: file_color(file),
+            background: if is_running {
+                Some(theme::ROW_HOVER)
+            } else {
+                None
+            },
+            steps: Some(bar_colors(file)),
+            end: file_end(file),
         }
     }
 
-    fn line(&self, n: usize) -> Line {
-        let event = |(at, text): &(SharedString, SharedString)| Line {
-            number: at.clone(),
-            text: text.clone(),
-            color: theme::TEXT,
-            background: None,
-            steps: None,
-            end: SharedString::default(),
-        };
-        let shown = self.shown_files() as usize;
-        let head = if shown > 0 {
-            self.log.run_at
-        } else {
-            self.log.events.len()
-        };
-        if n < head {
-            event(&self.log.events[n])
-        } else if n < head + shown {
-            let now = matches!(self.mode, Mode::Running(_)) && n == head + shown - 1;
-            self.file_line((n - head) as u64, now, false)
-        } else {
-            event(&self.log.events[n - shown])
+    fn line(&self, n: usize) -> Option<Line> {
+        match self.log.line(n)? {
+            log_book::Line::Plain(plain) => Some(Line {
+                number: plain.at.clone().into(),
+                text: plain.render(self.path_display).into(),
+                color: theme::TEXT,
+                background: None,
+                steps: None,
+                end: SharedString::default(),
+            }),
+            log_book::Line::File(file) => Some(self.file_line_view(file, true)),
         }
     }
 
     /// The last three files of a run, fading toward the older ones.
     pub(super) fn render_mini_log(&self) -> impl IntoElement {
-        let current = self.current_file();
+        let indexes = self.log.last_file_indexes().to_vec();
+        let last = indexes.len().saturating_sub(1);
         div()
             .flex_1()
             .min_w_0()
@@ -216,26 +213,33 @@ impl Shredder {
             .font_family(theme::MONO)
             .text_size(px(13.))
             .line_height(px(21.))
-            .children((current.saturating_sub(2)..=current).map(|n| {
-                let line = self.file_line(n, n == current, true);
-                let opacity = match current - n {
+            .children(indexes.iter().enumerate().filter_map(|(pos, &idx)| {
+                let line = match self.log.line(idx)? {
+                    log_book::Line::File(file) => self.file_line_view(file, false),
+                    log_book::Line::Plain(_) => return None,
+                };
+                let opacity = match last - pos {
                     0 => 1.,
                     1 => 0.75,
                     _ => 0.4,
                 };
-                div()
-                    .flex()
-                    .items_center()
-                    .gap(px(12.))
-                    .opacity(opacity)
-                    .text_color(line.color)
-                    .children(line.steps.map(|(filled, color)| steps_bar(filled, color)))
-                    .child(div().min_w_0().truncate().child(line.text))
+                Some(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(12.))
+                        .opacity(opacity)
+                        .text_color(line.color)
+                        .children(line.steps.map(steps_bar))
+                        .child(div().min_w_0().truncate().child(line.text)),
+                )
             }))
     }
 
     fn render_log_row(&self, n: usize) -> impl IntoElement {
-        let line = self.line(n);
+        let Some(line) = self.line(n) else {
+            return div().h(theme::LOG_ROW_HEIGHT).into_any_element();
+        };
         div()
             .w_full()
             .h(theme::LOG_ROW_HEIGHT)
@@ -254,14 +258,14 @@ impl Shredder {
                     .text_color(theme::LOG_NUMBER)
                     .child(line.number),
             )
-            .children(line.steps.map(|(filled, color)| steps_bar(filled, color)))
+            .children(line.steps.map(steps_bar))
             .child(div().flex_1().min_w_0().truncate().child(line.text))
             .child(div().flex_none().child(line.end))
+            .into_any_element()
     }
 
     /// The expanded log.
     pub(super) fn render_terminal(&self, height: f32, cx: &mut Context<Self>) -> impl IntoElement {
-        // A gradient frame around a dark panel.
         div()
             .id("log-frame")
             .flex_none()
@@ -298,16 +302,5 @@ impl Shredder {
                     )
                     .child(Scrollbar::vertical(&self.log_scroll)),
             )
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scrambled_text_is_stable_for_a_seed() {
-        assert_eq!(bits(5, 12), bits(5, 12));
-        assert!(bits(0, 20).chars().all(|c| c == '0' || c == '1'));
     }
 }

@@ -41,6 +41,7 @@ pub enum Kind {
 pub enum Outcome {
     Overwritten,
     NotDeleted,
+    #[allow(dead_code)]
     MayBeRecoverable,
 }
 
@@ -444,6 +445,7 @@ impl Entry {
     }
 
     /// The full path, where the item has one.
+    #[allow(dead_code)]
     pub fn path(&self) -> String {
         match self.kind {
             Kind::Profile(_) | Kind::Bin => self.name.clone(),

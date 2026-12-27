@@ -330,29 +330,39 @@ impl Shredder {
             answer => Some(answer),
         };
         for event in events.try_iter() {
-            let Some(deletion) = &mut self.deletion else {
-                return false;
-            };
-            deletion.progress.apply(&event);
-            match event {
-                RunEvent::Started { .. } => {
-                    deletion.started = true;
-                    // The dialog has done its part.
-                    self.close_modal(window, cx);
-                    self.log.say("Deleting");
-                    self.follow_deletion = true;
-                    self.followed_item = None;
+            let mut started = false;
+            {
+                let Some(deletion) = &mut self.deletion else {
+                    return false;
+                };
+                deletion.progress.apply(&event);
+                match &event {
+                    RunEvent::Started { .. } => {
+                        deletion.started = true;
+                        started = true;
+                    }
+                    RunEvent::File { .. } => deletion.done += 1,
+                    RunEvent::Item(result) => deletion.items.push((**result).clone()),
+                    RunEvent::Stopping => deletion.stopping = true,
+                    RunEvent::Finished(_)
+                    | RunEvent::Step { .. }
+                    | RunEvent::Progress { .. }
+                    | RunEvent::Warning { .. }
+                    | RunEvent::CleaningUp => {}
                 }
-                RunEvent::File { .. } => deletion.done += 1,
-                RunEvent::Item(result) => deletion.items.push(*result),
-                RunEvent::Stopping => deletion.stopping = true,
-                RunEvent::Finished(finished) => self.finish_deletion(*finished, cx),
-                RunEvent::Step { .. }
-                | RunEvent::Progress { .. }
-                | RunEvent::Warning { .. }
-                | RunEvent::CleaningUp => {}
             }
-            cx.notify();
+            self.log.apply(&event);
+            if started {
+                // The dialog has done its part.
+                self.close_modal(window, cx);
+                self.follow_deletion = true;
+                self.followed_item = None;
+            }
+            if let RunEvent::Finished(finished) = event {
+                self.finish_deletion(*finished, cx);
+            } else {
+                cx.notify();
+            }
         }
         if self.deleting() {
             self.follow_real_run();
@@ -383,17 +393,27 @@ impl Shredder {
     }
 
     fn finish_deletion(&mut self, finished: Finished, cx: &mut Context<Self>) {
+        let clean = !finished.stopped
+            && matches!(finished.end, End::Reported { .. })
+            && finished.totals.is_some_and(|t| {
+                t.files.not_deleted == 0
+                    && t.files.may_be_recoverable == 0
+                    && t.files.not_started == 0
+            });
         let lines = report(&finished);
         if let Some(deletion) = &mut self.deletion {
             deletion.stopped = finished.stopped;
             deletion.stop_pin = None;
             deletion.report = Some(lines);
         }
-        self.log.say(if finished.stopped {
-            "Stopped"
-        } else {
-            "Finished"
+        let auto_clear = self.session.as_ref().is_some_and(|s| {
+            crate::core::settings::SettingsStore::load(s.dir.clone())
+                .settings()
+                .auto_clear_log
         });
+        if auto_clear && clean {
+            self.log.clear();
+        }
         // Keep selection stable until the report is closed.
         self.scans = Scans::default();
         cx.notify();

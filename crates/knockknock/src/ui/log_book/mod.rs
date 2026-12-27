@@ -188,6 +188,7 @@ pub struct LogBook {
     pending_removal: HashMap<PathBuf, u64>,
     next_file_number: u64,
     stopped: bool,
+    last_files: Vec<usize>,
 }
 
 #[derive(Debug)]
@@ -211,6 +212,7 @@ impl LogBook {
             pending_removal: HashMap::new(),
             next_file_number: 1,
             stopped: false,
+            last_files: Vec::new(),
         }
     }
 
@@ -301,9 +303,12 @@ impl LogBook {
     }
 
     /// A plain line with the current time.
-    pub fn say(&mut self, text: impl Into<String>) {
-        self.push_text(text.into());
+    pub fn say(&mut self, text: impl AsRef<str>) {
+        self.push_text(text.as_ref().to_owned());
     }
+
+    /// Compatibility for the simulated run.
+    pub fn start_run(&mut self) {}
 
     pub fn len(&self) -> usize {
         self.lines.len()
@@ -339,6 +344,7 @@ impl LogBook {
         self.lines.clear();
         self.open.clear();
         self.pending_removal.clear();
+        self.last_files.clear();
         self.next_file_number = 1;
         self.stopped = false;
         self.started = Instant::now();
@@ -356,6 +362,7 @@ impl LogBook {
             line.apply_step(&Step::Removing);
         }
         self.lines.push(Entry::File(line));
+        self.remember_file(index);
         self.open.insert(path.as_ref().to_path_buf(), index);
         index
     }
@@ -373,7 +380,27 @@ impl LogBook {
             line.apply_step(&Step::Removing);
         }
         self.lines.push(Entry::File(line));
+        self.remember_file(index);
         index
+    }
+
+    fn remember_file(&mut self, index: usize) {
+        self.last_files.push(index);
+        if self.last_files.len() > 3 {
+            self.last_files.remove(0);
+        }
+    }
+
+    pub fn last_file_indexes(&self) -> &[usize] {
+        &self.last_files
+    }
+
+    pub fn last_text(&self, mode: PathDisplay) -> String {
+        match self.lines.last() {
+            Some(Entry::Plain(line)) => line.render(mode),
+            Some(Entry::File(file)) => paths::display(&file.path, mode, file.number),
+            None => String::new(),
+        }
     }
 
     fn push_text(&mut self, text: String) {

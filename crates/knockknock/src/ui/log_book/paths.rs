@@ -87,10 +87,10 @@ fn leaks_component(text: &str, path: &Path) -> bool {
             continue;
         }
         if comp_lower.chars().count() <= 2 {
-            if contains_word(&lower, &comp_lower) {
+            if contains_word(&lower, comp_lower) {
                 return true;
             }
-        } else if lower.contains(&comp_lower) {
+        } else if lower.contains(comp_lower) {
             return true;
         }
     }
@@ -103,8 +103,8 @@ fn contains_word(haystack: &str, needle: &str) -> bool {
         let pos = start + pos;
         let before = haystack[..pos].chars().next_back();
         let after = haystack[pos + needle.len()..].chars().next();
-        let before_ok = before.map_or(true, |c| !c.is_alphanumeric());
-        let after_ok = after.map_or(true, |c| !c.is_alphanumeric());
+        let before_ok = before.is_none_or(|c| !c.is_alphanumeric());
+        let after_ok = after.is_none_or(|c| !c.is_alphanumeric());
         if before_ok && after_ok {
             return true;
         }
