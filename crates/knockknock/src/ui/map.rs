@@ -303,32 +303,14 @@ pub fn paint(
                 + 0.045 * (x * 0.021 + y * 0.045 + cell.item as f32).sin()
                 + near * near * 0.2
                 + hot * 0.5;
-            let split = 0.012 + near * 0.035 + hot * 0.09;
-            let mut r = shimmer::map_light(u - split);
-            let mut g = shimmer::map_light(u);
-            let mut b = shimmer::map_light(u + split);
-            if look.hovered.is_some() && look.front.is_none() {
-                let factor = if hovered { 1.25 } else { 0.55 };
-                r *= factor;
-                g *= factor;
-                b *= factor;
-            }
-            if hot > 0. {
-                let extra = hot * hot * 0.7;
-                r += extra;
-                g += extra * 0.8;
-                b += extra;
-            }
-            let channel = |v: f32| v.min(255.) / 255.;
-            window.paint_quad(fill(
-                bounds,
-                Rgba {
-                    r: channel(10. + 226. * r.powf(1.12)),
-                    g: channel(12. + 228. * g),
-                    b: channel(16. + 230. * b.powf(0.9)),
-                    a: 1.,
-                },
-            ));
+            let split = shimmer::SPLIT + near * 0.035 + hot * 0.09;
+            let gain = match (look.hovered, look.front) {
+                (Some(_), None) if hovered => 1.25,
+                (Some(_), None) => 0.55,
+                _ => 1.,
+            };
+            let color = shimmer::split_color(u, split, gain, hot * hot * 0.7);
+            window.paint_quad(fill(bounds, color));
         }
     }
 }

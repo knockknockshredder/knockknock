@@ -59,16 +59,20 @@ pub const RED_TOP: Rgba = hex(0xC4122F);
 pub const RED_BOTTOM: Rgba = hex(0x84091D);
 pub const RED_LINE: Rgba = hex(0xFF8A7A);
 
-/// The shimmer's colors, also used for the steps of the running file.
-pub const CYAN: Rgba = hex(0x8AF3FF);
+/// Colors of the steps of the running file.
+pub const STEP_CYAN: Rgba = hex(0x8AF3FF);
 pub const BLUE: Rgba = hex(0x9AA8FF);
-pub const PINK: Rgba = hex(0xFF9BE8);
+pub const STEP_PINK: Rgba = hex(0xFF9BE8);
 pub const PEACH: Rgba = hex(0xFFC98A);
-/// The gray both ends of the rim's colored arc fade into.
-pub const RIM_GRAY: Rgba = hex(0x4A4A4A);
 
-pub const GLOW_CYAN: Rgba = alpha(CYAN, 0.42);
-pub const GLOW_PINK: Rgba = alpha(PINK, 0.38);
+/// The steel blue and warm gray of the shimmer's band edges, as the check mark
+/// draws them.
+pub const CYAN: Rgba = hex(0x9FB4CC);
+pub const PINK: Rgba = hex(0xCBBBAA);
+
+/// The two halves of the main button's glow.
+pub const GLOW_CYAN: Rgba = alpha(MUTED, 0.2);
+pub const GLOW_PINK: Rgba = alpha(MUTED, 0.2);
 
 pub const FONT: &str = "Geist";
 pub const MONO: &str = "Geist Mono";

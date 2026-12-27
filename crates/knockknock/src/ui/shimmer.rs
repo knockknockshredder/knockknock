@@ -1,9 +1,9 @@
-//! The colored light that follows the pointer over the map, the main button and
+//! The split light that follows the pointer over the map, the main button and
 //! checked checkboxes. Values are those of the design's `cells()` and `draw()`.
 
 use std::f32::consts::TAU;
 
-use gpui_kit::{point, px, Bounds, PathBuilder, Pixels, Point, Rgba, Window};
+use gpui_kit::{point, px, Bounds, PathBuilder, Pixels, Rgba, Window};
 
 use super::theme;
 
@@ -46,6 +46,25 @@ impl Light {
     }
 }
 
+/// How far red trails and blue leads green, in periods of the bands.
+pub const SPLIT: f32 = 0.012;
+
+/// The one color rule of the shimmer: the same bands read three times, a
+/// `split` apart, so they are gray or white and only their edges turn steel
+/// blue or warm gray. `gain` and `extra` brighten or dim the map's squares.
+pub fn split_color(u: f32, split: f32, gain: f32, extra: f32) -> Rgba {
+    let r = map_light(u - split) * gain + extra;
+    let g = map_light(u) * gain + extra * 0.8;
+    let b = map_light(u + split) * gain + extra;
+    let channel = |v: f32| v.min(255.) / 255.;
+    Rgba {
+        r: channel(10. + 226. * r.powf(1.12)),
+        g: channel(12. + 228. * g),
+        b: channel(16. + 230. * b.powf(0.9)),
+        a: 1.,
+    }
+}
+
 fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     Rgba {
         r: a.r + (b.r - a.r) * t,
@@ -55,57 +74,18 @@ fn mix(a: Rgba, b: Rgba, t: f32) -> Rgba {
     }
 }
 
-/// The color at `at` on a line of `(position, color)` stops.
-fn gradient(stops: &[(f32, Rgba)], at: f32) -> Rgba {
-    let (first_at, first) = stops[0];
-    if at <= first_at {
-        return first;
-    }
-    stops
-        .windows(2)
-        .find(|pair| at <= pair[1].0)
-        .map_or(stops[stops.len() - 1].1, |pair| {
-            let span = (pair[1].0 - pair[0].0).max(f32::EPSILON);
-            mix(pair[0].1, pair[1].1, (at - pair[0].0) / span)
-        })
-}
-
-/// The rim's conic gradient; `turn` runs from 0 to 1 clockwise from the top.
-pub fn rim_color(turn: f32) -> Rgba {
-    use theme::{BLUE, CYAN, PEACH, PINK, RIM_GRAY, WHITE};
-    const STOPS: [(f32, Rgba); 16] = [
-        (0., RIM_GRAY),
-        (0.08, WHITE),
-        (0.148, CYAN),
-        (0.216, BLUE),
-        (0.284, PINK),
-        (0.352, PEACH),
-        (0.42, WHITE),
-        (0.52, RIM_GRAY),
-        (0.62, WHITE),
-        (0.68, PEACH),
-        (0.74, PINK),
-        (0.80, BLUE),
-        (0.86, CYAN),
-        (0.92, WHITE),
-        (1.0, RIM_GRAY),
-        (1.0, RIM_GRAY),
-    ];
-    gradient(&STOPS, turn.rem_euclid(1.))
-}
+/// The share of the split light in the main button's label; the rest is white,
+/// so the label stays near white wherever the light is.
+const LABEL_TRACE: f32 = 0.2;
 
 /// The color of the main button's label at `at` (0 to 100 across the text).
 pub fn label_color(at: f32, light_percent: f32) -> Rgba {
-    use theme::{BLUE, CYAN, PEACH, PINK, WHITE};
-    let from = light_percent - 34.;
-    let step = 68. / 5.;
-    let stops = [WHITE, CYAN, BLUE, PINK, PEACH, WHITE];
-    let stops: [(f32, Rgba); 6] = std::array::from_fn(|i| (from + step * i as f32, stops[i]));
-    gradient(&stops, at)
+    let band = split_color((at - light_percent) / 100., SPLIT, 1., 0.);
+    mix(theme::WHITE, band, LABEL_TRACE)
 }
 
-/// Brightness of the map along its moving bands.
-pub fn map_light(u: f32) -> f32 {
+/// Brightness of the shimmer along its moving bands.
+fn map_light(u: f32) -> f32 {
     const STOPS: [(f32, f32); 10] = [
         (0., 0.24),
         (0.14, 0.5),
@@ -128,6 +108,9 @@ pub fn map_light(u: f32) -> f32 {
     a.1 + (b.1 - a.1) * f * f * (3. - 2. * f)
 }
 
+/// Dims the rim's peaks to the map's light squares (their 95th percentile in a
+/// screenshot); a solid line at full light reads much brighter than squares.
+const RIM_GAIN: f32 = 0.85;
 /// Longest straight piece of a rim; shorter pieces give a smoother gradient.
 const SEGMENT: f32 = 6.;
 const CORNER_STEPS: usize = 6;
@@ -169,23 +152,30 @@ pub fn paint_rim(
     width: f32,
     light: Light,
 ) {
-    let center: Point<Pixels> = bounds.center();
     // The stroke is centered on its path, so pull the path in by half a width.
     let inner = bounds.dilate(px(-width / 2.));
     let points = outline(inner, radius - width / 2.);
     let offset = light.percent() / 100.;
+    let distance = |a: (f32, f32), b: (f32, f32)| (b.0 - a.0).hypot(b.1 - a.1);
+    let perimeter: f32 = points.windows(2).map(|p| distance(p[0], p[1])).sum();
+    let mut walked = 0.;
     for pair in points.windows(2) {
         let (a, b) = (pair[0], pair[1]);
-        let mid = ((a.0 + b.0) / 2., (a.1 + b.1) / 2.);
-        let angle = (mid.0 - f32::from(center.x)).atan2(f32::from(center.y) - mid.1);
+        let piece = distance(a, b);
+        // By distance, not by angle: an angle crowds the bands into the middle
+        // of a wide button, where their edges look like jumps.
+        let along = (walked + piece / 2.) / perimeter;
+        walked += piece;
         // Lengthen each piece a little so the joints do not show gaps.
-        let length = (b.0 - a.0).hypot(b.1 - a.1).max(f32::EPSILON);
+        let length = piece.max(f32::EPSILON);
         let (ux, uy) = ((b.0 - a.0) / length * 0.4, (b.1 - a.1) / length * 0.4);
         let mut path = PathBuilder::stroke(px(width));
         path.move_to(point(px(a.0 - ux), px(a.1 - uy)));
         path.line_to(point(px(b.0 + ux), px(b.1 + uy)));
         if let Ok(path) = path.build() {
-            window.paint_path(path, rim_color(angle / TAU - offset));
+            // Whole periods around the outline, so there is no seam.
+            let color = split_color(along - offset, SPLIT, RIM_GAIN, 0.);
+            window.paint_path(path, color);
         }
     }
 }
@@ -208,5 +198,34 @@ mod tests {
         assert_eq!(light.position, 0.9);
         light.aim = 0.1;
         assert!(!light.step(true), "reduced motion jumps");
+    }
+
+    /// WCAG relative luminance.
+    fn luminance(color: Rgba) -> f32 {
+        let linear = |v: f32| {
+            if v <= 0.040_45 {
+                v / 12.92
+            } else {
+                ((v + 0.055) / 1.055).powf(2.4)
+            }
+        };
+        0.2126 * linear(color.r) + 0.7152 * linear(color.g) + 0.0722 * linear(color.b)
+    }
+
+    #[test]
+    fn the_label_is_readable_wherever_the_light_is() {
+        // The top of the button's gradient is its lightest part.
+        let button = luminance(theme::BUTTON_TOP);
+        for position in 0..=1000 {
+            let light = Light {
+                position: position as f32 / 1000.,
+                ..Light::default()
+            };
+            for at in 0..=100 {
+                let label = luminance(label_color(at as f32, light.percent()));
+                let contrast = (label + 0.05) / (button + 0.05);
+                assert!(contrast >= 4.5, "{contrast} at {at}, light {position}");
+            }
+        }
     }
 }

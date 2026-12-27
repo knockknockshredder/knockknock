@@ -35,9 +35,9 @@ struct Line {
 }
 
 const STEPS: [(&str, Rgba); 4] = [
-    ("Overwriting", theme::CYAN),
+    ("Overwriting", theme::STEP_CYAN),
     ("Checking", theme::BLUE),
-    ("Renaming", theme::PINK),
+    ("Renaming", theme::STEP_PINK),
     ("Removing", theme::PEACH),
 ];
 
