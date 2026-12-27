@@ -82,9 +82,10 @@ fn window_button(
             this.window_control_area(area)
         })
         .on_click(move |event, window, cx| {
-            cx.stop_propagation();
-            // On Windows the pointer is already handled by the control area.
+            // On Windows the pointer is already handled by the control area,
+            // which acts only if the release is not stopped here.
             if !cfg!(target_os = "windows") || matches!(event, ClickEvent::Keyboard(_)) {
+                cx.stop_propagation();
                 action.run(window);
             }
         })
