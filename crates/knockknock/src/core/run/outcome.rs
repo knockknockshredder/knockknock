@@ -4,7 +4,7 @@
 use std::collections::HashSet;
 
 use knockknock_engine::shredder::root_execution::types::{RootResultDto, RootStatus, TargetKind};
-use knockknock_engine::shredder::types::WriteCheckOutcome;
+use knockknock_engine::shredder::types::{RecoverableReason, WriteCheckOutcome};
 
 use super::{trash, TrashLeft, UnknownItem};
 use crate::core::review::Run;
@@ -179,11 +179,21 @@ impl Tally {
         ]
         .iter()
         .any(|count| *count > 0);
+        // The folder of a profile stays, so only the reason tells that a
+        // removal inside it was not confirmed.
+        let unconfirmed = if removes {
+            !result.root_removed
+        } else {
+            result
+                .recoverable_reasons
+                .iter()
+                .any(|count| count.reason == RecoverableReason::RemovalNotConfirmed)
+        };
         let slot = match result.status {
             RootStatus::Failed => &mut self.not_deleted,
             RootStatus::NotStarted if processed => &mut self.stopped,
             RootStatus::NotStarted => &mut self.not_started,
-            _ if removes && !result.root_removed => &mut self.unconfirmed,
+            _ if unconfirmed => &mut self.unconfirmed,
             RootStatus::MayBeRecoverable => &mut self.may_be_recoverable,
             RootStatus::Overwritten => &mut self.overwritten,
         };
@@ -232,7 +242,7 @@ impl TrashLeft {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::core::run::blank;
+    use crate::core::run::{blank, ReasonCountDto};
 
     fn result(id: &str, status: RootStatus, removed: bool) -> RootResultDto {
         let mut result = blank(id, "", status, TargetKind::File);
@@ -268,6 +278,22 @@ mod tests {
                 links_removed: 0,
             }
         );
+    }
+
+    /// The folder of a profile stays, so only the reason tells that a file in
+    /// it may not be gone.
+    #[test]
+    fn an_unconfirmed_removal_in_a_profile_is_not_counted_as_removed() {
+        let mut profile = result("", RootStatus::MayBeRecoverable, false);
+        profile.recoverable_reasons = vec![ReasonCountDto {
+            reason: RecoverableReason::RemovalNotConfirmed,
+            count: 1,
+        }];
+        let mut tally = Tally::default();
+
+        tally.count(&profile, false);
+
+        assert_eq!((tally.unconfirmed, tally.may_be_recoverable), (1, 0));
     }
 
     #[test]
