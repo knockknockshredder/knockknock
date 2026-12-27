@@ -15,6 +15,7 @@ mod data_dir;
 #[cfg(test)]
 mod faults;
 pub mod pin;
+pub mod scan;
 pub mod settings;
 mod steps;
 pub mod vault;
