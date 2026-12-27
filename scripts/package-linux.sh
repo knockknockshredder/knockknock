@@ -149,6 +149,10 @@ bundle_lib() {
     cp "$copyright" "$appdir/usr/share/licenses/$soname/copyright"
     echo "licence:  $soname <- ${copyright}"
   else
+    if [ -n "${CI:-}" ]; then
+      echo "refusing: licence text not found for ${soname} (${path})" >&2
+      exit 1
+    fi
     echo "warning: licence text not found for ${soname} (${path})" >&2
   fi
 }
@@ -173,6 +177,9 @@ chmod +x "$appdir/AppRun" "$appdir/usr/bin/knockknock"
 if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate "$appdir/org.knockknockapp.shredder.desktop"
   echo "desktop-file-validate: ok"
+elif [ -n "${CI:-}" ]; then
+  echo "refusing: desktop-file-validate not available in CI" >&2
+  exit 1
 else
   echo "desktop-file-validate: not available, skipped"
 fi
