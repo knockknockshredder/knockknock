@@ -1,4 +1,4 @@
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
@@ -76,6 +76,7 @@ pub struct ItemView {
     pub kind: Kind,
     pub total_files: u64,
     pub counts: Counts,
+    pub awaiting: u64,
     pub state: ItemState,
 }
 
@@ -100,6 +101,7 @@ struct ItemSlot {
     kind: Kind,
     total_files: u64,
     counts: Counts,
+    awaiting: u64,
     state: ItemState,
     saw_file: bool,
     has_result: bool,
@@ -113,6 +115,7 @@ impl ItemSlot {
             kind: item.kind,
             total_files: item.files,
             counts: Counts::default(),
+            awaiting: 0,
             state: ItemState::Waiting,
             saw_file: false,
             has_result: false,
@@ -125,6 +128,7 @@ impl ItemSlot {
             kind: self.kind,
             total_files: self.total_files,
             counts: self.counts,
+            awaiting: self.awaiting,
             state: self.state,
         }
     }
@@ -145,7 +149,10 @@ pub struct RunProgress {
     trash_index: Option<usize>,
     phase: Phase,
     current: Option<Current>,
+    /// Files overwritten/checked but not yet reported with a File result.
+    awaiting: HashSet<Arc<Path>>,
     unplaced: Counts,
+    unplaced_awaiting: u64,
     total_files: u64,
     clean_end: bool,
 }
@@ -177,7 +184,9 @@ impl RunProgress {
             trash_index,
             phase: Phase::Starting,
             current: None,
+            awaiting: HashSet::new(),
             unplaced: Counts::default(),
+            unplaced_awaiting: 0,
             total_files,
             clean_end: false,
         }
@@ -238,6 +247,15 @@ impl RunProgress {
         items + self.unplaced.processed()
     }
 
+    pub fn gone_over(&self) -> u64 {
+        let items: u64 = self
+            .items
+            .iter()
+            .map(|item| item.counts.processed() + item.awaiting)
+            .sum();
+        items + self.unplaced.processed() + self.unplaced_awaiting
+    }
+
     pub fn total(&self) -> u64 {
         self.total_files
     }
@@ -258,7 +276,7 @@ impl RunProgress {
         if self.total_files == 0 {
             return 0;
         }
-        let processed = self.processed();
+        let processed = self.gone_over();
         let ratio = (processed.saturating_mul(100)) / self.total_files;
         ratio.min(100) as u8
     }
@@ -302,7 +320,91 @@ impl RunProgress {
         }
     }
 
+    fn is_awaiting_step(step: Step) -> bool {
+        matches!(step, Step::Overwriting { .. } | Step::Checking { .. })
+    }
+
+    fn make_awaiting(&mut self, path: Arc<Path>) {
+        if self.awaiting.contains(&path) {
+            return;
+        }
+        let lookup = self.lookup(path.as_ref());
+        match lookup {
+            Lookup::Item(index) => {
+                let item = &mut self.items[index];
+                if item.has_result {
+                    return;
+                }
+                item.awaiting += 1;
+                self.awaiting.insert(path);
+            }
+            Lookup::Trash => {
+                if let Some(index) = self.trash_index {
+                    let item = &mut self.items[index];
+                    if item.has_result {
+                        return;
+                    }
+                    item.awaiting += 1;
+                    self.awaiting.insert(path);
+                } else {
+                    self.unplaced_awaiting += 1;
+                    self.awaiting.insert(path);
+                }
+            }
+            Lookup::Unplaced => {
+                self.unplaced_awaiting += 1;
+                self.awaiting.insert(path);
+            }
+        }
+    }
+
+    fn take_awaiting(&mut self, path: &Path) {
+        if !self.awaiting.remove(path) {
+            return;
+        }
+        match self.lookup(path) {
+            Lookup::Item(index) => {
+                let item = &mut self.items[index];
+                if !item.has_result {
+                    item.awaiting = item.awaiting.saturating_sub(1);
+                }
+            }
+            Lookup::Trash => {
+                if let Some(index) = self.trash_index {
+                    let item = &mut self.items[index];
+                    if !item.has_result {
+                        item.awaiting = item.awaiting.saturating_sub(1);
+                    }
+                } else {
+                    self.unplaced_awaiting = self.unplaced_awaiting.saturating_sub(1);
+                }
+            }
+            Lookup::Unplaced => {
+                self.unplaced_awaiting = self.unplaced_awaiting.saturating_sub(1);
+            }
+        }
+    }
+
+    fn note_current_before(&mut self, path: &Path, next_step: Option<Step>) {
+        let Some(current) = self.current.clone() else {
+            return;
+        };
+        if !Self::is_awaiting_step(current.step) {
+            return;
+        }
+        let same_path = current.path.as_ref() == path;
+        let should_await = if same_path {
+            matches!(next_step, Some(Step::Renaming | Step::Removing))
+        } else {
+            true
+        };
+        if should_await {
+            self.make_awaiting(current.path);
+        }
+    }
+
     fn set_current(&mut self, path: Arc<Path>, step: Step) {
+        self.note_current_before(path.as_ref(), Some(step));
         self.current = Some(Current {
             path,
             step,
@@ -318,6 +420,7 @@ impl RunProgress {
                 current.bytes_total = total;
             }
             _ => {
+                self.note_current_before(path.as_ref(), Some(Step::Overwriting { size: total }));
                 self.current = Some(Current {
                     path,
                     // Progress implies an overwrite is happening.
@@ -339,6 +442,14 @@ impl RunProgress {
     }
 
     fn record_file(&mut self, path: &Path, outcome: FileOutcome) {
+        if self
+            .current
+            .as_ref()
+            .is_some_and(|current| current.path.as_ref() == path)
+        {
+            self.current = None;
+        }
+        self.take_awaiting(path);
         match self.lookup(path) {
             Lookup::Item(index) => {
                 let item = &mut self.items[index];
@@ -379,11 +490,17 @@ impl RunProgress {
         item.counts = Counts::from_result(result);
         item.state = ItemState::Done(done_from_status(result.status));
         item.has_result = true;
+        item.awaiting = 0;
     }
 
     fn finish(&mut self, finished: &Finished) {
         self.phase = Phase::Over;
         self.current = None;
+        self.awaiting.clear();
+        self.unplaced_awaiting = 0;
+        for item in &mut self.items {
+            item.awaiting = 0;
+        }
         let broke = matches!(&finished.end, End::Broke { .. });
         self.clean_end = !finished.stopped && !broke;
         let unknown = match &finished.end {
@@ -492,6 +609,7 @@ impl From<&ItemView> for crate::ui::map::Fate {
             overwritten: v.counts.overwritten,
             may_be_recoverable: v.counts.may_be_recoverable,
             not_deleted: v.counts.not_deleted,
+            awaiting: v.awaiting,
             working: matches!(v.state, ItemState::Working),
         }
     }

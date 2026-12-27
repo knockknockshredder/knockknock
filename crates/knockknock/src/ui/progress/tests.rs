@@ -658,3 +658,476 @@ fn hundred_thousand_items_million_file_events() {
     assert_eq!(p.processed(), 1_000_000);
     assert_eq!(p.percent(), 99);
 }
+
+#[test]
+fn folder_files_await_before_results() {
+    let mut p = RunProgress::new(vec![item("C:/folder", Kind::Folder, 5)]);
+    p.apply(&RunEvent::Started {
+        files: 5,
+        folders: 1,
+        profiles: 0,
+        trash: 0,
+    });
+    let mut last_percent = 0u8;
+    let mut last_gone = 0u64;
+    let paths: Vec<Arc<Path>> = (1..=5)
+        .map(|n| Arc::from(Path::new(&format!("C:/folder/{n}.txt")) as &Path))
+        .collect();
+    for (n, path) in paths.iter().enumerate() {
+        p.apply(&RunEvent::Step {
+            path: path.clone(),
+            step: Step::Overwriting { size: 10 },
+        });
+        p.apply(&RunEvent::Progress {
+            path: path.clone(),
+            pass: 1,
+            passes: 1,
+            done: 10,
+            total: 10,
+        });
+        p.apply(&RunEvent::Step {
+            path: path.clone(),
+            step: Step::Checking {
+                size: 10,
+                sample: false,
+            },
+        });
+        if n + 1 < paths.len() {
+            p.apply(&RunEvent::Step {
+                path: paths[n + 1].clone(),
+                step: Step::Overwriting { size: 10 },
+            });
+        } else {
+            p.apply(&RunEvent::Step {
+                path: path.clone(),
+                step: Step::Removing,
+            });
+        }
+        let gone = p.gone_over();
+        let percent = p.percent();
+        assert!(
+            gone >= last_gone,
+            "gone_over fell at file {}: {gone} < {last_gone}",
+            n + 1
+        );
+        assert!(
+            percent >= last_percent,
+            "percent fell at file {}: {percent} < {last_percent}",
+            n + 1
+        );
+        assert!(
+            percent <= 99,
+            "percent above 99 before finish at file {}",
+            n + 1
+        );
+        assert_eq!(p.processed(), 0, "no File result yet at file {}", n + 1);
+        last_gone = gone;
+        last_percent = percent;
+    }
+    assert_eq!(p.gone_over(), 5);
+    assert_eq!(p.percent(), 99);
+
+    for (n, path) in paths.iter().enumerate() {
+        p.apply(&RunEvent::File {
+            path: path.clone(),
+            outcome: FileOutcome::Overwritten,
+            recoverable: None,
+            failure: None,
+        });
+        let percent = p.percent();
+        let gone = p.gone_over();
+        assert!(percent >= last_percent, "percent fell on result {}", n + 1);
+        assert!(gone >= last_gone, "gone fell on result {}", n + 1);
+        assert!(percent <= 99);
+        last_percent = percent;
+        last_gone = gone;
+    }
+    assert_eq!(p.processed(), 5);
+    assert_eq!(p.gone_over(), 5);
+    p.apply(&RunEvent::Finished(Box::new(finished_reported(
+        vec![root("C:/folder", RootStatus::Overwritten, 5, 0, 0, 0)],
+        false,
+    ))));
+    assert_eq!(p.percent(), 100);
+    assert_eq!(p.gone_over(), 5);
+}
+
+#[test]
+fn repeated_step_and_streams_do_not_double_count() {
+    let mut p = RunProgress::new(vec![item("C:/a", Kind::Folder, 2)]);
+    p.apply(&RunEvent::Started {
+        files: 1,
+        folders: 1,
+        profiles: 0,
+        trash: 0,
+    });
+    let path: Arc<Path> = Arc::from(Path::new("C:/a/f.bin"));
+    p.apply(&RunEvent::Step {
+        path: path.clone(),
+        step: Step::Overwriting { size: 10 },
+    });
+    p.apply(&RunEvent::Progress {
+        path: path.clone(),
+        pass: 1,
+        passes: 2,
+        done: 10,
+        total: 10,
+    });
+    // stream/next pass reports overwriting again for same path
+    p.apply(&RunEvent::Step {
+        path: path.clone(),
+        step: Step::Overwriting { size: 10 },
+    });
+    p.apply(&RunEvent::Progress {
+        path: path.clone(),
+        pass: 2,
+        passes: 2,
+        done: 10,
+        total: 10,
+    });
+    p.apply(&RunEvent::Step {
+        path: path.clone(),
+        step: Step::Checking {
+            size: 10,
+            sample: false,
+        },
+    });
+    // repeated check
+    p.apply(&RunEvent::Step {
+        path: path.clone(),
+        step: Step::Checking {
+            size: 10,
+            sample: false,
+        },
+    });
+    // move to another path so it becomes awaiting
+    let other: Arc<Path> = Arc::from(Path::new("C:/a/other.bin"));
+    p.apply(&RunEvent::Step {
+        path: other,
+        step: Step::Overwriting { size: 1 },
+    });
+    assert_eq!(p.item(0).unwrap().awaiting, 1);
+    assert_eq!(p.gone_over(), 1);
+    // repeated step on original path after it was already awaiting must not add again
+    p.apply(&RunEvent::Step {
+        path: path.clone(),
+        step: Step::Removing,
+    });
+    // Only `other` is new: the engine has moved on from it.
+    assert_eq!(p.item(0).unwrap().awaiting, 2);
+    assert_eq!(p.gone_over(), 2);
+}
+
+#[test]
+fn file_failing_during_overwriting_counts_once() {
+    let mut p = RunProgress::new(vec![item("C:/a", Kind::Folder, 2)]);
+    p.apply(&RunEvent::Started {
+        files: 2,
+        folders: 1,
+        profiles: 0,
+        trash: 0,
+    });
+    let p1: Arc<Path> = Arc::from(Path::new("C:/a/bad.bin"));
+    let p2: Arc<Path> = Arc::from(Path::new("C:/a/good.bin"));
+    p.apply(&RunEvent::Step {
+        path: p1.clone(),
+        step: Step::Overwriting { size: 10 },
+    });
+    // failure reported as File while current is still overwriting
+    p.apply(&RunEvent::File {
+        path: p1.clone(),
+        outcome: FileOutcome::Failed,
+        recoverable: None,
+        failure: Some(ScanFailureReason::Io),
+    });
+    assert_eq!(p.processed(), 1);
+    assert_eq!(p.gone_over(), 1);
+    // next file overwrites; bad file must not become awaiting afterwards
+    p.apply(&RunEvent::Step {
+        path: p2.clone(),
+        step: Step::Overwriting { size: 10 },
+    });
+    p.apply(&RunEvent::Step {
+        path: p2.clone(),
+        step: Step::Checking {
+            size: 10,
+            sample: false,
+        },
+    });
+    p.apply(&RunEvent::Step {
+        path: p2.clone(),
+        step: Step::Removing,
+    });
+    assert_eq!(p.gone_over(), 2); // 1 failed processed + 1 awaiting
+    p.apply(&RunEvent::File {
+        path: p2,
+        outcome: FileOutcome::Overwritten,
+        recoverable: None,
+        failure: None,
+    });
+    assert_eq!(p.gone_over(), 2);
+    assert_eq!(p.processed(), 2);
+    let a = p.item(0).unwrap();
+    assert_eq!(a.counts.not_deleted, 1);
+    assert_eq!(a.counts.overwritten, 1);
+    assert_eq!(a.awaiting, 0);
+}
+
+#[test]
+fn item_result_clears_awaiting() {
+    let mut p = RunProgress::new(vec![item("C:/a", Kind::Folder, 2)]);
+    p.apply(&RunEvent::Started {
+        files: 2,
+        folders: 1,
+        profiles: 0,
+        trash: 0,
+    });
+    let p1: Arc<Path> = Arc::from(Path::new("C:/a/one"));
+    let p2: Arc<Path> = Arc::from(Path::new("C:/a/two"));
+    p.apply(&RunEvent::Step {
+        path: p1.clone(),
+        step: Step::Overwriting { size: 1 },
+    });
+    p.apply(&RunEvent::Step {
+        path: p2.clone(),
+        step: Step::Overwriting { size: 1 },
+    }); // p1 awaiting
+    p.apply(&RunEvent::Step {
+        path: p2.clone(),
+        step: Step::Checking {
+            size: 1,
+            sample: false,
+        },
+    });
+    p.apply(&RunEvent::Step {
+        path: p2.clone(),
+        step: Step::Removing,
+    }); // p2 awaiting
+    assert_eq!(p.item(0).unwrap().awaiting, 2);
+    assert_eq!(p.gone_over(), 2);
+    p.apply(&RunEvent::Item(Box::new(root(
+        "C:/a",
+        RootStatus::Overwritten,
+        2,
+        0,
+        0,
+        0,
+    ))));
+    assert_eq!(p.item(0).unwrap().awaiting, 0);
+    assert_eq!(p.gone_over(), 2);
+    // late File event after result must not change anything
+    p.apply(&RunEvent::File {
+        path: p1,
+        outcome: FileOutcome::Overwritten,
+        recoverable: None,
+        failure: None,
+    });
+    p.apply(&RunEvent::File {
+        path: p2,
+        outcome: FileOutcome::Overwritten,
+        recoverable: None,
+        failure: None,
+    });
+    let a = p.item(0).unwrap();
+    assert_eq!(a.counts.overwritten, 2);
+    assert_eq!(a.awaiting, 0);
+    assert_eq!(p.gone_over(), 2);
+}
+
+#[test]
+fn trash_and_unplaced_awaiting() {
+    let mut p = RunProgress::new(vec![trash(2)]);
+    p.apply(&RunEvent::Started {
+        files: 0,
+        folders: 0,
+        profiles: 0,
+        trash: 2,
+    });
+    let t1: Arc<Path> = Arc::from(Path::new("C:/$Recycle.Bin/S-1/x"));
+    let t2: Arc<Path> = Arc::from(Path::new("C:/$Recycle.Bin/S-1/y"));
+    p.apply(&RunEvent::Step {
+        path: t1.clone(),
+        step: Step::Overwriting { size: 1 },
+    });
+    p.apply(&RunEvent::Step {
+        path: t2.clone(),
+        step: Step::Overwriting { size: 1 },
+    });
+    assert_eq!(p.item(0).unwrap().awaiting, 1);
+    assert_eq!(p.gone_over(), 1);
+    p.apply(&RunEvent::Step {
+        path: t2.clone(),
+        step: Step::Removing,
+    });
+    assert_eq!(p.item(0).unwrap().awaiting, 2);
+    p.apply(&RunEvent::File {
+        path: t1,
+        outcome: FileOutcome::Overwritten,
+        recoverable: None,
+        failure: None,
+    });
+    assert_eq!(p.item(0).unwrap().awaiting, 1);
+    assert_eq!(p.processed(), 1);
+    assert_eq!(p.gone_over(), 2);
+
+    // unplaced (no trash item)
+    let mut p2 = RunProgress::new(vec![item("C:/a", Kind::File, 1)]);
+    p2.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    let u: Arc<Path> = Arc::from(Path::new("C:/other/u"));
+    p2.apply(&RunEvent::Step {
+        path: u.clone(),
+        step: Step::Overwriting { size: 1 },
+    });
+    p2.apply(&RunEvent::Step {
+        path: Arc::from(Path::new("C:/a")),
+        step: Step::Overwriting { size: 1 },
+    });
+    // C:/a is still being overwritten and does not count.
+    assert_eq!(p2.unplaced_awaiting, 1);
+    assert_eq!(p2.gone_over(), 1);
+    p2.apply(&RunEvent::File {
+        path: u,
+        outcome: FileOutcome::Overwritten,
+        recoverable: None,
+        failure: None,
+    });
+    assert_eq!(p2.unplaced_awaiting, 0);
+    assert_eq!(p2.unplaced().overwritten, 1);
+    assert_eq!(p2.gone_over(), 1);
+}
+
+#[test]
+fn folder_removal_not_counted() {
+    let mut p = RunProgress::new(vec![item("C:/folder", Kind::Folder, 1)]);
+    p.apply(&RunEvent::Started {
+        files: 0,
+        folders: 1,
+        profiles: 0,
+        trash: 0,
+    });
+    let dir: Arc<Path> = Arc::from(Path::new("C:/folder"));
+    // folder/link removal: first step is Removing -> must not become awaiting
+    p.apply(&RunEvent::Step {
+        path: dir.clone(),
+        step: Step::Removing,
+    });
+    let other: Arc<Path> = Arc::from(Path::new("C:/other"));
+    p.apply(&RunEvent::Step {
+        path: other,
+        step: Step::Removing,
+    });
+    assert_eq!(p.item(0).unwrap().awaiting, 0);
+    assert_eq!(p.gone_over(), 0);
+}
+
+#[test]
+fn awaiting_cleared_on_finish() {
+    let mut p = RunProgress::new(vec![item("C:/a", Kind::Folder, 2)]);
+    p.apply(&RunEvent::Started {
+        files: 2,
+        folders: 1,
+        profiles: 0,
+        trash: 0,
+    });
+    let p1: Arc<Path> = Arc::from(Path::new("C:/a/one"));
+    let p2: Arc<Path> = Arc::from(Path::new("C:/a/two"));
+    p.apply(&RunEvent::Step {
+        path: p1.clone(),
+        step: Step::Overwriting { size: 1 },
+    });
+    p.apply(&RunEvent::Step {
+        path: p2.clone(),
+        step: Step::Overwriting { size: 1 },
+    });
+    assert_eq!(p.gone_over(), 1);
+    p.apply(&RunEvent::Finished(Box::new(finished_broke(
+        vec![],
+        vec![UnknownItem {
+            target_id: "t".into(),
+            path: "C:/a".into(),
+        }],
+    ))));
+    assert_eq!(p.gone_over(), 0);
+    assert_eq!(p.item(0).unwrap().awaiting, 0);
+}
+
+#[test]
+fn hundred_thousand_files_awaiting_stays_fast() {
+    let items: Vec<ProgressItem> = (0..100_000u32)
+        .map(|n| ProgressItem {
+            path: Some(PathBuf::from(format!("C:/root/item{n}"))),
+            kind: Kind::File,
+            files: 1,
+            covered: false,
+        })
+        .collect();
+    let mut p = RunProgress::new(items);
+    p.apply(&RunEvent::Started {
+        files: 100_000,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    let t = Instant::now();
+    let mut last: Arc<Path> = Arc::from(Path::new("C:/root/item0"));
+    for i in 0..100_000u32 {
+        let path: Arc<Path> = Arc::from(Path::new(&format!("C:/root/item{i}")));
+        p.apply(&RunEvent::Step {
+            path: path.clone(),
+            step: Step::Overwriting { size: 1 },
+        });
+        p.apply(&RunEvent::Step {
+            path: path.clone(),
+            step: Step::Checking {
+                size: 1,
+                sample: false,
+            },
+        });
+        last = path;
+    }
+    p.apply(&RunEvent::Step {
+        path: last,
+        step: Step::Removing,
+    });
+    assert_eq!(p.gone_over(), 100_000);
+    assert_eq!(p.percent(), 99);
+    // Results come only after all files were written, as at the end of a folder.
+    for i in 0..100_000u32 {
+        p.apply(&file_event(
+            &format!("C:/root/item{i}"),
+            FileOutcome::Overwritten,
+        ));
+    }
+    assert_eq!((p.gone_over(), p.processed()), (100_000, 100_000));
+    let elapsed = t.elapsed();
+    eprintln!("100k awaiting files and results: {elapsed:?}");
+    assert!(elapsed.as_secs() < 10, "too slow: {elapsed:?}");
+}
+
+#[test]
+fn an_item_shows_its_awaiting_files() {
+    let mut p = RunProgress::new(vec![item("C:/a", Kind::Folder, 2)]);
+    p.apply(&RunEvent::Started {
+        files: 2,
+        folders: 1,
+        profiles: 0,
+        trash: 0,
+    });
+    let p1: Arc<Path> = Arc::from(Path::new("C:/a/one"));
+    let p2: Arc<Path> = Arc::from(Path::new("C:/a/two"));
+    p.apply(&RunEvent::Step {
+        path: p1.clone(),
+        step: Step::Overwriting { size: 1 },
+    });
+    p.apply(&RunEvent::Step {
+        path: p2.clone(),
+        step: Step::Overwriting { size: 1 },
+    });
+    let view = p.item(0).unwrap();
+    assert_eq!((view.processed(), view.awaiting), (0, 1));
+}

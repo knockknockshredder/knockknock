@@ -25,12 +25,14 @@ pub struct Fate {
     pub overwritten: u64,
     pub may_be_recoverable: u64,
     pub not_deleted: u64,
+    pub awaiting: u64,
     pub working: bool,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum CellState {
     Untouched,
+    Awaiting,
     Done,
     MayRemain,
     NotDeleted,
@@ -184,8 +186,8 @@ pub fn layout(
 /// State of one cell from known per-item outcomes.
 ///
 /// Assigns files from the item's first file on: not deleted first, then may be
-/// recoverable, then overwritten, then untouched. When in doubt it shows less
-/// done, never more.
+/// recoverable, then overwritten, then awaiting (gone over, no result yet),
+/// then untouched. When in doubt it shows less done, never more.
 pub fn state(
     cell: &Cell,
     cell_start: u64,
@@ -195,6 +197,7 @@ pub fn state(
 ) -> CellState {
     let mut any_not_deleted = false;
     let mut any_untouched = false;
+    let mut any_awaiting = false;
     let mut any_may_remain = false;
 
     let mut item = cell.item;
@@ -210,8 +213,10 @@ pub fn state(
             let mr = fate.may_be_recoverable.min(item_files.saturating_sub(nd));
             let ow = fate.overwritten.min(item_files.saturating_sub(nd + mr));
             let known = nd + mr + ow;
+            let aw = fate.awaiting.min(item_files.saturating_sub(known));
+            let gone_over = known + aw;
             // local ranges within item: [0,nd)=not_deleted, [nd,nd+mr)=may_remain,
-            // [nd+mr,known)=overwritten, [known,item_files)=untouched
+            // [nd+mr,known)=overwritten, [known,gone_over)=awaiting, [gone_over,item_files)=untouched
             let local_from = from - item_start;
             let local_to = to - item_start;
             if overlaps(local_from, local_to, 0, nd) {
@@ -220,7 +225,10 @@ pub fn state(
             if overlaps(local_from, local_to, nd, nd + mr) {
                 any_may_remain = true;
             }
-            if overlaps(local_from, local_to, known, item_files) {
+            if overlaps(local_from, local_to, known, gone_over) {
+                any_awaiting = true;
+            }
+            if overlaps(local_from, local_to, gone_over, item_files) {
                 any_untouched = true;
             }
             // overwritten only does not force any flag; it becomes Done if alone
@@ -235,6 +243,8 @@ pub fn state(
         CellState::NotDeleted
     } else if any_untouched {
         CellState::Untouched
+    } else if any_awaiting {
+        CellState::Awaiting
     } else if any_may_remain {
         CellState::MayRemain
     } else {
@@ -244,6 +254,10 @@ pub fn state(
 
 fn overlaps(from: u64, to: u64, start: u64, end: u64) -> bool {
     from < end && to > start
+}
+
+fn working_front_offset(offset: u64, fate: &Fate) -> u64 {
+    offset + fate.overwritten + fate.may_be_recoverable + fate.not_deleted + fate.awaiting
 }
 
 /// Files before each square, for lookups.
@@ -320,16 +334,15 @@ pub fn paint(
             .map(|(cell, &start)| state(cell, start, look.squares, look.offsets, fates))
             .collect()
     });
-    // Last processed square per working item, for glow.
+    // Last gone-over square per working item, for glow.
     let working_front: Option<Vec<Option<u64>>> = look.run.map(|fates| {
         let mut fronts = vec![None; look.squares.len()];
         for (index, fate) in fates.iter().enumerate() {
             if !fate.working {
                 continue;
             }
-            let processed = fate.overwritten + fate.may_be_recoverable + fate.not_deleted;
             let offset = look.offsets.get(index).copied().unwrap_or(0);
-            fronts[index] = Some(offset + processed);
+            fronts[index] = Some(working_front_offset(offset, fate));
         }
         fronts
     });
@@ -382,6 +395,10 @@ pub fn paint(
                     }
                     CellState::MayRemain => {
                         window.paint_quad(fill(bounds, theme::MAP_MAY_REMAIN));
+                        continue;
+                    }
+                    CellState::Awaiting => {
+                        window.paint_quad(fill(bounds, theme::MAP_AWAITING));
                         continue;
                     }
                     CellState::Done => {
@@ -517,6 +534,23 @@ mod tests {
             overwritten,
             may_be_recoverable,
             not_deleted,
+            awaiting: 0,
+            working,
+        }
+    }
+
+    fn fate_awaiting(
+        overwritten: u64,
+        may_be_recoverable: u64,
+        not_deleted: u64,
+        awaiting: u64,
+        working: bool,
+    ) -> Fate {
+        Fate {
+            overwritten,
+            may_be_recoverable,
+            not_deleted,
+            awaiting,
             working,
         }
     }
@@ -681,5 +715,41 @@ mod tests {
         let layout = layout(&squares, &[0..1, 1..2], 400., 100., true);
         assert!(!layout.cells.is_empty());
         assert_eq!(layout.panels.len(), 2);
+    }
+
+    #[test]
+    fn awaiting_state_sits_between_done_and_untouched() {
+        let squares = [square(10)];
+        let offsets = [0];
+        let layout = layout(&squares, std::slice::from_ref(&(0..1)), 200., 60., false);
+        // 3 overwritten, 2 awaiting, 5 untouched
+        let fates = [fate_awaiting(3, 0, 0, 2, true)];
+        let starts = cell_starts(&layout);
+        let states: Vec<CellState> = layout
+            .cells
+            .iter()
+            .zip(&starts)
+            .map(|(c, s)| state(c, *s, &squares, &offsets, &fates))
+            .collect();
+        assert!(states.contains(&CellState::Done));
+        assert!(states.contains(&CellState::Awaiting));
+        assert!(states.contains(&CellState::Untouched));
+        let last_done = states.iter().rposition(|s| *s == CellState::Done).unwrap();
+        let first_await = states
+            .iter()
+            .position(|s| *s == CellState::Awaiting)
+            .unwrap();
+        let first_untouched = states
+            .iter()
+            .position(|s| *s == CellState::Untouched)
+            .unwrap();
+        assert!(last_done < first_await);
+        assert!(first_await < first_untouched);
+    }
+
+    #[test]
+    fn working_front_includes_awaiting() {
+        let fate = fate_awaiting(3, 0, 0, 2, true);
+        assert_eq!(working_front_offset(10, &fate), 15);
     }
 }

@@ -91,6 +91,7 @@ impl Shredder {
                                 overwritten: 0,
                                 may_be_recoverable: 0,
                                 not_deleted: 0,
+                                awaiting: 0,
                                 working: false,
                             })
                     })
@@ -108,6 +109,7 @@ impl Shredder {
                             overwritten: done as u64,
                             may_be_recoverable: 0,
                             not_deleted: 0,
+                            awaiting: 0,
                             working: running && front >= before && front < before + files,
                         }
                     })

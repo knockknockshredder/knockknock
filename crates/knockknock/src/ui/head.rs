@@ -24,7 +24,7 @@ impl Shredder {
             };
             let sub = format!(
                 "{} of {}",
-                format::count(deletion.progress.processed()),
+                format::count(deletion.progress.gone_over()),
                 format::files(deletion.progress.total())
             );
             (heading, sub, false, true)

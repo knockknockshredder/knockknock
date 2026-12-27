@@ -46,6 +46,8 @@ pub const WHITE: Rgba = hex(0xFFFFFF);
 pub const ERROR: Rgba = hex(0xFF6B85);
 pub const MAP_NOT_DELETED: Rgba = hex(0xFF3355);
 pub const MAP_MAY_REMAIN: Rgba = hex(0x7A1E34);
+/// Files overwritten/checked but not yet reported with a final result.
+pub const MAP_AWAITING: Rgba = hex(0x5E5E5E);
 pub const MAY_REMAIN_TEXT: Rgba = hex(0xFF93A6);
 pub const BUTTON_TOP: Rgba = hex(0x2A2A2A);
 pub const BUTTON_BOTTOM: Rgba = hex(0x191919);
