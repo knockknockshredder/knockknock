@@ -4,20 +4,20 @@
 use std::path::PathBuf;
 
 use gpui_kit::test::TestWindowExt as _;
-use gpui_kit::{px, size, Bounds, Pixels, TestAppContext};
+use gpui_kit::{Bounds, Pixels, TestAppContext, px, size};
 
 use super::super::app::Page;
 use super::super::edit::tests::{
-    empty_computer, file, open, open_sized, path_item, preset, session, App_,
+    App_, empty_computer, file, open, open_sized, path_item, preset, session,
 };
 use super::super::modal::Modal;
 use super::super::session::Session;
 use super::Stage;
+use crate::core::DataDir;
 use crate::core::computer::Computer;
 use crate::core::pin::Pin;
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
-use crate::core::DataDir;
 
 const PIN: &str = "135790";
 
@@ -335,4 +335,16 @@ async fn the_delete_button_stays_clear_of_the_main_button_at_900_by_600(cx: &mut
 #[gpui_kit::test]
 async fn the_delete_button_stays_clear_of_the_main_button_at_1200_by_800(cx: &mut TestAppContext) {
     the_delete_button_stays_clear_at((1200., 800.), cx).await;
+}
+
+#[gpui_kit::test]
+async fn selection_stays_the_same_object_during_a_real_run(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let app = opened(fixture.session(), cx).await;
+    let before = app.read(cx, |view| view.selection.clone());
+    ask(&app, cx);
+    app.click(cx, "confirm-delete");
+    let _report = wait_for_report(&app, cx);
+    let after = app.read(cx, |view| view.selection.clone());
+    assert!(std::sync::Arc::ptr_eq(&before, &after));
 }

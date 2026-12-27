@@ -11,19 +11,20 @@ use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::channel;
 
 use gpui_kit::{
-    prelude::*, Context, Entity, FocusHandle, SharedString, Subscription, Task,
-    UniformListScrollHandle, Window,
+    Context, Entity, FocusHandle, SharedString, Subscription, Task, UniformListScrollHandle,
+    Window, prelude::*,
 };
 
-use self::summary::{included, summary, Facts, Summary};
+use self::summary::{Facts, Summary, included, summary};
 use super::app::Shredder;
 use super::deleting::Deletion;
 use super::modal::Modal;
 use super::pin_entry::{PinEntry, Submitted};
+use super::progress::{ProgressItem, RunProgress};
 use crate::core::pin::{CheckError, Protection};
 use crate::core::review::{ReviewError, Source, TakeError};
 use crate::core::run::{Consents, RunEvent, StartError};
-use crate::core::scan::{count, CancellationToken};
+use crate::core::scan::{CancellationToken, count};
 use crate::core::vault::PresetId;
 
 pub enum Stage {
@@ -294,6 +295,23 @@ impl Shredder {
         };
         confirm.starting = true;
 
+        let progress = RunProgress::new(self.selection.entries.iter().map(|entry| {
+            let item = &self.presets[entry.preset].items[entry.item];
+            ProgressItem {
+                path: match item {
+                    crate::core::vault::Item::Path { path, .. } => {
+                        Some(std::path::PathBuf::from(path))
+                    }
+                    crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
+                        Some(std::path::PathBuf::from(profile_path))
+                    }
+                    crate::core::vault::Item::RecycleBin => None,
+                },
+                kind: entry.kind,
+                files: entry.files,
+                covered: matches!(entry.note, Some(super::model::Note::Inside(_))),
+            }
+        }));
         let (events, received) = channel::<RunEvent>();
         let (answer, returned) = channel();
         let stopper = runner.clone();
@@ -301,7 +319,7 @@ impl Shredder {
         std::thread::spawn(move || {
             let _ = answer.send(runner.confirm(id, &selected, pin, consents, events));
         });
-        self.deletion = Some(Deletion::new(stopper, total));
+        self.deletion = Some(Deletion::new(stopper, total, progress));
         self.watch_run(received, returned, window, cx);
         cx.notify();
     }

@@ -1,15 +1,15 @@
 //! What runs off the interface thread: opening, counting, listing and saving.
 
 use std::collections::{HashSet, VecDeque};
-use std::sync::mpsc::{channel, Receiver};
 use std::sync::Arc;
+use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-use gpui_kit::{prelude::*, Context};
+use gpui_kit::{Context, prelude::*};
 
 use super::app::{Mode, Shredder};
 use super::format;
-use super::model::{browser_name, keep_selected, Key, Selection, Shown};
+use super::model::{Key, Selection, Shown, browser_name, keep_selected};
 use super::session::Session;
 use crate::core::computer::{Browser, Running};
 use crate::core::scan::{Event, Places, ScanId, Update};
@@ -44,6 +44,9 @@ impl Shredder {
 
     /// Takes the presets from the store again, keeping what is checked.
     pub(super) fn reload(&mut self, cx: &mut Context<Self>) {
+        if self.running() {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -75,6 +78,9 @@ impl Shredder {
 
     /// Recomputes everything that follows from the checked presets.
     pub(super) fn reselect(&mut self, cx: &mut Context<Self>) {
+        if self.running() {
+            return;
+        }
         self.selection = Arc::new(Selection::new(&self.presets, &self.selected, &self.scans));
         self.version += 1;
         self.hovered = None;
@@ -87,6 +93,9 @@ impl Shredder {
     /// Counts the checked presets, then what was never counted, and cancels the
     /// count before.
     pub(super) fn count(&mut self, cx: &mut Context<Self>) {
+        if self.running() {
+            return;
+        }
         let Some(session) = &self.session else {
             return;
         };
@@ -157,6 +166,9 @@ impl Shredder {
         keys: &[Key],
         cx: &mut Context<Self>,
     ) -> bool {
+        if self.running() {
+            return true;
+        }
         let Some(session) = &self.session else {
             return true;
         };

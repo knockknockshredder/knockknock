@@ -8,15 +8,16 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    div, prelude::*, px, uniform_list, Context, Entity, FontWeight, IntoElement, Role,
-    SharedString, Subscription, UniformListScrollHandle, Window,
+    Context, Entity, FontWeight, IntoElement, Role, SharedString, Subscription,
+    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
 };
 
 use super::app::Shredder;
 use super::format;
 use super::modal::Modal;
-use super::model::{reason_text, recoverable_text, trash_name, Scans};
+use super::model::{Scans, reason_text, recoverable_text, trash_name};
 use super::pin_entry::{PinEntry, Submitted};
+use super::progress::RunProgress;
 use super::theme;
 use super::work::POLL;
 use crate::core::pin::{CheckError, Pin};
@@ -38,6 +39,8 @@ pub struct Deletion {
     done: u64,
     /// The results of items so far.
     items: Vec<RootResultDto>,
+    /// Per-item run progress fed by events.
+    pub progress: RunProgress,
     /// A Stop was accepted.
     pub stopping: bool,
     /// Asked for when the run started with a PIN.
@@ -51,13 +54,14 @@ pub struct Deletion {
 }
 
 impl Deletion {
-    pub fn new(runner: Runner, total: Counts) -> Self {
+    pub fn new(runner: Runner, total: Counts, progress: RunProgress) -> Self {
         Self {
             runner,
             total,
             started: false,
             done: 0,
             items: Vec::new(),
+            progress,
             stopping: false,
             stop_pin: None,
             stop_note: None,
@@ -251,13 +255,15 @@ impl Shredder {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn_in(window, async move |this, cx| loop {
-            cx.background_executor().timer(POLL).await;
-            let going = this.update_in(cx, |this, window, cx| {
-                this.take_run_events(&events, &returned, window, cx)
-            });
-            if !matches!(going, Ok(true)) {
-                return;
+        cx.spawn_in(window, async move |this, cx| {
+            loop {
+                cx.background_executor().timer(POLL).await;
+                let going = this.update_in(cx, |this, window, cx| {
+                    this.take_run_events(&events, &returned, window, cx)
+                });
+                if !matches!(going, Ok(true)) {
+                    return;
+                }
             }
         })
         .detach();
@@ -280,6 +286,7 @@ impl Shredder {
             let Some(deletion) = &mut self.deletion else {
                 return false;
             };
+            deletion.progress.apply(&event);
             match event {
                 RunEvent::Started { .. } => {
                     deletion.started = true;
@@ -314,7 +321,9 @@ impl Shredder {
                     }
                     // Also when it broke off before the start was told.
                     self.close_modal(window, cx);
-                    self.reload_after_run(cx);
+                    // Keep selection stable until the report is closed.
+                    self.scans = Scans::default();
+                    cx.notify();
                 }
                 false
             }
@@ -333,13 +342,9 @@ impl Shredder {
         } else {
             "Finished"
         });
-        self.reload_after_run(cx);
-    }
-
-    fn reload_after_run(&mut self, cx: &mut Context<Self>) {
-        // What was counted may be gone.
+        // Keep selection stable until the report is closed.
         self.scans = Scans::default();
-        self.reload(cx);
+        cx.notify();
     }
 
     /// Asks the core to stop. It says whether it wants the PIN.
@@ -455,7 +460,7 @@ impl Shredder {
     pub(super) fn close_report(&mut self, cx: &mut Context<Self>) {
         if !self.deleting() {
             self.deletion = None;
-            cx.notify();
+            self.reload(cx);
         }
     }
 
