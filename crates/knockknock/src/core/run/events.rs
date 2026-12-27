@@ -71,7 +71,7 @@ pub enum RunEvent {
     /// The result of one selected item. The engine gives those of files and
     /// folders only when their whole deletion is over; a browser profile's
     /// follows as soon as that profile is done.
-    Item(RootResultDto),
+    Item(Box<RootResultDto>),
     /// A Stop was accepted.
     Stopping,
     /// The deletion is over and the free-space cleanup begins. An
@@ -308,6 +308,13 @@ mod tests {
             }
         ));
         assert_eq!(results.len(), 1000);
+    }
+
+    /// Every waiting event takes the room of the largest one, and most are
+    /// those of single files. Fails if a large one is not boxed.
+    #[test]
+    fn an_event_slot_stays_small() {
+        assert!(std::mem::size_of::<RunEvent>() <= 64);
     }
 
     /// How much waits in the channel when nobody reads until the end. The

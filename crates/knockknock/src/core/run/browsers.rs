@@ -98,7 +98,7 @@ impl Phase<'_> {
                     continue;
                 }
             };
-            let _ = self.events.send(RunEvent::Item(result.clone()));
+            let _ = self.events.send(RunEvent::Item(Box::new(result.clone())));
             items.push(result);
         }
         for guarded in around {
@@ -167,7 +167,7 @@ impl Phase<'_> {
                     .to_string(),
             });
         }
-        let _ = self.events.send(RunEvent::Item(result.clone()));
+        let _ = self.events.send(RunEvent::Item(Box::new(result.clone())));
         items.push(result);
     }
 

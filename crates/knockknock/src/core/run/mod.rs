@@ -415,7 +415,7 @@ impl Runner {
                 blank(&root.target_id, &root.path, status, root.kind)
             });
             for result in profiles.chain(chosen) {
-                let _ = events.send(RunEvent::Item(result.clone()));
+                let _ = events.send(RunEvent::Item(Box::new(result.clone())));
                 items.push(result);
             }
         }
@@ -445,7 +445,7 @@ impl Runner {
         } else if let Some(target) = &run.trash_target {
             // After a fault nothing more is started.
             let result = trash::item(target, RootStatus::NotStarted);
-            let _ = events.send(RunEvent::Item(result.clone()));
+            let _ = events.send(RunEvent::Item(Box::new(result.clone())));
             items.push(result);
         }
         // A Stop from here on is one of the cleanup: the deletion is over.
@@ -610,7 +610,7 @@ fn report(
     // Stable, so items of one status keep their order.
     batch.roots.sort_by_key(|root| Reverse(root.status));
     for root in &batch.roots {
-        let _ = events.send(RunEvent::Item(root.clone()));
+        let _ = events.send(RunEvent::Item(Box::new(root.clone())));
     }
     items.append(&mut batch.roots);
 }

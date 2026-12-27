@@ -83,7 +83,7 @@ impl Phase<'_> {
                 return;
             }
         };
-        let _ = self.events.send(RunEvent::Item(result.clone()));
+        let _ = self.events.send(RunEvent::Item(Box::new(result.clone())));
         items.push(result);
     }
 
