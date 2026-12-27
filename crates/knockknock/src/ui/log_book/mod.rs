@@ -142,7 +142,7 @@ pub enum PlainKind {
     Warning {
         path: Arc<Path>,
         detail: String,
-        number: u64,
+        number: Option<u64>,
     },
 }
 
@@ -155,8 +155,13 @@ impl PlainLine {
                 detail,
                 number,
             } => {
-                let shown = paths::display(path, mode, *number);
-                match paths::sanitize_detail(detail, path, mode, *number) {
+                let shown = match (mode, number) {
+                    (PathDisplay::Numbered, None) => "An item".to_owned(),
+                    (PathDisplay::Numbered, Some(n)) => paths::display(path, mode, *n),
+                    _ => paths::display(path, mode, number.unwrap_or(0)),
+                };
+                let sanitize_number = number.unwrap_or(0);
+                match paths::sanitize_detail(detail, path, mode, sanitize_number) {
                     Some(detail) if !detail.is_empty() => format!("{shown}: {detail}"),
                     _ => shown,
                 }
@@ -218,6 +223,7 @@ impl LogBook {
                 trash,
             } => {
                 self.pending_removal.clear();
+                self.stopped = false;
                 self.push_text(started_text(*files, *folders, *profiles, *trash));
             }
             RunEvent::Step { path, step } => {
@@ -248,9 +254,13 @@ impl LogBook {
                 }
             }
             RunEvent::Warning { path, detail } => {
-                let number = self.next_file_number;
-                // Warnings don't consume the file numbering sequence; use a stable
-                // number derived from position to keep Numbered mode non-leaking.
+                let number = self
+                    .open
+                    .get(path.as_ref())
+                    .and_then(|&idx| match &self.lines[idx] {
+                        Entry::File(file) => Some(file.number),
+                        _ => None,
+                    });
                 self.push_plain(PlainKind::Warning {
                     path: path.clone(),
                     detail: detail.clone(),
@@ -279,6 +289,12 @@ impl LogBook {
             }
             RunEvent::Finished(finished) => {
                 self.pending_removal.clear();
+                for index in self.open.values() {
+                    if let Some(Entry::File(file)) = self.lines.get_mut(*index) {
+                        file.current = None;
+                    }
+                }
+                self.open.clear();
                 self.push_text(finished_text(finished, self.stopped));
             }
         }

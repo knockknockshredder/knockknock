@@ -246,6 +246,62 @@ fn stop_and_finished_text() {
 }
 
 #[test]
+fn stopped_flag_resets_on_next_started() {
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::Stopping);
+    book.apply(&RunEvent::Finished(Box::new(finished(1, 0, 0, 1, true))));
+    // next run
+    book.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    book.apply(&file("C:/a.txt", FileOutcome::Overwritten, None, None));
+    book.apply(&RunEvent::Finished(Box::new(finished(1, 0, 0, 0, false))));
+
+    let plains = plain_lines(&book);
+    let last = plains.last().unwrap().render(PathDisplay::Full);
+    assert_eq!(last, "Finished: 1 file overwritten");
+}
+
+#[test]
+fn finished_closes_open_lines() {
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    book.apply(&step("C:/a.txt", Step::Overwriting { size: 10 }));
+    book.apply(&progress("C:/a.txt", 1, 1, 5, 10));
+    // interrupted: no File event
+    book.apply(&RunEvent::Finished(Box::new(finished_missing_totals())));
+
+    let files = file_lines(&book);
+    assert_eq!(files.len(), 1);
+    assert_eq!(files[0].outcome, None);
+    assert_eq!(files[0].current, None);
+
+    // next run same path must create a new line, not reuse the old one
+    book.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    book.apply(&step("C:/a.txt", Step::Overwriting { size: 10 }));
+    book.apply(&file("C:/a.txt", FileOutcome::Overwritten, None, None));
+
+    let files = file_lines(&book);
+    assert_eq!(files.len(), 2);
+    assert_eq!(files[0].outcome, None);
+    assert_eq!(files[1].outcome, Some(FileOutcome::Overwritten));
+    assert_eq!(files[1].number, 2);
+}
+
+#[test]
 fn missing_totals_says_incomplete() {
     let mut book = LogBook::new();
     book.apply(&RunEvent::Finished(Box::new(finished_missing_totals())));
@@ -294,12 +350,37 @@ fn warning_hides_path_and_sanitizes_detail() {
     let numbered = plain.render(PathDisplay::Numbered);
     assert!(!numbered.contains("secret"));
     assert!(!numbered.contains("name.txt"));
-    assert!(numbered.starts_with("File_"));
+    assert!(numbered.starts_with("An item"));
 
     let hidden = plain.render(PathDisplay::PartlyHidden);
     assert!(!hidden.contains("secret"));
     assert!(!hidden.contains("name.txt"));
     assert!(!hidden.contains(path));
+}
+
+#[test]
+fn warning_uses_open_file_number_or_an_item() {
+    let mut book = LogBook::new();
+    // no open line for this path
+    book.apply(&RunEvent::Warning {
+        path: arc("C:/Users/secret/name.txt"),
+        detail: "permission denied".to_owned(),
+    });
+    // open a file, then warn about it
+    book.apply(&step("C:/other.txt", Step::Overwriting { size: 1 }));
+    book.apply(&RunEvent::Warning {
+        path: arc("C:/other.txt"),
+        detail: "slow".to_owned(),
+    });
+
+    let plains = plain_lines(&book);
+    let first = plains[0].render(PathDisplay::Numbered);
+    assert!(first.starts_with("An item"));
+    assert!(!first.contains("File_"));
+
+    let second = plains[1].render(PathDisplay::Numbered);
+    assert!(second.contains("File_1"));
+    assert!(!second.contains("File_2"));
 }
 
 #[test]
@@ -424,6 +505,45 @@ fn path_display_all_modes_and_shapes() {
             assert!(hidden.len() < raw_s.len() + 10);
         }
     }
+}
+
+#[test]
+fn hidden_detail_rejects_path_parts_case_and_other_paths() {
+    let path = Path::new("C:/Users/Alice/secret/report.txt");
+    // parent folder/user name leak
+    assert!(
+        paths::sanitize_detail("cannot open Alice folder", path, PathDisplay::Numbered, 1)
+            .is_none()
+    );
+    // case-insensitive leak
+    assert!(
+        paths::sanitize_detail("cannot open SECRET file", path, PathDisplay::Numbered, 1).is_none()
+    );
+    // another path in detail
+    assert!(paths::sanitize_detail(
+        "renamed to D:\\temp\\other.txt",
+        path,
+        PathDisplay::Numbered,
+        1
+    )
+    .is_none());
+    // any slash/backslash
+    assert!(paths::sanitize_detail("see a/b", path, PathDisplay::PartlyHidden, 1).is_none());
+    // drive letter
+    assert!(paths::sanitize_detail("on C: drive", path, PathDisplay::PartlyHidden, 1).is_none());
+    // clean detail survives
+    let ok =
+        paths::sanitize_detail("permission denied", path, PathDisplay::PartlyHidden, 1).unwrap();
+    assert_eq!(ok, "permission denied");
+    // full path replaced then clean
+    let ok = paths::sanitize_detail(
+        "C:/Users/Alice/secret/report.txt: permission denied",
+        path,
+        PathDisplay::Numbered,
+        1,
+    )
+    .unwrap();
+    assert_eq!(ok, "File_1: permission denied");
 }
 
 #[test]

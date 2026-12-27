@@ -24,9 +24,8 @@ pub fn display(path: &Path, mode: PathDisplay, number: u64) -> String {
 }
 
 /// Hides the real path inside a detail string when the mode would hide it.
-/// Returns the detail unchanged for `Full`, otherwise replaces the raw path
-/// text when present; if the path still leaks or replacement is not possible,
-/// the detail is dropped.
+/// Returns the detail unchanged for `Full`. Otherwise replaces the full path,
+/// then drops the detail when any path-like content remains.
 pub fn sanitize_detail(
     detail: &str,
     path: &Path,
@@ -41,15 +40,13 @@ pub fn sanitize_detail(
     let mut out = detail.to_owned();
     for needle in path_forms(&raw) {
         if !needle.is_empty() && out.contains(&needle) {
-            out = out.replace(&needle, &shown);
+            out = out.replace(&needle, "\0");
         }
     }
-    // A remaining file-name component still gives the path away.
-    if path_leaks(&out, path) {
-        None
-    } else {
-        Some(out)
+    if has_path_markers(&out) || leaks_component(&out, path) {
+        return None;
     }
+    Some(out.replace('\0', &shown))
 }
 
 fn path_forms(raw: &str) -> Vec<String> {
@@ -63,18 +60,56 @@ fn path_forms(raw: &str) -> Vec<String> {
     forms
 }
 
-fn path_leaks(text: &str, path: &Path) -> bool {
-    let raw = path.to_string_lossy();
-    for needle in path_forms(&raw) {
-        if !needle.is_empty() && text.contains(&needle) {
+fn has_path_markers(text: &str) -> bool {
+    if text.contains('/') || text.contains('\\') {
+        return true;
+    }
+    let bytes = text.as_bytes();
+    for i in 0..bytes.len().saturating_sub(1) {
+        if bytes[i].is_ascii_alphabetic() && bytes[i + 1] == b':' {
             return true;
         }
     }
-    // The file name is the most recognizable part of a path.
-    if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
-        if name.len() >= 3 && text.contains(name) {
+    false
+}
+
+fn leaks_component(text: &str, path: &Path) -> bool {
+    let lower = text.to_lowercase();
+    for comp in path.components() {
+        let s = comp.as_os_str().to_string_lossy();
+        let s = s.trim_matches(|c| c == '/' || c == '\\');
+        if s.is_empty() || s == "." {
+            continue;
+        }
+        let comp_lower = s.to_lowercase();
+        let comp_lower = comp_lower.trim_end_matches(':');
+        if comp_lower.is_empty() {
+            continue;
+        }
+        if comp_lower.chars().count() <= 2 {
+            if contains_word(&lower, &comp_lower) {
+                return true;
+            }
+        } else if lower.contains(&comp_lower) {
             return true;
         }
+    }
+    false
+}
+
+fn contains_word(haystack: &str, needle: &str) -> bool {
+    let mut start = 0;
+    while let Some(pos) = haystack[start..].find(needle) {
+        let pos = start + pos;
+        let before = haystack[..pos].chars().next_back();
+        let after = haystack[pos + needle.len()..].chars().next();
+        let before_ok = before.map_or(true, |c| !c.is_alphanumeric());
+        let after_ok = after.map_or(true, |c| !c.is_alphanumeric());
+        if before_ok && after_ok {
+            return true;
+        }
+        let step = needle.chars().next().map_or(1, char::len_utf8);
+        start = pos + step;
     }
     false
 }
