@@ -1,11 +1,13 @@
 //! The PIN: what may be done without it, and the check that it was entered.
 
+mod attempts;
 mod files;
 mod secret;
 mod state;
 
 use std::io;
 use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use super::DataDir;
 
@@ -54,14 +56,82 @@ pub enum CreateError {
     Hash,
 }
 
+/// What a wrong PIN leaves.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AfterWrong {
+    TriesLeft(u32),
+    Wait(Duration),
+}
+
+#[derive(Debug, thiserror::Error)]
+pub enum CheckError {
+    #[error("no PIN has been chosen yet")]
+    NotChosen,
+    #[error("the PIN is needed")]
+    PinRequired,
+    #[error("wrong PIN")]
+    Wrong(AfterWrong),
+    /// Refused without checking or counting.
+    #[error("waiting")]
+    Waiting(Duration),
+    #[error("a PIN change is unfinished")]
+    ChangeUnfinished,
+    #[error(transparent)]
+    File(#[from] FileError),
+    #[error("not stored")]
+    NotStored(#[source] io::Error),
+}
+
+/// Seconds since 1970.
+type Clock = fn() -> u64;
+
 #[derive(Debug, Clone)]
 pub struct PinStore {
     dir: DataDir,
+    clock: Clock,
 }
 
 impl PinStore {
     pub fn new(dir: DataDir) -> Self {
-        Self { dir }
+        Self {
+            dir,
+            clock: system_time,
+        }
+    }
+
+    #[cfg(test)]
+    fn with_clock(dir: DataDir, clock: Clock) -> Self {
+        Self { dir, clock }
+    }
+
+    /// The one gate for whatever needs the PIN. With the PIN off it is granted
+    /// without one. Checking a PIN is slow by design.
+    pub fn authorize(&self, pin: Option<&Pin>) -> Result<Authorized, CheckError> {
+        let _guard = lock(&CHECK);
+        let hash = match state::read(&self.dir)? {
+            Stored::NeverChosen => return Err(CheckError::NotChosen),
+            Stored::Off => return Ok(Authorized(())),
+            Stored::On(hash) => Some(hash),
+            Stored::Changing => None,
+        };
+        let pin = pin.ok_or(CheckError::PinRequired)?;
+        if let Some(wait) = self.remaining_wait()? {
+            return Err(CheckError::Waiting(wait));
+        }
+        let hash = hash.ok_or(CheckError::ChangeUnfinished)?;
+        let if_wrong = attempts::count(&self.dir, (self.clock)())?;
+        let right =
+            bcrypt::verify(pin.digits(), &hash).map_err(|_| FileError::Damaged(files::PIN))?;
+        if !right {
+            return Err(CheckError::Wrong(if_wrong));
+        }
+        attempts::reset(&self.dir).map_err(CheckError::NotStored)?;
+        Ok(Authorized(()))
+    }
+
+    /// How long tries are still refused, for a countdown.
+    pub fn remaining_wait(&self) -> Result<Option<Duration>, CheckError> {
+        attempts::waiting(&self.dir, (self.clock)())
     }
 
     /// Whether the app asks for a PIN. An error counts as on: nothing is
@@ -76,6 +146,9 @@ impl PinStore {
         if matches!(state::read(&self.dir)?, Stored::On(_) | Stored::Changing) {
             return Err(CreateError::AlreadySet);
         }
+        // With no PIN there is nothing to have guessed at. This comes first, so
+        // that the new PIN never starts under an old wait.
+        attempts::reset(&self.dir).map_err(CreateError::NotStored)?;
         let hash = bcrypt::hash(pin.digits(), COST).map_err(|_| CreateError::Hash)?;
         // This one write turns protection on.
         let config = serde_json::json!({ "pin_hash": hash }).to_string();
@@ -97,6 +170,12 @@ impl PinStore {
             durable,
         })
     }
+}
+
+fn system_time() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |elapsed| elapsed.as_secs())
 }
 
 #[cfg(test)]

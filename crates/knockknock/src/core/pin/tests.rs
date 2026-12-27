@@ -3,6 +3,8 @@ use std::path::PathBuf;
 use super::files::faults::{fail, Step};
 use super::*;
 
+mod attempts;
+
 const PIN: &str = "123456";
 const OTHER: &str = "654321";
 

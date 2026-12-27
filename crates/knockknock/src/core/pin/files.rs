@@ -20,6 +20,8 @@ macro_rules! fault {
 pub const PIN: &str = "pin.json";
 /// "0" is the stored choice of no PIN. A stored hash overrides the file.
 pub const SWITCH: &str = "pin_enabled";
+/// The count of wrong tries and the current wait.
+pub const LOCKOUT: &str = "lockout.json";
 
 /// The file's text, or `None` if there is no such file.
 pub fn read(dir: &DataDir, name: &'static str) -> Result<Option<String>, FileError> {
@@ -57,6 +59,15 @@ pub fn write(dir: &DataDir, name: &'static str, content: &str) -> io::Result<()>
     FsSteps.sync_rename(&path)
 }
 
+/// Removes a file; a missing one is a success.
+pub fn remove(dir: &DataDir, name: &'static str) -> io::Result<()> {
+    fault!(Remove, name);
+    match fs::remove_file(dir.path().join(name)) {
+        Err(error) if error.kind() != io::ErrorKind::NotFound => Err(error),
+        _ => Ok(()),
+    }
+}
+
 /// Windows limits files in a user's folders to that user already.
 #[cfg_attr(not(unix), allow(unused_variables))]
 fn owner_only(path: &Path, mode: u32) -> io::Result<()> {
@@ -88,6 +99,7 @@ pub(super) mod faults {
         Rename,
         /// Making the rename durable; the new content is already in place.
         SyncRename,
+        Remove,
     }
 
     thread_local! {
