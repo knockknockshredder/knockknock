@@ -44,8 +44,16 @@ pub struct DataDir {
 #[derive(Debug, Default)]
 struct Busy {
     run: bool,
+    /// The changes of the PIN under way or waiting.
+    pin_changes: usize,
     /// The one store that may write or erase the saved list.
     list: Weak<()>,
+}
+
+/// Why no run of the folder may begin.
+pub(in crate::core) enum NoRun {
+    RunActive,
+    PinChanging,
 }
 
 /// The one run of the folder, until dropped.
@@ -54,6 +62,15 @@ pub(in crate::core) struct RunClaim(Arc<Mutex<Busy>>);
 impl Drop for RunClaim {
     fn drop(&mut self) {
         busy(&self.0).run = false;
+    }
+}
+
+/// Keeps every run from starting, until dropped.
+pub(in crate::core) struct PinChangeClaim(Arc<Mutex<Busy>>);
+
+impl Drop for PinChangeClaim {
+    fn drop(&mut self) {
+        busy(&self.0).pin_changes -= 1;
     }
 }
 
@@ -154,14 +171,29 @@ impl DataDir {
         }
     }
 
-    /// `None` while a run is under way.
-    pub(in crate::core) fn claim_run(&self) -> Option<RunClaim> {
+    /// A run and a change of the PIN keep each other out, under one lock, so
+    /// that neither can slip in between.
+    pub(in crate::core) fn claim_run(&self) -> Result<RunClaim, NoRun> {
+        let mut busy = busy(&self.busy);
+        if busy.run {
+            return Err(NoRun::RunActive);
+        }
+        if busy.pin_changes > 0 {
+            return Err(NoRun::PinChanging);
+        }
+        busy.run = true;
+        Ok(RunClaim(self.busy.clone()))
+    }
+
+    /// `None` while a run is under way. Changes queue among themselves at the
+    /// store, so any number of them may hold one.
+    pub(in crate::core) fn claim_pin_change(&self) -> Option<PinChangeClaim> {
         let mut busy = busy(&self.busy);
         if busy.run {
             return None;
         }
-        busy.run = true;
-        Some(RunClaim(self.busy.clone()))
+        busy.pin_changes += 1;
+        Some(PinChangeClaim(self.busy.clone()))
     }
 
     /// Whether `owner` is, or now becomes, the one that may write or erase the

@@ -38,6 +38,9 @@ pub enum ResetError {
     #[error("another store holds the saved list")]
     OtherStore,
     /// Nothing changed.
+    #[error("a run is active")]
+    RunActive,
+    /// Nothing changed.
     #[error("the saved list cannot be removed")]
     SavedList(#[source] VaultError),
     /// Nothing changed.

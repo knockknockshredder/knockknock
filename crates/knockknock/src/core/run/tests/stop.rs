@@ -1,6 +1,8 @@
 //! Stop: the PIN, the moment, and which run it reaches.
 
 use super::*;
+use crate::core::pin::{ForgotPinConfirmed, PinStore, ResetBy, ResetError};
+use crate::core::vault::{ChangePinError, TurnOffError, TurnOnError};
 
 fn stopping(events: &[RunEvent]) -> usize {
     events
@@ -151,4 +153,80 @@ fn a_stop_during_the_start_reaches_that_run() {
     // The next run has its own token.
     fixture.run(&review, None);
     assert!(!file.exists());
+}
+
+#[test]
+fn the_pin_cannot_be_changed_while_a_run_is_under_way() {
+    let fixture = Fixture::protected();
+    fixture.file("a.txt");
+    let pins = PinStore::new(fixture.dir.clone());
+    let proof = || pins.authorize(pin(PIN).as_ref()).unwrap();
+
+    let events = while_held(&fixture, pin(PIN), |runner| {
+        let presets = &fixture.presets;
+        let reset = presets.reset(ResetBy::ForgotPin(ForgotPinConfirmed));
+        assert!(matches!(reset, Err(ResetError::RunActive)));
+        let reset = presets.reset(ResetBy::Pin(proof()));
+        assert!(matches!(reset, Err(ResetError::RunActive)));
+        let turned_on = presets.turn_on(pin(WRONG).unwrap());
+        assert!(matches!(turned_on, Err(TurnOnError::RunActive)));
+        let turned_off = presets.turn_off(proof(), NoPinConfirmed);
+        assert!(matches!(turned_off, Err(TurnOffError::RunActive)));
+        let changed = presets.change_pin(proof(), &pin(PIN).unwrap(), pin(WRONG).unwrap());
+        assert!(matches!(changed, Err(ChangePinError::RunActive)));
+        assert_eq!(runner.stop(pin(PIN)).unwrap(), Stopped::Requested);
+    });
+
+    assert!(finished(&events).stopped);
+    // Free again once the run is over.
+    assert!(fixture.presets.turn_off(proof(), NoPinConfirmed).is_ok());
+}
+
+#[test]
+fn a_run_does_not_start_while_the_pin_is_being_changed() {
+    let fixture = Fixture::protected();
+    let file = fixture.file("a.txt");
+    let review = fixture.review();
+    let change = fixture.dir.claim_pin_change().unwrap();
+
+    let (result, events) = fixture.start(&review, pin(PIN));
+
+    assert!(matches!(result, Err(StartError::PinChanging)));
+    assert!(events.try_recv().is_err() && file.exists());
+    drop(change);
+    fixture.run(&review, pin(PIN));
+    assert!(!file.exists());
+}
+
+#[test]
+fn stop_asks_for_the_pin_the_run_started_with() {
+    let fixture = Fixture::protected();
+    let file = fixture.file("a.txt");
+    let replaced = format!(r#"{{"pin_hash":"{}"}}"#, bcrypt::hash(WRONG, 4).unwrap());
+
+    for stored in [replaced.as_str(), "damaged"] {
+        let original = fs::read(fixture.data("pin.json")).unwrap();
+        let events = while_held(&fixture, pin(PIN), |runner| {
+            fs::write(fixture.data("pin.json"), stored).unwrap();
+            assert!(matches!(runner.stop(None), Err(CheckError::PinRequired)));
+            let other = runner.stop(pin(WRONG));
+            assert!(matches!(other, Err(CheckError::Wrong(_))), "{other:?}");
+            assert_eq!(runner.stop(pin(PIN)).unwrap(), Stopped::Requested);
+        });
+        assert!(finished(&events).stopped && file.exists());
+        fs::write(fixture.data("pin.json"), original).unwrap();
+    }
+}
+
+#[test]
+fn a_run_started_without_protection_stops_without_a_pin() {
+    let fixture = Fixture::new();
+    fixture.file("a.txt");
+
+    let events = while_held(&fixture, None, |runner| {
+        fs::write(fixture.data("pin.json"), "damaged").unwrap();
+        assert_eq!(runner.stop(None).unwrap(), Stopped::Requested);
+    });
+
+    assert!(finished(&events).stopped);
 }

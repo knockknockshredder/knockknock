@@ -170,6 +170,24 @@ impl PinStore {
         })
     }
 
+    /// Ask once more for the PIN that `granted` was given for, whatever is
+    /// stored now; none if protection was off then. A wrong one counts and waits
+    /// as anywhere.
+    pub(in crate::core) fn check_again(
+        &self,
+        granted: &Authorized,
+        pin: Option<&Pin>,
+    ) -> Result<(), CheckError> {
+        let Some(hash) = &granted.hash else {
+            return Ok(());
+        };
+        let pin = pin.ok_or(CheckError::PinRequired)?;
+        let held = exclusive();
+        self.attempt(&held, || {
+            Ok::<_, CheckError>(matches(pin, hash)?.then_some(()))
+        })
+    }
+
     fn grant(&self, hash: Option<String>) -> Authorized {
         Authorized {
             dir: self.dir.path().to_path_buf(),

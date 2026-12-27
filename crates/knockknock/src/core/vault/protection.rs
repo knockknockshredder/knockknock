@@ -69,6 +69,8 @@ pub enum TurnOnError {
     NotOpen,
     #[error("another store holds the saved list")]
     OtherStore,
+    #[error("a run is active")]
+    RunActive,
     #[error("a list from before could not be removed")]
     OldList(#[source] VaultError),
     /// A saved list without a PIN is there. It is opened from a locked app.
@@ -98,6 +100,8 @@ pub struct PinChanged {
 pub enum ChangePinError {
     #[error("the presets are not open")]
     NotOpen,
+    #[error("a run is active")]
+    RunActive,
     #[error("this is not the current PIN")]
     WrongPin,
     #[error(transparent)]
@@ -111,6 +115,8 @@ pub enum ChangePinError {
 pub enum TurnOffError {
     #[error("the presets are not open")]
     NotOpen,
+    #[error("a run is active")]
+    RunActive,
     #[error(transparent)]
     Pin(#[from] CheckError),
     #[error("the PIN cannot be removed")]
@@ -242,6 +248,11 @@ impl PresetStore {
     /// PIN is stored only if it opens it. The way past it without that PIN is
     /// [`Self::reset`].
     pub fn turn_on(&self, pin: Pin) -> Result<TurnedOn, TurnOnError> {
+        let _no_run = self
+            .0
+            .dir
+            .claim_pin_change()
+            .ok_or(TurnOnError::RunActive)?;
         let writer = self.write();
         if !self.owns_list() {
             return Err(TurnOnError::OtherStore);
@@ -289,6 +300,11 @@ impl PresetStore {
         current: &Pin,
         new: Pin,
     ) -> Result<PinChanged, ChangePinError> {
+        let _no_run = self
+            .0
+            .dir
+            .claim_pin_change()
+            .ok_or(ChangePinError::RunActive)?;
         let writer = self.write();
         if !matches!(self.state().access, Access::Saved(_)) {
             return Err(ChangePinError::NotOpen);
@@ -341,6 +357,11 @@ impl PresetStore {
         authorized: Authorized,
         _: NoPinConfirmed,
     ) -> Result<Erased, TurnOffError> {
+        let _no_run = self
+            .0
+            .dir
+            .claim_pin_change()
+            .ok_or(TurnOffError::RunActive)?;
         let writer = self.write();
         if !matches!(self.state().access, Access::Saved(_)) {
             return Err(TurnOffError::NotOpen);
@@ -364,6 +385,7 @@ impl PresetStore {
     /// Erase the saved list and the PIN and start over, in any state. No file
     /// that a preset names is touched.
     pub fn reset(&self, by: ResetBy) -> Result<Erased, ResetError> {
+        let _no_run = self.0.dir.claim_pin_change().ok_or(ResetError::RunActive)?;
         let writer = self.write();
         if !self.owns_list() {
             return Err(ResetError::OtherStore);

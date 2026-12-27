@@ -46,9 +46,9 @@ use browsers::Browsers;
 use cleanup::{Clean, Removed};
 use trash::Trash;
 
-use super::data_dir::{Restart, RunClaim};
+use super::data_dir::{NoRun, Restart, RunClaim};
 use super::elevation::RestartError;
-use super::pin::{CheckError, Pin, PinStore};
+use super::pin::{Authorized, CheckError, Pin, PinStore};
 use super::review::{ReviewId, Reviews, Run, TakeError};
 use super::scan::{FailureReason, Protection};
 use super::vault::{Item, PresetId, PresetStore, SaveError};
@@ -62,6 +62,8 @@ const JOURNAL: &str = ".knockknock-journal.json";
 pub enum StartError {
     #[error("a run is active")]
     RunActive,
+    #[error("the PIN is being changed")]
+    PinChanging,
     #[error(transparent)]
     Lock(#[from] LockError),
     #[error(transparent)]
@@ -103,6 +105,9 @@ struct Active {
     /// Kept from every other run of the data folder.
     _claim: RunClaim,
     cancel: CancellationToken,
+    /// The check the run started with, which a Stop is held against. It holds
+    /// the hash of that PIN, not the PIN. `None` until the check is done.
+    started_with: Option<Arc<Authorized>>,
     /// Set once `Started` is sent, so that nothing comes before it.
     events: Option<Sender<RunEvent>>,
 }
@@ -198,9 +203,12 @@ impl Runner {
         // not lost.
         let slot = self.claim()?;
         shared.dir.lock()?;
-        // Dropped at once: neither the PIN nor the proof outlives the check.
-        drop(shared.pins.authorize(pin.as_ref())?);
+        let proof = shared.pins.authorize(pin.as_ref())?;
+        // The PIN does not outlive the check.
         drop(pin);
+        if let Some(active) = self.state().active.as_mut() {
+            active.started_with = Some(Arc::new(proof));
+        }
         shared.presets.flush()?;
         let journal = self.journal();
         self.finish_recovery(&journal)
@@ -211,14 +219,25 @@ impl Runner {
         Ok(())
     }
 
-    /// Stop the active run. With protection on this takes the PIN, with the
-    /// same counted tries and waits as anywhere; the run goes on meanwhile.
+    /// Stop the active run. If protection was on when it started, this takes
+    /// the PIN of that moment, with the same counted tries and waits as
+    /// anywhere, whatever is stored by now; the run goes on meanwhile.
     /// Checking it is slow, so call this off the interface thread.
     pub fn stop(&self, pin: Option<Pin>) -> Result<Stopped, CheckError> {
         let Some(run) = self.active() else {
             return Ok(Stopped::NothingRunning);
         };
-        drop(self.0.pins.authorize(pin.as_ref())?);
+        let started_with = self
+            .state()
+            .active
+            .as_ref()
+            .filter(|active| active.run == run)
+            .and_then(|active| active.started_with.clone());
+        match started_with {
+            Some(proof) => self.0.pins.check_again(&proof, pin.as_ref())?,
+            // Still starting. The stored PIN cannot be changed meanwhile.
+            None => drop(self.0.pins.authorize(pin.as_ref())?),
+        }
         Ok(self.cancel(run))
     }
 
@@ -235,7 +254,10 @@ impl Runner {
             return Err(LockError::Restarting.into());
         }
         // Before the token: a refused run must not replace the running one's.
-        let claim = self.0.dir.claim_run().ok_or(StartError::RunActive)?;
+        let claim = self.0.dir.claim_run().map_err(|refused| match refused {
+            NoRun::RunActive => StartError::RunActive,
+            NoRun::PinChanging => StartError::PinChanging,
+        })?;
         state.runs += 1;
         // The engine's free-space cleanup reads this one.
         let cancel = begin_global_operation();
@@ -243,6 +265,7 @@ impl Runner {
             run: state.runs,
             _claim: claim,
             cancel: cancel.clone(),
+            started_with: None,
             events: None,
         });
         Ok(Slot {
