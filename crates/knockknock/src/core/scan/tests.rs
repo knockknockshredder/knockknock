@@ -208,8 +208,14 @@ fn an_unreadable_folder_is_not_shown_as_empty() {
             ..tally(1, 1)
         }
     );
-    assert_eq!(whole.state, State::Partial);
-    assert_eq!(whole.tally, gap);
+    if cfg!(target_os = "macos") {
+        // The protection check opens a folder there, as deletion does.
+        assert_eq!(whole.state, State::Refused(FailureReason::PermissionDenied));
+        assert_eq!(whole.tally, Tally::default());
+    } else {
+        assert_eq!(whole.state, State::Partial);
+        assert_eq!(whole.tally, gap);
+    }
     assert_eq!(listed.unwrap().children[0].tally, Some(gap));
     assert_eq!(inside, Err(FailureReason::PermissionDenied));
 }
