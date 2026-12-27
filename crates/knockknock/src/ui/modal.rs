@@ -13,6 +13,7 @@ use super::app::Shredder;
 use super::confirm::Confirm;
 use super::rename::Rename;
 use super::settings_page::ProtectionOffDialog;
+use super::stop_dialog::StopDialog;
 use super::theme;
 
 pub enum Modal {
@@ -21,6 +22,7 @@ pub enum Modal {
     /// Boxed: far larger than the others.
     Confirm(Box<Confirm>),
     ProtectionOff(ProtectionOffDialog),
+    Stop(StopDialog),
 }
 
 /// As long a preset name as the design lets one be typed.
@@ -96,14 +98,20 @@ impl Shredder {
         let field = match &modal {
             Modal::Add(panel) => panel.name_field(),
             Modal::Rename(rename) => Some(rename.input.clone()),
-            Modal::Confirm(_) | Modal::ProtectionOff(_) => None,
+            Modal::Confirm(_) | Modal::ProtectionOff(_) | Modal::Stop(_) => None,
+        };
+        let stop_field = match &modal {
+            Modal::Stop(dialog) => Some(dialog.field.clone()),
+            _ => None,
         };
         let protection_cancel = match &modal {
             Modal::ProtectionOff(dialog) => Some(dialog.cancel_focus.clone()),
             _ => None,
         };
         self.modal = Some(modal);
-        if let Some(field) = field {
+        if let Some(field) = stop_field {
+            field.update(cx, |field, cx| field.focus(window, cx));
+        } else if let Some(field) = field {
             field.update(cx, |field, cx| field.focus(window, cx));
         } else if let Some(focus) = protection_cancel {
             focus.focus(window, cx);
@@ -141,6 +149,7 @@ impl Shredder {
             Modal::ProtectionOff(dialog) => {
                 return Some(self.render_protection_off(dialog, window, cx))
             }
+            Modal::Stop(dialog) => return Some(self.render_stop_dialog(dialog, cx)),
             Modal::Add(panel) => (
                 self.panel_title(panel),
                 560.,

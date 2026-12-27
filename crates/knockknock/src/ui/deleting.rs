@@ -9,7 +9,7 @@ use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
     div, prelude::*, px, uniform_list, Context, Entity, FontWeight, IntoElement, Role,
-    SharedString, Subscription, UniformListScrollHandle, Window,
+    SharedString, UniformListScrollHandle, Window,
 };
 
 use super::app::Shredder;
@@ -18,6 +18,7 @@ use super::modal::Modal;
 use super::model::{reason_text, recoverable_text, trash_name, Scans};
 use super::pin_entry::{PinEntry, Submitted};
 use super::progress::{Counts as FileCounts, DoneState, RunProgress};
+use super::stop_dialog::StopDialog;
 use super::theme;
 use super::work::POLL;
 use crate::core::pin::{CheckError, Pin};
@@ -43,14 +44,13 @@ pub struct Deletion {
     pub progress: RunProgress,
     /// A Stop was accepted.
     pub stopping: bool,
-    /// Asked for when the run started with a PIN.
-    pub stop_pin: Option<Entity<PinEntry>>,
+    /// The core has not yet said whether this Stop needs the PIN.
+    stop_asked: bool,
     pub(super) stop_note: Option<SharedString>,
     /// The end, as lines of text. `None` while the run goes on.
     pub report: Option<Vec<SharedString>>,
     stopped: bool,
     scroll: UniformListScrollHandle,
-    _subscription: Option<Subscription>,
 }
 
 impl Deletion {
@@ -63,12 +63,11 @@ impl Deletion {
             items: Vec::new(),
             progress,
             stopping: false,
-            stop_pin: None,
+            stop_asked: false,
             stop_note: None,
             report: None,
             stopped: false,
             scroll: UniformListScrollHandle::new(),
-            _subscription: None,
         }
     }
 
@@ -359,7 +358,7 @@ impl Shredder {
                 self.followed_item = None;
             }
             if let RunEvent::Finished(finished) = event {
-                self.finish_deletion(*finished, cx);
+                self.finish_deletion(*finished, window, cx);
             } else {
                 cx.notify();
             }
@@ -381,8 +380,11 @@ impl Shredder {
                             "The run broke off. What happened to the items is unknown".into(),
                         ]);
                     }
-                    // Also when it broke off before the start was told.
-                    self.close_modal(window, cx);
+                    // The confirmation is still open when it broke off before
+                    // the start was told.
+                    if matches!(self.modal, Some(Modal::Stop(_) | Modal::Confirm(_))) {
+                        self.close_modal(window, cx);
+                    }
                     // Keep selection stable until the report is closed.
                     self.scans = Scans::default();
                     cx.notify();
@@ -392,7 +394,7 @@ impl Shredder {
         }
     }
 
-    fn finish_deletion(&mut self, finished: Finished, cx: &mut Context<Self>) {
+    fn finish_deletion(&mut self, finished: Finished, window: &mut Window, cx: &mut Context<Self>) {
         let clean = !finished.stopped
             && matches!(finished.end, End::Reported { .. })
             && finished.totals.is_some_and(|t| {
@@ -403,8 +405,10 @@ impl Shredder {
         let lines = report(&finished);
         if let Some(deletion) = &mut self.deletion {
             deletion.stopped = finished.stopped;
-            deletion.stop_pin = None;
             deletion.report = Some(lines);
+        }
+        if matches!(self.modal, Some(Modal::Stop(_))) {
+            self.close_modal(window, cx);
         }
         let auto_clear = self.session.as_ref().is_some_and(|s| {
             crate::core::settings::SettingsStore::load(s.dir.clone())
@@ -442,47 +446,74 @@ impl Shredder {
         .detach();
     }
 
+    fn stop_dialog_field(&self) -> Option<Entity<PinEntry>> {
+        match &self.modal {
+            Some(Modal::Stop(dialog)) => Some(dialog.field.clone()),
+            _ => None,
+        }
+    }
+
+    fn open_stop_dialog(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(pins) = self.session.as_ref().map(|session| session.pins.clone()) else {
+            return;
+        };
+        let field = cx.new(|cx| PinEntry::new("PIN to stop", pins, window, cx));
+        field.update(cx, |field, cx| {
+            field.watch_wait(cx);
+        });
+        let subscription = cx.subscribe_in(&field, window, |this, _, _: &Submitted, window, cx| {
+            this.submit_stop_pin(window, cx)
+        });
+        let cancel_focus = cx.focus_handle().tab_stop(true);
+        self.open_modal(
+            Modal::Stop(StopDialog {
+                field,
+                note: None,
+                cancel_focus,
+                _subscription: subscription,
+            }),
+            window,
+            cx,
+        );
+    }
+
     fn stop_answered(
         &mut self,
         answer: Result<Stopped, CheckError>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let Some(pins) = self.session.as_ref().map(|session| session.pins.clone()) else {
-            return;
-        };
         let Some(deletion) = &mut self.deletion else {
             return;
         };
-        if let Some(field) = &deletion.stop_pin {
-            field.update(cx, |field, cx| field.set_checking(false, cx));
-        }
-        match answer {
-            Ok(Stopped::Requested) => {
-                deletion.stopping = true;
-                deletion.stop_pin = None;
-                deletion.stop_note = None;
-            }
+        deletion.stop_asked = false;
+        let running = deletion.running();
+        match &answer {
+            Ok(Stopped::Requested) => deletion.stopping = true,
             // The run had not claimed its place yet, or has ended.
             Ok(Stopped::NothingRunning) => {
                 deletion.stop_note = Some("Nothing to stop yet. Try again".into());
             }
-            Ok(Stopped::AlreadyFinished) => {}
+            Ok(Stopped::AlreadyFinished) | Err(_) => {}
+        }
+        let field = self.stop_dialog_field();
+        if let Some(field) = &field {
+            field.update(cx, |field, cx| field.set_checking(false, cx));
+        }
+        match answer {
+            Ok(_) => {
+                if field.is_some() {
+                    self.close_modal(window, cx);
+                }
+            }
             Err(CheckError::PinRequired) => {
-                let field = cx.new(|cx| PinEntry::new("PIN to stop", pins, window, cx));
-                field.update(cx, |field, cx| {
-                    field.watch_wait(cx);
-                    field.focus(window, cx);
-                });
-                deletion._subscription = Some(cx.subscribe_in(
-                    &field,
-                    window,
-                    |this, _, _: &Submitted, window, cx| this.press_stop(window, cx),
-                ));
-                deletion.stop_pin = Some(field);
+                // The run may have ended while the core was asked.
+                if field.is_none() && running {
+                    self.open_stop_dialog(window, cx);
+                }
             }
             Err(CheckError::Wrong(after)) => {
-                if let Some(field) = &deletion.stop_pin {
+                if let Some(field) = field {
                     field.update(cx, |field, cx| {
                         field.wrong(after, cx);
                         field.watch_wait(cx);
@@ -490,42 +521,63 @@ impl Shredder {
                 }
             }
             Err(CheckError::Waiting(wait)) => {
-                if let Some(field) = &deletion.stop_pin {
+                if let Some(field) = field {
                     field.update(cx, |field, cx| field.wait_for(wait, cx));
                 }
             }
-            Err(_) => deletion.stop_note = Some("Couldn't check the PIN".into()),
+            Err(_) => {
+                let note = Some("Couldn't check the PIN".into());
+                if let Some(Modal::Stop(dialog)) = &mut self.modal {
+                    dialog.note = note;
+                } else if let Some(deletion) = &mut self.deletion {
+                    deletion.stop_note = note;
+                }
+            }
         }
         cx.notify();
     }
 
-    /// The Stop button, and Enter in its PIN field.
+    /// The footer Stop button.
     pub(super) fn press_stop(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        let field = self
-            .deletion
-            .as_ref()
-            .and_then(|deletion| deletion.stop_pin.clone());
-        let pin = match field {
-            None => None,
-            Some(field) => {
-                let ready = field.read(cx).is_complete(cx) && !field.read(cx).is_waiting();
-                let pin = ready.then(|| {
-                    field.update(cx, |field, cx| {
-                        let pin = field.take(window, cx);
-                        field.set_checking(pin.is_some(), cx);
-                        pin
-                    })
-                });
-                match pin.flatten() {
-                    Some(pin) => Some(pin),
-                    None => {
-                        field.update(cx, |field, cx| field.focus(window, cx));
-                        return;
-                    }
-                }
-            }
+        // One question at a time, and a PIN being typed is kept.
+        if self.stop_dialog_field().is_some() {
+            return;
+        }
+        let Some(deletion) = &mut self.deletion else {
+            return;
         };
-        self.stop_deletion(pin, window, cx);
+        if deletion.stop_asked {
+            return;
+        }
+        deletion.stop_asked = true;
+        deletion.stop_note = None;
+        self.stop_deletion(None, window, cx);
+    }
+
+    /// Stop or Enter in the stop dialog.
+    pub(super) fn submit_stop_pin(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let Some(field) = self.stop_dialog_field() else {
+            return;
+        };
+        let ready = field.read(cx).is_complete(cx)
+            && !field.read(cx).is_waiting()
+            && !field.read(cx).is_checking();
+        let pin = ready.then(|| {
+            field.update(cx, |field, cx| {
+                let pin = field.take(window, cx);
+                field.set_checking(pin.is_some(), cx);
+                pin
+            })
+        });
+        match pin.flatten() {
+            Some(pin) => {
+                if let Some(Modal::Stop(dialog)) = &mut self.modal {
+                    dialog.note = None;
+                }
+                self.stop_deletion(Some(pin), window, cx);
+            }
+            None => field.update(cx, |field, cx| field.focus(window, cx)),
+        }
     }
 
     /// Leaves the result of a finished run.
@@ -537,17 +589,10 @@ impl Shredder {
     }
 
     pub(super) fn render_stop_line(&self, deletion: &Deletion) -> impl IntoElement {
-        let has_pin = deletion.stop_pin.is_some();
         let has_note = deletion.stop_note.is_some();
         div()
             .flex_none()
-            .when(has_pin || has_note, |this| this.px(px(28.)))
-            .children(
-                deletion
-                    .stop_pin
-                    .clone()
-                    .map(|field| div().mt(px(12.)).max_w(px(320.)).child(field)),
-            )
+            .when(has_note, |this| this.px(px(28.)))
             .children(
                 deletion
                     .stop_note

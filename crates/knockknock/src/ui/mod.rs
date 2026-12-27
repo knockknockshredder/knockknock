@@ -35,6 +35,7 @@ pub mod session;
 mod settings_page;
 mod shimmer;
 mod sidebar;
+mod stop_dialog;
 pub mod theme;
 mod title_bar;
 mod work;

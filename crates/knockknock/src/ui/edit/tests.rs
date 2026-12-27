@@ -150,7 +150,10 @@ impl App_ {
                 super::super::add_panel::Target::New { error, .. } => *error,
                 super::super::add_panel::Target::Preset(_) => None,
             },
-            Some(Modal::Confirm(_)) | Some(Modal::ProtectionOff(_)) | None => None,
+            Some(Modal::Confirm(_))
+            | Some(Modal::ProtectionOff(_))
+            | Some(Modal::Stop(_))
+            | None => None,
         })
     }
 

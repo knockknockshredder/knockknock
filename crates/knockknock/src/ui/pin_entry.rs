@@ -104,6 +104,10 @@ impl PinEntry {
         self.wait.is_some()
     }
 
+    pub fn is_checking(&self) -> bool {
+        self.checking
+    }
+
     /// Takes the PIN and empties the field. `None` if it is no PIN.
     pub fn take(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<Pin> {
         let typed = {

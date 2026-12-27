@@ -372,9 +372,11 @@ async fn stop_asks_for_pin_wrong_pin_keeps_running_right_pin_stops(cx: &mut Test
     // Stop asks for the PIN.
     app.click(cx, "main-button");
     app.wait(cx, |view| {
-        view.deletion
-            .as_ref()
-            .is_some_and(|d| d.stop_pin.is_some() || d.stop_note.is_some() || !d.running())
+        matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+            || view
+                .deletion
+                .as_ref()
+                .is_some_and(|d| d.stop_note.is_some() || !d.running())
     });
     let running = app.read(cx, |view| view.deleting());
     if !running {
@@ -387,18 +389,19 @@ async fn stop_asks_for_pin_wrong_pin_keeps_running_right_pin_stops(cx: &mut Test
         return;
     }
     assert!(app.read(cx, |view| {
-        view.deletion.as_ref().is_some_and(|d| d.stop_pin.is_some())
+        matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
     }));
 
     // Wrong PIN: shown, run goes on.
     enter_pin(&app, cx, "000000");
     app.act(cx, |window, cx| window.press("enter", cx));
     app.wait(cx, |view| {
-        view.deletion.as_ref().is_some_and(|d| d.stop_pin.is_some())
+        matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
     });
     cx.executor().run_until_parked();
-    let field = app.read(cx, |view| {
-        view.deletion.as_ref().unwrap().stop_pin.clone().unwrap()
+    let field = app.read(cx, |view| match &view.modal {
+        Some(super::super::modal::Modal::Stop(dialog)) => dialog.field.clone(),
+        _ => panic!("stop dialog not open"),
     });
     let msg = cx.update(|cx| field.read(cx).shown().unwrap_or_default());
     assert!(msg.contains("Wrong PIN"), "{msg}");
@@ -415,6 +418,10 @@ async fn stop_asks_for_pin_wrong_pin_keeps_running_right_pin_stops(cx: &mut Test
     app.read(cx, |view| {
         let deletion = view.deletion.as_ref().unwrap();
         assert!(deletion.stopping || deletion.report.is_some());
+        assert!(!matches!(
+            view.modal,
+            Some(super::super::modal::Modal::Stop(_))
+        ));
     });
     assert!(neighbour.exists());
 }
@@ -438,10 +445,10 @@ async fn a_run_locks_the_presets_and_stops_through_the_core(cx: &mut TestAppCont
     // Stop asks for the PIN the run started with.
     app.click(cx, "main-button");
     app.wait(cx, |view| {
-        view.deletion.as_ref().is_some_and(|d| d.stop_pin.is_some())
+        matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
     });
     enter_pin(&app, cx, PIN);
-    app.click(cx, "main-button");
+    app.click(cx, "stop-confirm");
     app.wait(cx, |view| {
         view.deletion.as_ref().is_some_and(|d| d.stopping)
     });
@@ -453,6 +460,122 @@ async fn a_run_locks_the_presets_and_stops_through_the_core(cx: &mut TestAppCont
         report.iter().all(|line| line.starts_with("Not started")),
         "{report:?}"
     );
+}
+
+/// What is typed in the open Stop dialog.
+fn stop_text(app: &App_, cx: &mut TestAppContext) -> String {
+    let field = app.read(cx, |view| match &view.modal {
+        Some(super::super::modal::Modal::Stop(dialog)) => dialog.field.clone(),
+        _ => panic!("stop dialog not open"),
+    });
+    cx.update(|cx| field.read(cx).input().read(cx).text().to_string())
+}
+
+#[gpui_kit::test]
+async fn a_run_that_breaks_off_before_its_start_closes_the_confirmation(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let app = opened(fixture.session(), cx).await;
+    ask(&app, cx);
+    app.update(cx, |view, window, cx| {
+        let runner = view.session.as_ref().unwrap().runner.clone();
+        view.deletion = Some(crate::ui::deleting::Deletion::new(
+            runner,
+            Default::default(),
+            crate::ui::progress::RunProgress::new([]),
+        ));
+        // Both senders are gone, as after a thread that broke off.
+        let (_, events) = std::sync::mpsc::channel();
+        let (_, returned) = std::sync::mpsc::channel();
+        view.watch_run(events, returned, window, cx);
+    });
+    let report = wait_for_report(&app, cx);
+    assert!(report[0].contains("broke off"), "{report:?}");
+    assert!(app.read(cx, |view| view.modal.is_none()));
+    assert!(fixture.untouched());
+}
+
+#[gpui_kit::test]
+async fn stop_without_pin_does_not_ask(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let app = opened(session, cx).await;
+    ask(&app, cx);
+    let held = fixture.computer.hold_runs();
+    app.click(cx, "confirm-delete");
+    app.wait(cx, |view| view.deletion.as_ref().is_some_and(|d| d.started));
+    app.click(cx, "main-button");
+    app.wait(cx, |view| {
+        view.deletion.as_ref().is_some_and(|d| d.stopping)
+    });
+    assert!(app.read(cx, |view| {
+        !matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+    }));
+    drop(held);
+    let report = wait_for_report(&app, cx);
+    assert!(fixture.untouched(), "{report:?}");
+}
+
+#[gpui_kit::test]
+async fn stop_dialog_esc_cancel_reopen_and_run_end(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let app = opened(fixture.session_with_pin(), cx).await;
+    ask(&app, cx);
+    enter_pin(&app, cx, PIN);
+    let held = fixture.computer.hold_runs();
+    app.click(cx, "confirm-delete");
+    app.wait(cx, |view| view.deletion.as_ref().is_some_and(|d| d.started));
+
+    // Open stop dialog.
+    app.click(cx, "main-button");
+    app.wait(cx, |view| {
+        matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+    });
+
+    // Esc closes it, run goes on.
+    app.act(cx, |window, cx| window.press("escape", cx));
+    app.wait(cx, |view| {
+        !matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+    });
+    assert!(app.read(cx, |view| view.deleting()));
+
+    // Cancel closes it, run goes on.
+    app.click(cx, "main-button");
+    app.wait(cx, |view| {
+        matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+    });
+    app.click(cx, "stop-cancel");
+    app.wait(cx, |view| {
+        !matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+    });
+    assert!(app.read(cx, |view| view.deleting()));
+
+    // A second press on Stop keeps the PIN being typed.
+    app.click(cx, "main-button");
+    app.wait(cx, |view| {
+        matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+    });
+    enter_pin(&app, cx, "12");
+    app.update(cx, |view, window, cx| view.press_stop(window, cx));
+    assert_eq!(stop_text(&app, cx), "12");
+
+    // A dialog opened again starts empty.
+    app.act(cx, |window, cx| window.press("escape", cx));
+    app.click(cx, "main-button");
+    app.wait(cx, |view| {
+        matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+    });
+    assert_eq!(stop_text(&app, cx), "");
+
+    // Run ends while the dialog is open -> dialog closes.
+    drop(held);
+    app.wait(cx, |view| {
+        !matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+            && view.deletion.as_ref().is_some_and(|d| !d.running())
+    });
+    let report = app.read(cx, |view| {
+        view.deletion.as_ref().unwrap().report.clone().unwrap()
+    });
+    assert!(!report.is_empty());
 }
 
 /// Where the element with this id is on screen.
