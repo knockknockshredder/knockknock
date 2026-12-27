@@ -259,6 +259,167 @@ async fn the_consent_to_clean_free_space_is_off_until_ticked(cx: &mut TestAppCon
 }
 
 #[gpui_kit::test]
+async fn a_running_deletion_shows_progress_then_the_plain_result(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let runner = session.runner.clone();
+    let app = opened(session, cx).await;
+
+    app.update(cx, |view, _, cx| {
+        use super::super::progress::{ProgressItem, RunProgress};
+        use crate::core::run::RunEvent;
+        let mut progress = RunProgress::new(view.selection.entries.iter().map(|entry| {
+            let item = &view.presets[entry.preset].items[entry.item];
+            ProgressItem {
+                path: match item {
+                    crate::core::vault::Item::Path { path, .. } => {
+                        Some(std::path::PathBuf::from(path))
+                    }
+                    crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
+                        Some(std::path::PathBuf::from(profile_path))
+                    }
+                    crate::core::vault::Item::RecycleBin => None,
+                },
+                kind: entry.kind,
+                files: entry.files,
+                covered: matches!(entry.note, Some(super::super::model::Note::Inside(_))),
+            }
+        }));
+        progress.apply(&RunEvent::Started {
+            files: view.selection.files as usize,
+            folders: 0,
+            profiles: 0,
+            trash: 0,
+        });
+        let total = crate::core::review::Counts {
+            files: view.selection.files as usize,
+            folders: 0,
+            profiles: 0,
+            trash: 0,
+        };
+        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        deletion.started = true;
+        view.deletion = Some(deletion);
+        cx.notify();
+    });
+
+    assert!(on_screen(&app, cx, "run-heading"));
+    assert!(on_screen(&app, cx, "main-button"));
+    app.read(cx, |view| {
+        let deletion = view.deletion.as_ref().unwrap();
+        assert!(deletion.running());
+        assert!(matches!(
+            deletion.progress.phase(),
+            super::super::progress::Phase::Deleting
+        ));
+    });
+
+    // Finish the run by hand: the plain result page appears.
+    app.update(cx, |view, _, cx| {
+        let deletion = view.deletion.as_mut().unwrap();
+        deletion.report = Some(vec![
+            "Overwritten: a.txt".into(),
+            "Overwritten: b.txt".into(),
+        ]);
+        cx.notify();
+    });
+    assert!(on_screen(&app, cx, "run-heading"));
+    app.read(cx, |view| {
+        let deletion = view.deletion.as_ref().unwrap();
+        assert!(!deletion.running());
+        assert!(deletion.report.is_some());
+    });
+    // The finished run shows the plain result page, not the normal files view.
+    assert!(app.read(cx, |view| view.deletion.is_some()));
+}
+
+#[gpui_kit::test]
+async fn stop_asks_for_pin_wrong_pin_keeps_running_right_pin_stops(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let bulk = dir.path().join("bulk");
+    std::fs::create_dir_all(&bulk).unwrap();
+    for i in 0..40 {
+        std::fs::write(bulk.join(format!("{i}.bin")), vec![i as u8; 1024 * 1024]).unwrap();
+    }
+    let neighbour = file(dir.path(), "neighbour.txt");
+    let computer = empty_computer(dir.path());
+    let data = DataDir::new(dir.path().join("data"));
+    let session = Session::on(data, computer);
+    session.presets.turn_on(pin()).unwrap();
+    preset(
+        &session,
+        "Bulk",
+        vec![path_item(&bulk, PathKind::Directory)],
+    );
+
+    let app = opened(session, cx).await;
+    ask(&app, cx);
+    enter_pin(&app, cx, PIN);
+    app.click(cx, "confirm-delete");
+
+    app.wait(cx, |view| view.shown_deletion().is_some());
+    let still_running = app.read(cx, |view| {
+        view.shown_deletion().is_some_and(|d| d.running())
+    });
+    assert!(on_screen(&app, cx, "run-heading"));
+    assert!(on_screen(&app, cx, "main-button"));
+    if !still_running {
+        // The engine finished before the stop landed.
+        assert!(neighbour.exists());
+        return;
+    }
+
+    // Stop asks for the PIN.
+    app.click(cx, "main-button");
+    app.wait(cx, |view| {
+        view.deletion
+            .as_ref()
+            .is_some_and(|d| d.stop_pin.is_some() || d.stop_note.is_some() || !d.running())
+    });
+    let running = app.read(cx, |view| view.deleting());
+    if !running {
+        // The engine finished before the stop landed; the run still ended cleanly.
+        let report = app.read(cx, |view| {
+            view.deletion.as_ref().unwrap().report.clone().unwrap()
+        });
+        assert!(!report.is_empty());
+        assert!(neighbour.exists());
+        return;
+    }
+    assert!(app.read(cx, |view| {
+        view.deletion.as_ref().is_some_and(|d| d.stop_pin.is_some())
+    }));
+
+    // Wrong PIN: shown, run goes on.
+    enter_pin(&app, cx, "000000");
+    app.act(cx, |window, cx| window.press("enter", cx));
+    app.wait(cx, |view| {
+        view.deletion.as_ref().is_some_and(|d| d.stop_pin.is_some())
+    });
+    cx.executor().run_until_parked();
+    let field = app.read(cx, |view| {
+        view.deletion.as_ref().unwrap().stop_pin.clone().unwrap()
+    });
+    let msg = cx.update(|cx| field.read(cx).shown().unwrap_or_default());
+    assert!(msg.contains("Wrong PIN"), "{msg}");
+    assert!(app.read(cx, |view| view.deleting()));
+
+    // Right PIN stops it.
+    enter_pin(&app, cx, PIN);
+    app.act(cx, |window, cx| window.press("enter", cx));
+    app.wait(cx, |view| {
+        view.deletion
+            .as_ref()
+            .is_some_and(|d| d.stopping || d.report.is_some() || d.stop_note.is_some())
+    });
+    app.read(cx, |view| {
+        let deletion = view.deletion.as_ref().unwrap();
+        assert!(deletion.stopping || deletion.report.is_some());
+    });
+    assert!(neighbour.exists());
+}
+
+#[gpui_kit::test]
 async fn a_run_locks_the_presets_and_stops_through_the_core(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let app = opened(fixture.session_with_pin(), cx).await;

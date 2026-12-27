@@ -238,12 +238,17 @@ impl Shredder {
 
     fn render_files(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let empty = self.selection.entries.is_empty();
+        let stop_line = self
+            .shown_deletion()
+            .filter(|d| d.running())
+            .map(|deletion| self.render_stop_line(deletion));
         div()
             .flex_1()
             .min_h_0()
             .flex()
             .flex_col()
             .child(self.render_head(short, cx))
+            .children(stop_line)
             .map(|this| {
                 if empty {
                     this.child(self.render_empty(cx))
@@ -284,7 +289,14 @@ impl Render for Shredder {
             .flex()
             .flex_col()
             .map(|this| match self.page {
-                // A real run takes the page until it is closed.
+                // A finished run keeps its result list until closed.
+                _ if self.shown_deletion().is_some_and(|d| d.running()) => this
+                    .child(self.render_files(short, cx))
+                    .when(self.log_open, |this| {
+                        this.child(self.render_terminal(if short { 170. } else { 250. }, cx))
+                    })
+                    .child(self.render_notices(cx))
+                    .child(self.render_footer(cx)),
                 _ if self.shown_deletion().is_some() => this
                     .children(
                         self.shown_deletion()

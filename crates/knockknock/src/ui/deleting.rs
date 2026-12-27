@@ -8,14 +8,14 @@ use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::{
-    Context, Entity, FontWeight, IntoElement, Role, SharedString, Subscription,
-    UniformListScrollHandle, Window, div, prelude::*, px, uniform_list,
+    div, prelude::*, px, uniform_list, Context, Entity, FontWeight, IntoElement, Role,
+    SharedString, Subscription, UniformListScrollHandle, Window,
 };
 
 use super::app::Shredder;
 use super::format;
 use super::modal::Modal;
-use super::model::{Scans, reason_text, recoverable_text, trash_name};
+use super::model::{reason_text, recoverable_text, trash_name, Scans};
 use super::pin_entry::{PinEntry, Submitted};
 use super::progress::RunProgress;
 use super::theme;
@@ -45,7 +45,7 @@ pub struct Deletion {
     pub stopping: bool,
     /// Asked for when the run started with a PIN.
     pub stop_pin: Option<Entity<PinEntry>>,
-    stop_note: Option<SharedString>,
+    pub(super) stop_note: Option<SharedString>,
     /// The end, as lines of text. `None` while the run goes on.
     pub report: Option<Vec<SharedString>>,
     stopped: bool,
@@ -255,15 +255,13 @@ impl Shredder {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        cx.spawn_in(window, async move |this, cx| {
-            loop {
-                cx.background_executor().timer(POLL).await;
-                let going = this.update_in(cx, |this, window, cx| {
-                    this.take_run_events(&events, &returned, window, cx)
-                });
-                if !matches!(going, Ok(true)) {
-                    return;
-                }
+        cx.spawn_in(window, async move |this, cx| loop {
+            cx.background_executor().timer(POLL).await;
+            let going = this.update_in(cx, |this, window, cx| {
+                this.take_run_events(&events, &returned, window, cx)
+            });
+            if !matches!(going, Ok(true)) {
+                return;
             }
         })
         .detach();
@@ -464,6 +462,26 @@ impl Shredder {
         }
     }
 
+    pub(super) fn render_stop_line(&self, deletion: &Deletion) -> impl IntoElement {
+        let has_pin = deletion.stop_pin.is_some();
+        let has_note = deletion.stop_note.is_some();
+        div()
+            .flex_none()
+            .when(has_pin || has_note, |this| this.px(px(28.)))
+            .children(
+                deletion
+                    .stop_pin
+                    .clone()
+                    .map(|field| div().mt(px(12.)).max_w(px(320.)).child(field)),
+            )
+            .children(
+                deletion
+                    .stop_note
+                    .clone()
+                    .map(|note| div().mt(px(6.)).text_color(theme::ERROR).child(note)),
+            )
+    }
+
     pub(super) fn render_deletion(
         &self,
         deletion: &Deletion,
@@ -494,19 +512,6 @@ impl Shredder {
                     .child(heading),
             )
             .child(div().flex_none().text_color(theme::MUTED).child(progress))
-            .children(
-                deletion
-                    .stop_pin
-                    .clone()
-                    .map(|field| div().flex_none().mt(px(12.)).max_w(px(320.)).child(field)),
-            )
-            .children(deletion.stop_note.clone().map(|note| {
-                div()
-                    .flex_none()
-                    .mt(px(6.))
-                    .text_color(theme::ERROR)
-                    .child(note)
-            }))
             .child(
                 div()
                     .id("run-results")
