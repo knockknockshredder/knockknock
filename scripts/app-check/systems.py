@@ -55,7 +55,7 @@ class X11(System):
     def screenshot(self, window_png, screen_png):
         # The window itself, not the screen: the app's window has 32 bits per
         # pixel, and X leaves its area undefined when the 24 bit root is read.
-        run("import", "-window", self.id, "-alpha", "off", str(window_png))
+        run("import", "-window", self.id, str(window_png))
 
     def info(self, name):
         lines = run("xwininfo", "-id", self.id).splitlines()
