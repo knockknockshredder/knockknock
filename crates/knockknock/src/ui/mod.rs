@@ -18,6 +18,8 @@ mod gate;
 mod head;
 mod list;
 mod log;
+#[allow(dead_code)] // the next change uses it
+mod log_book;
 mod map;
 mod map_view;
 mod modal;
