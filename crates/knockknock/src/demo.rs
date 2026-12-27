@@ -4,16 +4,19 @@
 //!
 //! It has no browser profile and no Trash: the core would look for those on the
 //! computer itself.
+//!
+//! With `--start <screen>` it opens one of the screens before the presets
+//! instead, from a folder of that screen's own inside the demo folder.
 
 use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
-use crate::core::pin::{NoPinConfirmed, Protection};
+use crate::core::pin::{NoPinConfirmed, Pin, Protection};
 use crate::core::vault::{Item, Mode, PathKind, PresetStore};
 use crate::core::DataDir;
-use crate::ui::session::{self, Gate, Session};
+use crate::ui::session::{self, Failure, Gate, Session};
 
 /// Rows of the preset the frame times are measured with, as before.
 const LARGE: u64 = 100_000;
@@ -23,6 +26,70 @@ const DONE: &str = "files.done";
 pub fn folder(mut args: impl Iterator<Item = OsString>) -> Option<PathBuf> {
     args.find(|arg| arg == "--demo")?;
     args.next().map(PathBuf::from)
+}
+
+pub fn screen(mut args: impl Iterator<Item = OsString>) -> Option<String> {
+    args.find(|arg| arg == "--start")?;
+    args.next()?.into_string().ok()
+}
+
+/// The PIN of the demo folders that have one.
+const PIN: &str = "123456";
+const SCREENS: &str = "first, locked, wait, list, damaged, unreadable or running";
+
+/// The core as `screen` finds it, set up afresh at every start.
+pub fn start_on(folder: &Path, screen: &str) -> Result<Result<Session, Failure>, String> {
+    let io = |error: io::Error| error.to_string();
+    if screen == "running" {
+        return Ok(Err(Failure::AlreadyRunning));
+    }
+    let folder = folder.join(format!("start-{screen}"));
+    let folder = std::path::absolute(folder).map_err(io)?;
+    fs::create_dir_all(&folder).map_err(io)?;
+    // Only what an earlier start of this screen may have left.
+    for name in ["pin.json", "pin_enabled", "lockout.json", "vault.json"] {
+        let path = folder.join(name);
+        if path.is_dir() {
+            fs::remove_dir(path).map_err(io)?;
+        } else if path.exists() {
+            fs::remove_file(path).map_err(io)?;
+        }
+    }
+    let dir = DataDir::new(&folder);
+    let pin = |digits: &str| Pin::new(digits.to_owned()).map_err(|error| error.to_string());
+    match screen {
+        "first" => {}
+        "locked" | "wait" | "list" | "damaged" => {
+            let session = Session::new(dir.clone());
+            session
+                .presets
+                .turn_on(pin(PIN)?)
+                .map_err(|error| error.to_string())?;
+            let (_, unsaved) = session
+                .presets
+                .create("Sources")
+                .map_err(|error| error.to_string())?;
+            unsaved.save().map_err(|error| error.to_string())?;
+            match screen {
+                // As many wrong tries as start the first wait.
+                "wait" => {
+                    for _ in 0..5 {
+                        let _ = session.pins.authorize(Some(&pin("000000")?));
+                    }
+                }
+                "list" => {
+                    fs::remove_file(folder.join("pin.json")).map_err(io)?;
+                    fs::remove_file(folder.join("pin_enabled")).map_err(io)?;
+                }
+                "damaged" => fs::write(folder.join("pin.json"), "damaged").map_err(io)?,
+                _ => {}
+            }
+        }
+        // A folder where the file should be cannot be read.
+        "unreadable" => fs::create_dir(folder.join("pin.json")).map_err(io)?,
+        _ => return Err(format!("--start takes {SCREENS}")),
+    }
+    Ok(Ok(Session::new(dir)))
 }
 
 pub struct Demo {

@@ -30,10 +30,15 @@ fn driver_start() -> (Result<Session, Failure>, Option<ui::self_check::Request>)
         }
         return (portable_start(), None);
     };
-    let demo = demo::Demo::prepare(&folder).unwrap_or_else(|error| {
+    fn failed<T>(error: String) -> T {
         eprintln!("demo: {error}");
-        std::process::exit(1);
-    });
+        std::process::exit(1)
+    }
+    if let Some(screen) = demo::screen(std::env::args_os().skip(1)) {
+        let start = demo::start_on(&folder, &screen).unwrap_or_else(failed);
+        return (start, None);
+    }
+    let demo = demo::Demo::prepare(&folder).unwrap_or_else(failed);
     // Parsed after the demo files are made, so that they are not timed.
     let check = ui::self_check::Request::from_args(std::env::args_os().skip(1), demo.large);
     (Ok(demo.session), check)
