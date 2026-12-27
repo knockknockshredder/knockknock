@@ -3,7 +3,7 @@
 use crate::browser::paths::{browser_by_id, is_link_metadata};
 use crate::cleanup::{cleanup_offer, CleanupOffer, RunId, RunRecord};
 use crate::shredder::errors::ShredError;
-use crate::shredder::policy::{check_target, classify_target, Protection};
+use crate::shredder::policy::{classify_target, Protection, TargetCheck};
 use crate::shredder::storage;
 use crate::shredder::types::{FailureReason, RecoverableReason};
 use crate::shredder::validation::{classify_path, is_network_drive, PathClassification};
@@ -99,13 +99,15 @@ fn review_with(
         shadow_copies_possible: false,
     };
     let mut record = RunRecord::new(RunId(String::new()));
+    let mut targets = TargetCheck::new(&protection.locations, protection.protect_system_files);
     for path in &request.targets {
-        review_target(path, protection, &mut review, &mut record);
+        review_target(path, protection, &mut targets, &mut review, &mut record);
     }
     for path in bin_items {
         review_target(
             &path.to_string_lossy(),
             protection,
+            &mut targets,
             &mut review,
             &mut record,
         );
@@ -149,6 +151,7 @@ fn is_protected_reason(reason: FailureReason) -> bool {
 fn review_target(
     path_str: &str,
     protection: &Protection,
+    targets: &mut TargetCheck,
     review: &mut DeletionReview,
     record: &mut RunRecord,
 ) {
@@ -201,7 +204,7 @@ fn review_target(
         return;
     }
 
-    match check_target(path, &protection.locations, protection.protect_system_files) {
+    match targets.check(path) {
         Err(reason) if is_protected_reason(reason) => {
             review.protected.push(ProtectedItem {
                 path: path_str.to_string(),
