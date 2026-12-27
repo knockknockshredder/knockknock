@@ -1,0 +1,218 @@
+# Measures 0.7.1 (the published release) and the GPUI app side by side, so that
+# the port can be judged. Removed together with 0.7.1.
+name: Measure
+
+on:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - '.github/workflows/measure.yml'
+      - 'scripts/measure/**'
+
+permissions:
+  contents: read
+
+jobs:
+  # `paths` above looks at the whole pull request, so every later push would
+  # measure again. This looks at what the push itself changed.
+  changed:
+    runs-on: ubuntu-24.04
+    outputs:
+      run: ${{ steps.diff.outputs.run }}
+    steps:
+      - uses: actions/checkout@v5
+        with:
+          fetch-depth: 0
+
+      - name: Did this push change the measuring?
+        id: diff
+        env:
+          ACTION: ${{ github.event.action }}
+          BEFORE: ${{ github.event.before }}
+          AFTER: ${{ github.event.after }}
+        run: |
+          run=true
+          if [ "$ACTION" = synchronize ] && git cat-file -e "$BEFORE^{commit}" \
+            && git diff --quiet "$BEFORE" "$AFTER" -- .github/workflows/measure.yml scripts/measure; then
+            run=false
+          fi
+          echo "run=$run" | tee -a "$GITHUB_OUTPUT"
+
+  measure:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: windows
+            platform: windows-latest
+          - system: macos
+            platform: macos-15
+          - system: x11
+            platform: ubuntu-24.04
+          - system: wayland
+            platform: ubuntu-22.04
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 90
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system packages (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/app-check/linux-setup.sh ${{ matrix.system }}
+          # What the 0.7.1 AppImage needs to start; Xwayland because its GTK
+          # hook asks for X11 even in a Wayland session.
+          sudo apt-get install -y libglib2.0-bin ${{ matrix.system == 'wayland' && 'libfuse2 xwayland' || 'libfuse2t64' }}
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install psutil
+        run: python -m pip install psutil==7.2.2
+
+      - name: Download 0.7.1
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: gh release download v0.7.1 --dir release-0.7.1
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          key: measure-${{ matrix.system }}
+
+      - name: Build the new app as released
+        run: cargo build -p knockknock --release
+
+      - name: Measure (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          python -B scripts/measure/measure.py --system windows --downloads release-0.7.1 --new target/release/knockknock.exe --out measured
+          exit $LASTEXITCODE
+
+      - name: Measure (macOS)
+        if: runner.os == 'macOS'
+        run: python -B scripts/measure/measure.py --system macos --downloads release-0.7.1 --new target/release/knockknock --out measured
+
+      - name: Measure (Linux)
+        if: runner.os == 'Linux'
+        env:
+          XWAYLAND: force
+        run: |
+          bash scripts/app-check/linux-run.sh ${{ matrix.system }} \
+            python -B scripts/measure/measure.py --system ${{ matrix.system }} \
+            --downloads release-0.7.1 --new target/release/knockknock --out measured
+
+      - name: Upload numbers and screenshots
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: measure-${{ matrix.system }}
+          path: measured/
+          if-no-files-found: error
+
+  # Its own runners: these runs must be the first ones on their machine.
+  first-frame:
+    needs: changed
+    if: needs.changed.outputs.run == 'true'
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: x11
+            platform: ubuntu-24.04
+          - system: macos
+            platform: macos-15
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system packages (Ubuntu)
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/app-check/linux-setup.sh ${{ matrix.system }}
+          sudo apt-get install -y libglib2.0-bin
+
+      - name: Setup Python
+        uses: actions/setup-python@v6
+        with:
+          python-version: '3.13'
+
+      - name: Install psutil
+        run: python -m pip install psutil==7.2.2
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          key: first-frame-${{ matrix.system }}
+
+      - name: Build release with the driver
+        run: cargo build -p knockknock --release --features driver,gpui-kit/driver-in-release
+
+      - name: First frame (macOS)
+        if: runner.os == 'macOS'
+        run: |
+          check() { python -B scripts/measure/first_frame.py --system macos --exe target/release/knockknock --out first-frame "$@"; }
+          check --label "first runs on this runner" --runs 5
+          check --label "new copy of the program each run" --drop copy
+          check --label "Metal shader cache removed each run" --drop shaders
+          check --label "file cache emptied each run" --drop files
+          check --label "warm again"
+
+      - name: First frame (Linux X11)
+        if: runner.os == 'Linux'
+        run: |
+          check() {
+            bash scripts/app-check/linux-run.sh x11 python -B scripts/measure/first_frame.py \
+              --system x11 --exe target/release/knockknock --out first-frame "$@"
+          }
+          check --label "first session on this runner" --runs 5
+          for session in 2 3 4; do
+            check --label "new desktop session $session, caches warm" --runs 2
+          done
+          check --label "new session, portal already running" --portal
+          check --label "shader cache removed each run" --portal --drop shaders
+          check --label "font cache removed each run" --portal --drop fonts
+          check --label "file cache emptied each run" --portal --drop files
+          check --label "warm again" --portal
+
+      - name: Upload numbers
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: first-frame-${{ matrix.system }}
+          path: first-frame/
+          if-no-files-found: error
+
+  report:
+    needs: [changed, measure, first-frame]
+    if: always() && needs.changed.outputs.run == 'true'
+    runs-on: ubuntu-24.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - uses: actions/download-artifact@v5
+        with:
+          path: artifacts
+
+      - name: Make the table
+        run: python3 -B scripts/measure/report.py artifacts | tee report.md >> "$GITHUB_STEP_SUMMARY"
+
+      - name: Upload the table
+        uses: actions/upload-artifact@v5
+        with:
+          name: measure-report
+          path: report.md

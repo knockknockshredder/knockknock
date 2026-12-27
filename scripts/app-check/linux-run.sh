@@ -32,8 +32,9 @@ case "$system" in
     ;;
   wayland)
     config="$XDG_RUNTIME_DIR/sway.conf"
-    cat >"$config" <<'EOF'
-xwayland disable
+    # `XWAYLAND=force` is for measuring 0.7.1, whose AppImage asks for X11.
+    cat >"$config" <<EOF
+xwayland ${XWAYLAND:-disable}
 output HEADLESS-1 resolution 1920x1080
 for_window [app_id="org.knockknockapp.shredder"] floating enable
 EOF
