@@ -7,9 +7,10 @@ shift
 
 XDG_RUNTIME_DIR="$(mktemp -d)" # mktemp makes it 0700, as Wayland requires
 export XDG_RUNTIME_DIR
-# Lavapipe only.
-export VK_ICD_FILENAMES=/usr/share/vulkan/icd.d/lvp_icd.x86_64.json
-test -f "$VK_ICD_FILENAMES"
+# Lavapipe only. Newer Mesa drops the architecture from the file name.
+icd=(/usr/share/vulkan/icd.d/lvp_icd*.json)
+test -f "${icd[0]}" || { echo "no lavapipe in /usr/share/vulkan/icd.d" >&2; exit 1; }
+export VK_ICD_FILENAMES="${icd[0]}"
 
 wait_for() {
   for _ in $(seq 50); do
