@@ -7,112 +7,37 @@ on:
   workflow_dispatch:
 
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  release:
-    strategy:
-      fail-fast: false
-      matrix:
-        include:
-          - platform: macos-15
-            target: aarch64-apple-darwin
-            build_cmd: pnpm tauri build --bundles dmg --target aarch64-apple-darwin
-            artifact_name: KnockKnock-macos-arm64.dmg
-            artifact_path: src-tauri/target/aarch64-apple-darwin/release/bundle/dmg/KnockKnock_*_aarch64.dmg
-            min_size: 6000000
-    
-          - platform: ubuntu-22.04
-            target: ''
-            build_cmd: pnpm tauri build --bundles appimage
-            artifact_name: KnockKnock-linux-x64.AppImage
-            artifact_path: src-tauri/target/release/bundle/appimage/KnockKnock_*.AppImage
-            min_size: 60000000
-          - platform: windows-latest
-            target: ''
-            build_cmd: pnpm tauri build --no-bundle
-            artifact_name: KnockKnock-windows-x64.exe
-            artifact_path: src-tauri/target/release/KnockKnock_*.exe
-            min_size: 5000000
-
-    runs-on: ${{ matrix.platform }}
+  version:
+    runs-on: ubuntu-22.04
     steps:
       - uses: actions/checkout@v5
 
-      - name: Install system dependencies (Ubuntu)
-        if: matrix.platform == 'ubuntu-22.04'
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-4-dev
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v5
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: 22
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Setup Rust
-        uses: dtolnay/rust-toolchain@stable
-        with:
-          targets: ${{ matrix.target }}
-
-      - name: Rust cache
-        uses: swatinem/rust-cache@v2
-        with:
-          workspaces: './src-tauri -> target'
-
-      - name: Build
-        run: ${{ matrix.build_cmd }}
-
-      - name: Rename artifact for versioned output (Windows)
-        if: matrix.platform == 'windows-latest'
+      - name: Check tag matches Cargo version
+        if: github.event_name == 'push'
         shell: bash
         run: |
-          VERSION=$(node -p "require('./package.json').version")
-          mv src-tauri/target/release/knockknock.exe \
-             "src-tauri/target/release/KnockKnock_${VERSION}_x64.exe"
-
-      # Verify the artifact is non-empty and plausibly sized BEFORE upload.
-      # Without this, a silent build failure could upload a stale or
-      # partial binary. Minimum sizes are empirically observed; actual
-      # builds are larger.
-      - name: Verify artifact
-        shell: bash
-        run: |
-          FILE=$(ls ${{ matrix.artifact_path }} 2>/dev/null | head -1)
-          if [ -z "$FILE" ]; then
-            echo "::error::Artifact not found at ${{ matrix.artifact_path }}"
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version=$(python3 -c "import pathlib,re; t=pathlib.Path('crates/knockknock/Cargo.toml').read_text(); m=re.search(r'^version\s*=\s*\"([^\"]+)\"', t, re.M); print(m.group(1) if m else '')")
+          if [ -z "$version" ]; then
+            echo "::error::Could not read version from crates/knockknock/Cargo.toml"
             exit 1
           fi
-          SIZE=$(stat -c%s "$FILE" 2>/dev/null || stat -f%z "$FILE")
-          echo "Artifact: $FILE ($SIZE bytes)"
-          if [ "$SIZE" -lt ${{ matrix.min_size }} ]; then
-            echo "::error::Artifact too small ($SIZE < ${{ matrix.min_size }}). Build likely failed silently."
+          if [ "$tag" != "v${version}" ]; then
+            echo "::error::Tag $tag does not match v${version} from crates/knockknock/Cargo.toml"
             exit 1
           fi
+          echo "Tag $tag matches Cargo version $version"
 
-      # An incomplete signature makes macOS call a downloaded app damaged.
-      - name: Verify the app signature (macOS)
-        if: matrix.platform == 'macos-15'
-        run: |
-          MOUNT="$RUNNER_TEMP/knockknock-dmg"
-          hdiutil attach -nobrowse -readonly -mountpoint "$MOUNT" ${{ matrix.artifact_path }}
-          trap 'hdiutil detach "$MOUNT"' EXIT
-          codesign --verify --deep --strict --verbose=2 "$MOUNT/KnockKnock.app"
-
-      - name: Upload artifact
-        uses: actions/upload-artifact@v5
-        with:
-          name: ${{ matrix.artifact_name }}
-          path: ${{ matrix.artifact_path }}
+  package:
+    needs: version
+    uses: ./.github/workflows/package.yml
 
   checksums:
-    needs: release
+    needs: package
     runs-on: ubuntu-22.04
     steps:
       - name: Download all artifacts
@@ -121,9 +46,13 @@ jobs:
           path: artifacts
 
       - name: Generate SHA256SUMS.txt
+        shell: bash
         run: |
-          cd artifacts
-          find . -type f -name 'KnockKnock*' -exec sha256sum {} \; > ../SHA256SUMS.txt
+          set -euo pipefail
+          mkdir -p flat
+          find artifacts -type f -name 'KnockKnock-Shredder-*' -exec cp {} flat/ \;
+          cd flat
+          sha256sum KnockKnock-Shredder-* > ../SHA256SUMS.txt
           cat ../SHA256SUMS.txt
 
       - name: Upload checksums
@@ -131,9 +60,11 @@ jobs:
         with:
           name: SHA256SUMS
           path: SHA256SUMS.txt
+          if-no-files-found: error
 
   publish:
-    needs: [release, checksums]
+    needs: [package, checksums]
+    if: startsWith(github.ref, 'refs/tags/')
     runs-on: ubuntu-22.04
     permissions:
       contents: write
@@ -148,24 +79,27 @@ jobs:
           path: artifacts
 
       - name: Generate changelog excerpt
+        shell: bash
         run: |
-          TAG="${{ github.ref_name }}"
-          VERSION="${TAG#v}"
-          awk -v ver="$VERSION" '
+          set -euo pipefail
+          tag="${GITHUB_REF_NAME}"
+          version="${tag#v}"
+          awk -v ver="$version" '
             /^## \[/ { if (found) exit; if (index($0,"[" ver "]")) found=1; next }
             found { print }
           ' CHANGELOG.md > /tmp/release-body.md
+          if [ ! -s /tmp/release-body.md ]; then
+            echo "::error::Changelog excerpt is empty for version ${version}"
+            exit 1
+          fi
 
       - name: Create Release
         uses: softprops/action-gh-release@v1
-        if: startsWith(github.ref, 'refs/tags/')
         with:
           draft: false
           files: |
-            artifacts/**/*.dmg
-            artifacts/**/*.AppImage
-            artifacts/**/*.exe
+            artifacts/**/KnockKnock-Shredder-*
             artifacts/**/SHA256SUMS.txt
-          name: 'KnockKnock ${{ github.ref_name }}'
+          name: 'KnockKnock Shredder ${{ github.ref_name }}'
           body_path: /tmp/release-body.md
           generate_release_notes: true
