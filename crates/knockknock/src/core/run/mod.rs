@@ -2,17 +2,20 @@
 //!
 //! - `browsers`: the browser profiles of a run.
 //! - `events`: what a run tells the interface.
+//! - `trash`: the Recycle Bin or Trash of a run.
 //!
 //! One run at a time. It takes its items from a frozen review and nowhere else,
 //! and asks for the PIN itself, whatever a view does. Files and folders go
-//! first, then the browser profiles. The Trash is not emptied yet.
+//! first, then the browser profiles, then the Trash.
 
 mod browsers;
 mod events;
 #[cfg(test)]
 mod tests;
+mod trash;
 
 use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
@@ -29,7 +32,8 @@ use knockknock_engine::shredder::{cleanup_run, execute_roots_core, ProgressRepor
 
 pub use events::*;
 
-use browsers::{Browsers, Phase};
+use browsers::Browsers;
+use trash::Trash;
 
 use super::pin::{CheckError, Pin, PinStore};
 use super::review::{ReviewId, Reviews, Run, TakeError};
@@ -50,8 +54,6 @@ pub enum StartError {
     Lock(#[from] LockError),
     #[error(transparent)]
     Pin(#[from] CheckError),
-    #[error("the Recycle Bin or Trash cannot be emptied yet")]
-    TrashNotSupported,
     #[error("the presets could not be saved")]
     Save(#[from] SaveError),
     #[error("the protected locations cannot be read")]
@@ -104,6 +106,7 @@ struct Shared {
     reviews: Reviews,
     engine: Engine,
     browsers: Browsers,
+    trash: Trash,
     /// What the one recovery of this app start did.
     recovery: Mutex<Option<Recovered>>,
     state: Mutex<State>,
@@ -133,7 +136,8 @@ impl Drop for Slot<'_> {
 impl Runner {
     pub fn new(dir: DataDir, presets: PresetStore, reviews: Reviews) -> Self {
         let engine = Box::new(execute_roots_core);
-        Self::with(dir, presets, reviews, engine, Browsers::system())
+        let trash = Trash::system();
+        Self::with(dir, presets, reviews, engine, Browsers::system(), trash)
     }
 
     fn with(
@@ -142,6 +146,7 @@ impl Runner {
         reviews: Reviews,
         engine: Engine,
         browsers: Browsers,
+        trash: Trash,
     ) -> Self {
         Self(Arc::new(Shared {
             pins: PinStore::new(dir.clone()),
@@ -150,6 +155,7 @@ impl Runner {
             reviews,
             engine,
             browsers,
+            trash,
             recovery: Mutex::default(),
             state: Mutex::default(),
         }))
@@ -174,13 +180,6 @@ impl Runner {
         // Dropped at once: neither the PIN nor the proof outlives the check.
         drop(shared.pins.authorize(pin.as_ref())?);
         drop(pin);
-        // Refused here, before the review is used up, rather than skipped.
-        if shared
-            .reviews
-            .includes(review, |item| *item == Item::RecycleBin)
-        {
-            return Err(StartError::TrashNotSupported);
-        }
         shared.presets.flush()?;
         let journal = JournalStore::at(shared.dir.path().join(JOURNAL));
         self.finish_recovery(&journal)?;
@@ -294,15 +293,17 @@ impl Runner {
                 Err(_) => unknown = broke(&run),
             }
         }
+        let mut entries = Vec::new();
+        let phase = Phase {
+            browsers: &self.0.browsers,
+            trash: &self.0.trash,
+            reviews: &self.0.reviews,
+            cancel: &slot.cancel,
+            journal,
+            progress: reporter,
+            events: &events,
+        };
         if unknown.is_empty() {
-            let phase = Phase {
-                browsers: &self.0.browsers,
-                reviews: &self.0.reviews,
-                cancel: &slot.cancel,
-                journal,
-                progress: reporter,
-                events: &events,
-            };
             let done = catch_unwind(AssertUnwindSafe(|| {
                 phase.delete(&mut run, &mut items, &mut run_ids)
             }));
@@ -317,8 +318,24 @@ impl Runner {
                 items.push(result);
             }
         }
-        // The Trash and free-space cleanup (2j) and elevation (2j2) join here,
-        // each after a look at `slot.cancel`.
+        if unknown.is_empty() {
+            let done = catch_unwind(AssertUnwindSafe(|| {
+                phase.delete_trash(&mut run, &mut items, &mut run_ids, &mut entries)
+            }));
+            if let (Err(_), Some(target)) = (done, &run.trash_target) {
+                unknown.push(UnknownItem {
+                    target_id: target.clone(),
+                    path: String::new(),
+                });
+            }
+        } else if let Some(target) = &run.trash_target {
+            // After a fault nothing more is started.
+            let result = trash::item(target, RootStatus::NotStarted);
+            let _ = events.send(RunEvent::Item(result.clone()));
+            items.push(result);
+        }
+        // Free-space cleanup (2j) and elevation (2j2) join here, each after a
+        // look at `slot.cancel`.
 
         // Stable, so items of one status keep their order.
         items.sort_by_key(|item| Reverse(item.status));
@@ -346,6 +363,7 @@ impl Runner {
             end,
             stopped: slot.cancel.is_cancelled(),
             left_out: run.left_out,
+            trash: entries,
             retry,
         })));
     }
@@ -361,6 +379,7 @@ impl Runner {
             files: roots.len() - folders,
             folders,
             profiles: run.profiles.len(),
+            trash: run.bins.iter().map(|bin| bin.items.len()).sum(),
         });
         if let Some(active) = state.active.as_mut() {
             if active.cancel.is_cancelled() {
@@ -369,6 +388,83 @@ impl Runner {
             active.events = Some(events.clone());
         }
     }
+}
+
+/// Why nothing more is done with an item.
+enum Halt {
+    Stopped,
+    /// No selected preset holds it any more.
+    Removed,
+}
+
+/// What the deletions after the files and folders work with.
+struct Phase<'a> {
+    browsers: &'a Browsers,
+    trash: &'a Trash,
+    reviews: &'a Reviews,
+    cancel: &'a CancellationToken,
+    journal: &'a JournalStore,
+    progress: Arc<dyn ProgressReporter>,
+    events: &'a Sender<RunEvent>,
+}
+
+impl Phase<'_> {
+    fn halt(&self, run: &Run, holders: &[(PresetId, Item)]) -> Option<Halt> {
+        if self.cancel.is_cancelled() {
+            Some(Halt::Stopped)
+        } else if !self.reviews.still_holds(run, holders) {
+            Some(Halt::Removed)
+        } else {
+            None
+        }
+    }
+}
+
+/// A result of which no file was touched.
+fn blank(target_id: &str, path: &str, status: RootStatus, kind: TargetKind) -> RootResultDto {
+    RootResultDto {
+        target_id: target_id.to_string(),
+        requested_path: path.to_string(),
+        kind,
+        status,
+        root_removed: false,
+        files_overwritten: 0,
+        files_may_be_recoverable: 0,
+        files_failed: 0,
+        files_not_started: 0,
+        directories_removed: 0,
+        links_removed: 0,
+        bytes_overwritten: 0,
+        write_check: WriteCheckOutcome::NotRun,
+        recoverable_reasons: Vec::new(),
+        failures: Vec::new(),
+        on_ssd: false,
+    }
+}
+
+/// Add the counts and failures of the parts of an item to it. The status is the
+/// caller's.
+fn add_up(total: &mut RootResultDto, parts: impl IntoIterator<Item = RootResultDto>) {
+    let mut recoverable = BTreeMap::new();
+    for part in parts {
+        total.files_overwritten += part.files_overwritten;
+        total.files_may_be_recoverable += part.files_may_be_recoverable;
+        total.files_failed += part.files_failed;
+        total.files_not_started += part.files_not_started;
+        total.directories_removed += part.directories_removed;
+        total.links_removed += part.links_removed;
+        total.bytes_overwritten += part.bytes_overwritten;
+        total.write_check = total.write_check.max(part.write_check);
+        total.on_ssd |= part.on_ssd;
+        total.failures.extend(part.failures);
+        for ReasonCountDto { reason, count } in part.recoverable_reasons {
+            *recoverable.entry(reason).or_insert(0) += count;
+        }
+    }
+    total.recoverable_reasons = recoverable
+        .into_iter()
+        .map(|(reason, count)| ReasonCountDto { reason, count })
+        .collect();
 }
 
 /// Pass the engine's report on as it is.

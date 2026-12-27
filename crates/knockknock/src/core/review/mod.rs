@@ -300,14 +300,14 @@ impl Reviews {
     pub(in crate::core) fn standing_in(
         dir: DataDir,
         presets: PresetStore,
-        bins: Vec<TrashBin>,
+        listed: impl Fn() -> Vec<super::scan::ListedBin> + Send + Sync + 'static,
         profiles: Vec<std::path::PathBuf>,
         open: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Self {
         Self::with(
             dir,
             presets,
-            Surroundings::standing_in(bins, profiles, open),
+            Surroundings::standing_in(listed, profiles, open),
         )
     }
 

@@ -6,10 +6,12 @@ use std::path::Path;
 use knockknock_engine::shredder::policy::ProtectedLocations;
 use knockknock_engine::shredder::review::{DeletionReview, ReviewBrowser, ReviewRequest};
 use knockknock_engine::shredder::types::DeletionPolicy;
-use knockknock_engine::trash::BinSelection;
+use knockknock_engine::trash::{item_key, BinSelection};
 
 use super::{Blocker, Excluded, Frozen, ReviewError, ReviewId, ReviewItem, Shared, Source, Status};
-use crate::core::scan::{check_root, overlap, EntryKind, FailureReason, Place, Protection, Share};
+use crate::core::scan::{
+    check_root, overlap, EntryKind, FailureReason, ListedBin, Place, Protection, Share, TrashBin,
+};
 use crate::core::settings::stored;
 use crate::core::vault::{Item, PathKind, Preset, PresetId};
 use crate::core::DeletionMethod;
@@ -25,15 +27,22 @@ pub(super) fn build(shared: &Shared, id: ReviewId, source: Source) -> Result<Fro
             .map_err(|error| ReviewError::Protection(error.failure_reason()))?,
         protect_system_files: settings.protect_system_files,
     };
+    let again = match &source {
+        Source::Presets(_) => None,
+        Source::Retry(retry) => Some(retry.bins.clone()),
+    };
     let selected = selected(presets, source);
     let all = || selected.iter().flat_map(|preset| &preset.items);
 
-    let bins = if all().any(|item| *item == Item::RecycleBin) {
+    let bins = if !all().any(|item| *item == Item::RecycleBin) {
+        Vec::new()
+    } else if let Some(again) = again {
+        let listed = (shared.surroundings.listed)().map_err(ReviewError::Trash)?;
+        report(&only(listed, &again))
+    } else {
         (shared.surroundings.trash)()
             .map_err(ReviewError::Trash)?
             .bins
-    } else {
-        Vec::new()
     };
     let selection: Vec<BinSelection> = bins
         .iter()
@@ -142,6 +151,44 @@ pub(super) fn build(shared: &Shared, id: ReviewId, source: Source) -> Result<Fro
         blocker,
         mark,
     })
+}
+
+/// Of a listing, only the entries that were reviewed before and are still
+/// there. A newer entry is not one of them.
+fn only(mut listed: Vec<ListedBin>, reviewed: &[BinSelection]) -> Vec<ListedBin> {
+    listed.retain_mut(|bin| {
+        let Some(selection) = reviewed
+            .iter()
+            .find(|selection| selection.drive == bin.drive)
+        else {
+            return false;
+        };
+        let keys: HashSet<String> = selection.items.iter().map(|id| item_key(id)).collect();
+        bin.entries
+            .retain(|entry| keys.contains(&item_key(&entry.id)));
+        true
+    });
+    listed
+}
+
+/// A listing as the engine's report of the bins would give it.
+pub(super) fn report(listed: &[ListedBin]) -> Vec<TrashBin> {
+    listed
+        .iter()
+        .map(|bin| {
+            let mut items: Vec<String> = bin.entries.iter().map(|entry| entry.id.clone()).collect();
+            items.sort();
+            TrashBin {
+                drive: bin.drive.clone(),
+                error: bin.error,
+                items,
+                bytes: bin
+                    .entries
+                    .iter()
+                    .fold(0, |total, entry| total.saturating_add(entry.bytes)),
+            }
+        })
+        .collect()
 }
 
 /// The selected presets with the items the review is about, in the order of the

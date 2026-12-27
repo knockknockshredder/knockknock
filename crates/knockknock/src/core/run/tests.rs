@@ -17,12 +17,13 @@ use super::*;
 use crate::core::faults::{fail, Step as FaultStep};
 use crate::core::pin::{AfterWrong, NoPinConfirmed};
 use crate::core::review::{Review, Source};
-use crate::core::scan::{Event, Places, Scanner, TrashBin};
+use crate::core::scan::{Event, Places, Scanner};
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind};
 
 mod browsers;
 mod stop;
+mod trash;
 
 const PIN: &str = "111111";
 const WRONG: &str = "222222";
@@ -184,19 +185,20 @@ struct Fixture {
     runner: Runner,
     hooks: Arc<Hooks>,
     browsers: Arc<Mutex<OpenBrowsers>>,
+    trash: Arc<Mutex<trash::FakeTrash>>,
     id: PresetId,
 }
 
 impl Fixture {
     fn new() -> Self {
-        Self::with(Vec::new(), None)
+        Self::with(None)
     }
 
     fn protected() -> Self {
-        Self::with(Vec::new(), pin(PIN))
+        Self::with(pin(PIN))
     }
 
-    fn with(bins: Vec<TrashBin>, protect: Option<Pin>) -> Self {
+    fn with(protect: Option<Pin>) -> Self {
         let temp = temp_dir();
         // Deletion refuses links above an item; macOS keeps temporary files
         // behind one.
@@ -216,10 +218,12 @@ impl Fixture {
             .to_vec();
         let browsers = Arc::new(Mutex::new(OpenBrowsers::default()));
         let open = browsers.clone();
+        let trash = Arc::new(Mutex::new(trash::FakeTrash::below(&root)));
+        let listed = trash.clone();
         let reviews = Reviews::standing_in(
             dir.clone(),
             presets.clone(),
-            bins,
+            move || listed.lock().unwrap().listed(),
             profiles,
             move |browser| open.lock().unwrap().open.contains(browser),
         );
@@ -230,6 +234,7 @@ impl Fixture {
             reviews.clone(),
             tapped(&hooks),
             stand_ins(&browsers, root.clone()),
+            trash::stand_in(&trash, &hooks),
         );
         let (id, _) = presets.create("list").unwrap();
         fs::write(root.join("neighbour.txt"), b"not selected").unwrap();
@@ -242,6 +247,7 @@ impl Fixture {
             runner,
             hooks,
             browsers,
+            trash,
             id,
         }
     }
@@ -370,7 +376,8 @@ fn a_run_deletes_what_was_reviewed_and_reports_each_step() {
         RunEvent::Started {
             files: 1,
             folders: 1,
-            profiles: 0
+            profiles: 0,
+            trash: 0
         }
     ));
     let steps: Vec<Step> = events
@@ -493,27 +500,6 @@ fn a_replaced_review_starts_nothing() {
     assert!(matches!(stale, StartError::Review(TakeError::Stale)));
     fixture.run(&new, None);
     assert!(!file.exists());
-}
-
-#[test]
-fn the_trash_is_refused_and_not_skipped() {
-    let bin = TrashBin {
-        drive: "drive".to_string(),
-        error: None,
-        items: vec!["entry".to_string()],
-        bytes: 1,
-    };
-    let fixture = Fixture::with(vec![bin], None);
-    let file = fixture.file("a.txt");
-    fixture.add(Item::RecycleBin);
-    let review = fixture.review();
-
-    let trash = refused(&fixture, &review, &file, None);
-
-    assert!(matches!(trash, StartError::TrashNotSupported));
-    // Refused before the review was used up.
-    let again = refused(&fixture, &review, &file, None);
-    assert!(matches!(again, StartError::TrashNotSupported));
 }
 
 #[test]

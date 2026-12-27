@@ -226,7 +226,7 @@ fn scan_profile(path: &Path) -> ItemScan {
 }
 
 /// What the Trash is refused or fails with when it cannot be listed.
-fn trash_failure(reason: TrashReason) -> FailureReason {
+pub(in crate::core) fn trash_failure(reason: TrashReason) -> FailureReason {
     match reason {
         TrashReason::PermissionDenied => FailureReason::PermissionDenied,
         TrashReason::Link => FailureReason::Link,

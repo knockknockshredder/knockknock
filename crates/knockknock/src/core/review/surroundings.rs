@@ -4,19 +4,23 @@
 use std::path::{Path, PathBuf};
 
 use knockknock_engine::drive::{detect_drive_info, DriveType};
+use knockknock_engine::shredder::cancel::CancellationToken;
 #[cfg(test)]
 use knockknock_engine::shredder::review::BrowserToClose;
 use knockknock_engine::shredder::review::{review_deletion, DeletionReview, ReviewRequest};
 
-use crate::core::scan::{detected_profiles, Protection, TrashReason, TrashReport};
+use crate::core::scan::{detected_profiles, ListedBin, Protection, TrashReason, TrashReport};
 
 type Trash = Box<dyn Fn() -> Result<TrashReport, TrashReason> + Send + Sync>;
+type Listed = Box<dyn Fn() -> Result<Vec<ListedBin>, TrashReason> + Send + Sync>;
 type Profiles = Box<dyn Fn(&str) -> Vec<PathBuf> + Send + Sync>;
 type Magnetic = Box<dyn Fn(&Path) -> bool + Send + Sync>;
 type Engine = Box<dyn Fn(&ReviewRequest, &Protection) -> DeletionReview + Send + Sync>;
 
 pub(super) struct Surroundings {
     pub trash: Trash,
+    /// The bins entry by entry, for a retry, which takes only some of them.
+    pub listed: Listed,
     /// The profile folders detection finds for a browser id.
     pub profiles: Profiles,
     /// Whether the path is on a drive known to be magnetic.
@@ -28,6 +32,11 @@ impl Surroundings {
     pub fn system() -> Self {
         Self {
             trash: Box::new(knockknock_engine::trash::scan),
+            listed: Box::new(|| {
+                // A review is not cancelled.
+                knockknock_engine::trash::list(&CancellationToken::new())
+                    .map(Option::unwrap_or_default)
+            }),
             profiles: Box::new(detected_profiles),
             magnetic: Box::new(is_magnetic),
             review: Box::new(review_deletion),
@@ -38,12 +47,19 @@ impl Surroundings {
 #[cfg(test)]
 impl Surroundings {
     pub fn standing_in(
-        bins: Vec<crate::core::scan::TrashBin>,
+        listed: impl Fn() -> Vec<ListedBin> + Send + Sync + 'static,
         profiles: Vec<PathBuf>,
         open: impl Fn(&str) -> bool + Send + Sync + 'static,
     ) -> Self {
+        let listed = std::sync::Arc::new(listed);
+        let again = listed.clone();
         Self {
-            trash: Box::new(move || Ok(TrashReport { bins: bins.clone() })),
+            trash: Box::new(move || {
+                Ok(TrashReport {
+                    bins: super::build::report(&listed()),
+                })
+            }),
+            listed: Box::new(move || Ok(again())),
             profiles: Box::new(move |_| profiles.clone()),
             magnetic: Box::new(|_| false),
             // The engine would list the real bins to find the entries, and the

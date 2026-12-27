@@ -26,6 +26,7 @@ use super::vault::Item;
 use super::DataDir;
 
 pub(in crate::core) use item::check_root;
+pub(in crate::core) use item::trash_failure;
 pub use item::{check_paths, Refusal};
 pub use knockknock_engine::shredder::policy::Protection;
 pub use knockknock_engine::shredder::types::FailureReason;

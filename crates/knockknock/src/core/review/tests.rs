@@ -9,7 +9,7 @@ use knockknock_engine::shredder::review::{review_deletion, ReviewRequest};
 
 use super::*;
 use crate::core::pin::NoPinConfirmed;
-use crate::core::scan::TrashReport;
+use crate::core::scan::{ListedBin, ListedEntry, TrashReport};
 use crate::core::settings::{ProtectionOffConfirmed, SettingsStore};
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
@@ -138,10 +138,22 @@ impl Fixture {
 fn stand_ins(world: &Arc<Mutex<World>>) -> Surroundings {
     let (trash, profiles, magnetic, asked) =
         (world.clone(), world.clone(), world.clone(), world.clone());
+    let listed = world.clone();
     Surroundings {
         trash: Box::new(move || {
             let bins = trash.lock().unwrap().bins.clone()?;
             Ok(TrashReport { bins })
+        }),
+        listed: Box::new(move || {
+            let bins = listed.lock().unwrap().bins.clone()?;
+            Ok(bins
+                .into_iter()
+                .map(|bin| ListedBin {
+                    drive: bin.drive,
+                    error: bin.error,
+                    entries: bin.items.iter().map(|id| listed_entry(id)).collect(),
+                })
+                .collect())
         }),
         profiles: Box::new(move |_| profiles.lock().unwrap().profiles.clone()),
         magnetic: Box::new(move |path| {
@@ -157,6 +169,18 @@ fn stand_ins(world: &Arc<Mutex<World>>) -> Surroundings {
             };
             review_deletion(&request, protection)
         }),
+    }
+}
+
+/// An entry of one byte, as `bin` counts them.
+fn listed_entry(id: &str) -> ListedEntry {
+    ListedEntry {
+        id: id.to_string(),
+        stored: id.into(),
+        record: None,
+        folder: false,
+        bytes: 1,
+        unreadable: 0,
     }
 }
 

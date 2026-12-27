@@ -18,7 +18,7 @@ pub use knockknock_engine::shredder::root_execution::types::{
 pub use knockknock_engine::shredder::types::{FileOutcome, RecoverableReason, WriteCheckOutcome};
 
 use crate::core::review::{LeftOut, Retry};
-use crate::core::scan::FailureReason;
+use crate::core::scan::{EntryName, FailureReason};
 
 /// Byte progress is shown about ten times a second.
 const PROGRESS_GAP: Duration = Duration::from_millis(100);
@@ -40,6 +40,8 @@ pub enum RunEvent {
         files: usize,
         folders: usize,
         profiles: usize,
+        /// Entries of the bins.
+        trash: usize,
     },
     Step {
         path: Arc<Path>,
@@ -82,6 +84,9 @@ pub struct Finished {
     pub stopped: bool,
     /// What the review held and the run did not take.
     pub left_out: Vec<LeftOut>,
+    /// The entries of the Trash not known to be gone for good: not deleted, or
+    /// perhaps recoverable. The Trash itself is one item of `end`.
+    pub trash: Vec<TrashEntry>,
     /// A new review of what is not known to be deleted.
     pub retry: Option<Retry>,
 }
@@ -106,6 +111,16 @@ pub enum End {
     },
 }
 
+/// One entry of the Trash, with its status and reasons.
+#[derive(Debug, Clone)]
+pub struct TrashEntry {
+    /// `None` when it was no longer listed, and for a name list of a bin.
+    pub name: Option<EntryName>,
+    /// The engine's result. Its paths are those in the bin.
+    pub result: RootResultDto,
+}
+
+/// The `path` of the Trash is empty.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct UnknownItem {
     pub target_id: String,

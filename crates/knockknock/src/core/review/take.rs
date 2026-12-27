@@ -65,6 +65,11 @@ pub(in crate::core) struct Run {
     pub bins: Vec<BinSelection>,
     /// The target id of the Trash item, when bins are part of the run.
     pub trash_target: Option<String>,
+    /// Where the Trash was listed at the review.
+    pub trash_holders: Vec<(PresetId, Item)>,
+    /// The reviewed entries not known to be deleted: all of them until the
+    /// deletion reports.
+    pub trash_unfinished: Vec<BinSelection>,
     pub policy: DeletionPolicy,
     pub protection: Protection,
     pub left_out: Vec<LeftOut>,
@@ -80,6 +85,8 @@ pub(in crate::core) struct Run {
 #[derive(Debug)]
 pub struct Retry {
     pub(super) items: Vec<(PresetId, Item)>,
+    /// Of the Trash, only these entries are reviewed again.
+    pub(super) bins: Vec<BinSelection>,
 }
 
 impl Run {
@@ -101,7 +108,11 @@ impl Run {
             .filter(|(target, _)| unfinished.contains(&target.as_str()))
             .flat_map(|(_, items)| items.iter().cloned())
             .collect();
-        Retry { items }
+        let bins = match &self.trash_target {
+            Some(target) if unfinished.contains(&target.as_str()) => self.trash_unfinished.clone(),
+            _ => Vec::new(),
+        };
+        Retry { items, bins }
     }
 }
 
@@ -118,18 +129,6 @@ impl Reviews {
             .presets
             .since(run.mark)
             .is_some_and(|now| holders.iter().any(|held| holds(&now, &run.selected, held)))
-    }
-
-    /// Whether the usable review `id` would run an item like this. It stays
-    /// usable.
-    pub(in crate::core) fn includes(&self, id: ReviewId, like: impl Fn(&Item) -> bool) -> bool {
-        self.0.latest().ready.as_ref().is_some_and(|review| {
-            review.id == id
-                && review
-                    .items
-                    .iter()
-                    .any(|entry| entry.status == Status::Included && like(&entry.item))
-        })
     }
 
     /// The last check before execution, so call it at the last moment. A review
@@ -160,6 +159,8 @@ impl Reviews {
             profiles: Vec::new(),
             bins: Vec::new(),
             trash_target: None,
+            trash_holders: Vec::new(),
+            trash_unfinished: Vec::new(),
             policy: frozen.policy,
             protection: Protection {
                 locations: ProtectedLocations::detect()
@@ -208,6 +209,8 @@ impl Reviews {
                 Item::RecycleBin => {
                     run.bins = frozen.selection.clone();
                     run.trash_target = Some(target_id.clone());
+                    run.trash_holders = entry.holders.clone();
+                    run.trash_unfinished = run.bins.clone();
                 }
             }
             let listed = entry.holders.iter().chain(&entry.covered).cloned();

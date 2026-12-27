@@ -5,10 +5,8 @@
 //! first of its profiles. Which processes are its own, and whether it is closed,
 //! only the engine decides.
 
-use std::collections::{BTreeMap, HashSet};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
-use std::sync::mpsc::Sender;
-use std::sync::Arc;
 
 use knockknock_engine::browser::cleanup::{profile_files, shred_closed_browser, QUIT_WAIT};
 use knockknock_engine::browser::paths::{browser_by_id, get_browser_base_paths};
@@ -16,14 +14,10 @@ use knockknock_engine::browser::process::{close_browser, closed_check, CloseResu
 use knockknock_engine::browser::types::BrowserShredRequest;
 use knockknock_engine::shredder::cancel::CancellationToken;
 use knockknock_engine::shredder::cleanup_run;
-use knockknock_engine::shredder::journal::JournalStore;
 use knockknock_engine::shredder::root_execution::types::TargetKind;
-use knockknock_engine::shredder::ProgressReporter;
 
-use super::{
-    FileFailureDto, ReasonCountDto, RootResultDto, RootStatus, RunEvent, WriteCheckOutcome,
-};
-use crate::core::review::{LeftOutReason, ProfileTarget, Reviews, Run};
+use super::{add_up, blank, FileFailureDto, Halt, Phase, RootResultDto, RootStatus, RunEvent};
+use crate::core::review::{LeftOutReason, ProfileTarget, Run};
 use crate::core::scan::{check_root, EntryKind, FailureReason, PROFILE_PARTS};
 
 type Close = Box<dyn Fn(&str, &[PathBuf], &CancellationToken) -> CloseResult + Send + Sync>;
@@ -57,22 +51,6 @@ impl Browsers {
     }
 }
 
-/// Why nothing more is done with a profile.
-enum Halt {
-    Stopped,
-    /// No selected preset holds it any more.
-    Removed,
-}
-
-pub(super) struct Phase<'a> {
-    pub browsers: &'a Browsers,
-    pub reviews: &'a Reviews,
-    pub cancel: &'a CancellationToken,
-    pub journal: &'a JournalStore,
-    pub progress: Arc<dyn ProgressReporter>,
-    pub events: &'a Sender<RunEvent>,
-}
-
 impl Phase<'_> {
     /// Every profile of the run ends up in `items`, with an `Item` event, or in
     /// `run.left_out`. They are filled as it goes, so that a panic loses
@@ -80,7 +58,7 @@ impl Phase<'_> {
     pub fn delete(&self, run: &mut Run, items: &mut Vec<RootResultDto>, run_ids: &mut Vec<String>) {
         let mut asked = HashSet::new();
         for target in run.profiles.clone() {
-            if self.halt(run, &target).is_none()
+            if self.halt(run, &target.holders).is_none()
                 && run.close.contains(&target.browser_id)
                 && asked.insert(target.browser_id.clone())
             {
@@ -96,16 +74,6 @@ impl Phase<'_> {
             };
             let _ = self.events.send(RunEvent::Item(result.clone()));
             items.push(result);
-        }
-    }
-
-    fn halt(&self, run: &Run, target: &ProfileTarget) -> Option<Halt> {
-        if self.cancel.is_cancelled() {
-            Some(Halt::Stopped)
-        } else if !self.reviews.still_holds(run, &target.holders) {
-            Some(Halt::Removed)
-        } else {
-            None
         }
     }
 
@@ -145,7 +113,7 @@ impl Phase<'_> {
             Ok(_) => Some((FailureReason::KindMismatch, "not a folder")),
             Err(reason) => Some((reason, "the profile folder cannot be used")),
         };
-        if let Some(halt) = self.halt(run, target) {
+        if let Some(halt) = self.halt(run, &target.holders) {
             return Err(halt);
         }
         if let Some((reason, detail)) = refused {
@@ -189,25 +157,13 @@ impl Phase<'_> {
 
 /// A result of a profile of which no file was touched.
 pub(super) fn entry(target: &ProfileTarget, status: RootStatus) -> RootResultDto {
-    RootResultDto {
-        target_id: target.target_id.clone(),
-        requested_path: target.profile_path.clone(),
-        kind: TargetKind::Directory,
+    // The folder of a profile stays, so it is never counted as removed.
+    blank(
+        &target.target_id,
+        &target.profile_path,
         status,
-        // The folder of a profile stays.
-        root_removed: false,
-        files_overwritten: 0,
-        files_may_be_recoverable: 0,
-        files_failed: 0,
-        files_not_started: 0,
-        directories_removed: 0,
-        links_removed: 0,
-        bytes_overwritten: 0,
-        write_check: WriteCheckOutcome::NotRun,
-        recoverable_reasons: Vec::new(),
-        failures: Vec::new(),
-        on_ssd: false,
-    }
+        TargetKind::Directory,
+    )
 }
 
 fn failed(target: &ProfileTarget, reason: FailureReason, detail: String) -> RootResultDto {
@@ -227,23 +183,6 @@ fn combined(target: &ProfileTarget, files: Vec<RootResultDto>) -> RootResultDto 
     let status = files.iter().map(|file| file.status).max();
     // Without a single report nothing is known to be deleted.
     let mut result = entry(target, status.unwrap_or(RootStatus::Failed));
-    let mut recoverable = BTreeMap::new();
-    for file in files {
-        result.files_overwritten += file.files_overwritten;
-        result.files_may_be_recoverable += file.files_may_be_recoverable;
-        result.files_failed += file.files_failed;
-        result.files_not_started += file.files_not_started;
-        result.bytes_overwritten += file.bytes_overwritten;
-        result.write_check = result.write_check.max(file.write_check);
-        result.on_ssd |= file.on_ssd;
-        result.failures.extend(file.failures);
-        for ReasonCountDto { reason, count } in file.recoverable_reasons {
-            *recoverable.entry(reason).or_insert(0) += count;
-        }
-    }
-    result.recoverable_reasons = recoverable
-        .into_iter()
-        .map(|(reason, count)| ReasonCountDto { reason, count })
-        .collect();
+    add_up(&mut result, files);
     result
 }
