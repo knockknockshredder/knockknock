@@ -17,14 +17,14 @@ use super::format;
 use super::modal::Modal;
 use super::model::{reason_text, recoverable_text, trash_name, Scans};
 use super::pin_entry::{PinEntry, Submitted};
-use super::progress::RunProgress;
+use super::progress::{Counts as FileCounts, DoneState, RunProgress};
 use super::theme;
 use super::work::POLL;
 use crate::core::pin::{CheckError, Pin};
 use crate::core::review::Counts;
 use crate::core::run::{
     Cleanup, CleanupStatus, End, Finished, ListUpdate, RootResultDto, RootStatus, RunEvent, Runner,
-    StartError, Stopped,
+    StartError, Step, Stopped,
 };
 use crate::core::scan::EntryName;
 
@@ -114,12 +114,61 @@ impl Deletion {
     }
 }
 
-fn status_text(status: RootStatus) -> &'static str {
+pub fn status_text(status: RootStatus) -> &'static str {
     match status {
         RootStatus::Overwritten => "Overwritten",
         RootStatus::MayBeRecoverable => "May be recoverable",
         RootStatus::NotStarted => "Not started",
         RootStatus::Failed => "Not deleted",
+    }
+}
+
+/// The word for one step the engine reports.
+pub fn step_label(step: Step) -> &'static str {
+    match step {
+        Step::Overwriting { .. } => "Overwriting",
+        Step::Checking { .. } => "Checking",
+        Step::Renaming => "Renaming",
+        Step::Removing => "Removing",
+    }
+}
+
+/// The end-state label for one item, including partly-done stopped/failed folders.
+pub fn done_label(state: DoneState, counts: FileCounts) -> String {
+    match state {
+        DoneState::Unknown => "Unknown".into(),
+        DoneState::Overwritten => headline(
+            RootStatus::Overwritten,
+            counts.overwritten,
+            counts.may_be_recoverable,
+            counts.not_deleted,
+            counts.not_started,
+            0,
+        ),
+        DoneState::MayBeRecoverable => headline(
+            RootStatus::MayBeRecoverable,
+            counts.overwritten,
+            counts.may_be_recoverable,
+            counts.not_deleted,
+            counts.not_started,
+            0,
+        ),
+        DoneState::NotDeleted => headline(
+            RootStatus::Failed,
+            counts.overwritten,
+            counts.may_be_recoverable,
+            counts.not_deleted,
+            counts.not_started,
+            0,
+        ),
+        DoneState::NotStarted => headline(
+            RootStatus::NotStarted,
+            counts.overwritten,
+            counts.may_be_recoverable,
+            counts.not_deleted,
+            counts.not_started,
+            0,
+        ),
     }
 }
 
@@ -291,6 +340,8 @@ impl Shredder {
                     // The dialog has done its part.
                     self.close_modal(window, cx);
                     self.log.say("Deleting");
+                    self.follow_deletion = true;
+                    self.followed_item = None;
                 }
                 RunEvent::File { .. } => deletion.done += 1,
                 RunEvent::Item(result) => deletion.items.push(*result),
@@ -302,6 +353,9 @@ impl Shredder {
                 | RunEvent::CleaningUp => {}
             }
             cx.notify();
+        }
+        if self.deleting() {
+            self.follow_real_run();
         }
         match answer {
             None => true,
@@ -589,5 +643,57 @@ mod tests {
             headline(RootStatus::NotStarted, 0, 0, 0, 4, 2),
             "Partly deleted (4 not started)"
         );
+    }
+
+    #[test]
+    fn done_label_maps_states() {
+        use super::super::progress::{Counts as FileCounts, DoneState};
+        assert_eq!(
+            done_label(DoneState::Overwritten, FileCounts::default()),
+            "Overwritten"
+        );
+        assert_eq!(
+            done_label(DoneState::MayBeRecoverable, FileCounts::default()),
+            "May be recoverable"
+        );
+        assert_eq!(
+            done_label(DoneState::NotDeleted, FileCounts::default()),
+            "Not deleted"
+        );
+        assert_eq!(
+            done_label(DoneState::NotStarted, FileCounts::default()),
+            "Not started"
+        );
+        assert_eq!(
+            done_label(DoneState::Unknown, FileCounts::default()),
+            "Unknown"
+        );
+        assert_eq!(
+            done_label(
+                DoneState::NotStarted,
+                FileCounts {
+                    overwritten: 2,
+                    may_be_recoverable: 0,
+                    not_deleted: 0,
+                    not_started: 3
+                }
+            ),
+            "Partly deleted (2 overwritten, 3 not started)"
+        );
+    }
+
+    #[test]
+    fn step_label_maps_steps() {
+        use crate::core::run::Step;
+        assert_eq!(step_label(Step::Overwriting { size: 1 }), "Overwriting");
+        assert_eq!(
+            step_label(Step::Checking {
+                size: 1,
+                sample: false
+            }),
+            "Checking"
+        );
+        assert_eq!(step_label(Step::Renaming), "Renaming");
+        assert_eq!(step_label(Step::Removing), "Removing");
     }
 }

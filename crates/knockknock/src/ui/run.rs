@@ -105,4 +105,27 @@ impl Shredder {
             self.log_scroll.scroll_to_bottom();
         }
     }
+
+    /// Follows the real run's working item once per item change.
+    pub(super) fn follow_real_run(&mut self) {
+        if !self.follow_deletion {
+            return;
+        }
+        let Some(deletion) = self.shown_deletion() else {
+            return;
+        };
+        if !deletion.running() {
+            return;
+        }
+        let Some(item) = deletion.progress.working_item() else {
+            return;
+        };
+        if self.followed_item == Some(item) {
+            return;
+        }
+        self.followed_item = Some(item);
+        if let Some(n) = self.rows.iter().position(|row| *row == Row::Item(item)) {
+            self.list_scroll.scroll_to_item(n, ScrollStrategy::Center);
+        }
+    }
 }

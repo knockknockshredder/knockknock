@@ -267,6 +267,24 @@ impl RunProgress {
         self.current.as_ref()
     }
 
+    /// The step of the current file when it belongs to this item.
+    pub fn current_step_for(&self, index: usize) -> Option<Step> {
+        let current = self.current.as_ref()?;
+        match self.lookup(current.path.as_ref()) {
+            Lookup::Item(owner) if owner == index => Some(current.step),
+            _ => None,
+        }
+    }
+
+    /// The item currently being worked on, if any.
+    pub fn working_item(&self) -> Option<usize> {
+        let current = self.current.as_ref()?;
+        match self.lookup(current.path.as_ref()) {
+            Lookup::Item(index) => Some(index),
+            _ => None,
+        }
+    }
+
     pub fn processed_in(&self, index: usize) -> u64 {
         self.items
             .get(index)

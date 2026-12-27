@@ -81,6 +81,10 @@ pub struct Shredder {
     pub(super) mode: Mode,
     /// A real run, and its result until it is closed.
     pub(super) deletion: Option<Deletion>,
+    /// The list follows the item being worked on until the user moves it.
+    pub(super) follow_deletion: bool,
+    /// The item the list last scrolled to during a real run.
+    pub(super) followed_item: Option<usize>,
     /// Drives the running file's animation.
     pub(super) clock: f64,
     pub(super) log: Log,
@@ -109,6 +113,7 @@ impl Shredder {
                 if matches!(event, InputEvent::Change) {
                     this.filter.query = find.read(cx).value().trim().to_lowercase();
                     this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+                    this.follow_deletion = false;
                     this.rebuild_rows(cx);
                 }
             }),
@@ -156,6 +161,8 @@ impl Shredder {
             hovered_panel: None,
             mode: Mode::Ready,
             deletion: None,
+            follow_deletion: false,
+            followed_item: None,
             clock: 0.,
             log: Log::new("Counting files"),
             log_open: false,

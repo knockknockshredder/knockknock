@@ -13,8 +13,10 @@ use gpui_kit::{
 use super::app::{Mode, Shredder};
 use super::button::ghost;
 use super::content::Listings;
+use super::deleting::{done_label, step_label};
 use super::format;
 use super::model::{Browser, Kind, Note, Outcome, Selection};
+use super::progress::ItemState;
 use super::theme;
 use crate::core::computer::Running;
 use crate::core::vault::Item;
@@ -79,12 +81,25 @@ pub fn rows(selection: &Selection, filter: &Filter, listings: &Listings) -> Vec<
 }
 
 /// Where a run stands for one item.
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone)]
 enum Status {
     Idle,
     Waiting,
-    Now,
-    Done(Outcome),
+    /// Text shown while this item is being worked on.
+    Working(SharedString),
+    Done {
+        text: SharedString,
+        outcome: DoneOutcome,
+    },
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DoneOutcome {
+    Overwritten,
+    NotDeleted,
+    MayBeRecoverable,
+    NotStarted,
+    Unknown,
 }
 
 pub fn icon_path(kind: Kind) -> &'static str {
@@ -135,6 +150,36 @@ pub fn column(width: f32, text: impl Into<SharedString>) -> gpui_kit::Div {
 
 impl Shredder {
     fn status(&self, i: usize) -> Status {
+        if let Some(deletion) = self.shown_deletion() {
+            if deletion.running() {
+                if let Some(view) = deletion.progress.item(i) {
+                    return match view.state {
+                        ItemState::Waiting => Status::Waiting,
+                        ItemState::Working => {
+                            let label = deletion
+                                .progress
+                                .current_step_for(i)
+                                .map(step_label)
+                                .unwrap_or("Deleting");
+                            Status::Working(label.into())
+                        }
+                        ItemState::Done(done) => Status::Done {
+                            text: done_label(done, view.counts).into(),
+                            outcome: match done {
+                                super::progress::DoneState::Overwritten => DoneOutcome::Overwritten,
+                                super::progress::DoneState::MayBeRecoverable => {
+                                    DoneOutcome::MayBeRecoverable
+                                }
+                                super::progress::DoneState::NotDeleted => DoneOutcome::NotDeleted,
+                                super::progress::DoneState::NotStarted => DoneOutcome::NotStarted,
+                                super::progress::DoneState::Unknown => DoneOutcome::Unknown,
+                            },
+                        },
+                    };
+                }
+            }
+        }
+
         let Some(front) = self.front() else {
             return Status::Idle;
         };
@@ -142,12 +187,20 @@ impl Shredder {
         let item = self.selection.entry(i);
         if front < before + item.files as f64 - 0.001 {
             if front > before && matches!(self.mode, Mode::Running(_)) {
-                Status::Now
+                Status::Working("Overwriting".into())
             } else {
                 Status::Waiting
             }
         } else {
-            Status::Done(item.outcome)
+            let (text, outcome) = match item.outcome {
+                Outcome::Overwritten => ("Overwritten", DoneOutcome::Overwritten),
+                Outcome::NotDeleted => ("Not deleted", DoneOutcome::NotDeleted),
+                Outcome::MayBeRecoverable => ("May be recoverable", DoneOutcome::MayBeRecoverable),
+            };
+            Status::Done {
+                text: text.into(),
+                outcome,
+            }
         }
     }
 
@@ -220,6 +273,7 @@ impl Shredder {
                     if !this.filter.folded.remove(&preset) {
                         this.filter.folded.insert(preset);
                     }
+                    this.follow_deletion = false;
                     this.rebuild_rows(cx);
                 }),
             )
@@ -239,8 +293,20 @@ impl Shredder {
     fn render_item(&self, i: usize, cx: &mut Context<Self>) -> impl IntoElement {
         let item = self.selection.entry(i);
         let status = self.status(i);
-        let gone = status == Status::Done(Outcome::Overwritten);
-        let failed = status == Status::Done(Outcome::NotDeleted);
+        let gone = matches!(
+            &status,
+            Status::Done {
+                outcome: DoneOutcome::Overwritten,
+                ..
+            }
+        );
+        let failed = matches!(
+            &status,
+            Status::Done {
+                outcome: DoneOutcome::NotDeleted,
+                ..
+            }
+        );
         let open = self.filter.expanded.contains(&i);
 
         let mut note: SharedString = item
@@ -253,24 +319,30 @@ impl Shredder {
         } else {
             theme::SOFT
         };
-        let mut say = |text: &'static str, color| (note, note_color) = (text.into(), color);
         // What the last look at the browsers found about this profile.
-        if status == Status::Idle && item.note.is_none() {
+        if matches!(status, Status::Idle) && item.note.is_none() {
             match self.running_state(item.preset, item.item) {
                 Running::Closed => {}
-                Running::Open => say("Will close", theme::SOFT),
-                Running::Unknown => say("May be open", theme::SOFT),
+                Running::Open => (note, note_color) = ("Will close".into(), theme::SOFT),
+                Running::Unknown => (note, note_color) = ("May be open".into(), theme::SOFT),
             }
         }
-        match status {
-            Status::Done(Outcome::Overwritten) => say("Overwritten", theme::MUTED),
-            Status::Done(Outcome::NotDeleted) => say("In use by another program", theme::ERROR),
-            Status::Done(Outcome::MayBeRecoverable) => {
-                say("May be recoverable", theme::MAY_REMAIN_TEXT)
+        match &status {
+            Status::Done { text, outcome } => {
+                note = text.clone();
+                note_color = match outcome {
+                    DoneOutcome::Overwritten => theme::MUTED,
+                    DoneOutcome::NotDeleted => theme::ERROR,
+                    DoneOutcome::MayBeRecoverable => theme::MAY_REMAIN_TEXT,
+                    DoneOutcome::NotStarted | DoneOutcome::Unknown => theme::SOFT,
+                };
             }
-            Status::Now => say("Overwriting", theme::TEXT),
+            Status::Working(text) => {
+                note = text.clone();
+                note_color = theme::TEXT;
+            }
             Status::Waiting if matches!(self.mode, Mode::Done(_)) => {
-                say("Not started", theme::SOFT)
+                (note, note_color) = ("Not started".into(), theme::SOFT);
             }
             Status::Idle | Status::Waiting => {}
         }
@@ -290,7 +362,7 @@ impl Shredder {
             icon = icon.opacity(0.35);
         }
 
-        let calm = matches!(self.mode, Mode::Ready);
+        let calm = matches!(self.mode, Mode::Ready) && self.shown_deletion().is_none();
         let bytes = item.size_text();
         let count = item.count_text();
         let expands = item.expands();
@@ -350,6 +422,7 @@ impl Shredder {
             .child(
                 div()
                     .flex_none()
+                    .whitespace_nowrap()
                     .text_size(px(14.))
                     .font_weight(FontWeight::SEMIBOLD)
                     .text_color(note_color)
@@ -357,18 +430,41 @@ impl Shredder {
             )
             .child(column(88., count))
             .child(column(70., bytes))
-            .child(div().flex_none().w(px(21.)).when(calm, |slot| {
-                slot.child(
-                    ghost(("remove", i), cx)
-                        .w(px(40.))
-                        .h(px(44.))
-                        .ml(px(-6.))
-                        .accessibility_label(format!("Remove {} from preset", item.name))
-                        .tooltip("Remove from preset")
-                        .child(Icon::empty().path("icons/x.svg").size(px(15.)))
-                        .on_click(cx.listener(move |this, _, _, cx| this.remove_item(i, cx))),
-                )
-            }))
+            .child(div().flex_none().w(px(21.)).when(
+                calm && self.shown_deletion().is_none(),
+                |slot| {
+                    slot.child(
+                        ghost(("remove", i), cx)
+                            .w(px(40.))
+                            .h(px(44.))
+                            .ml(px(-6.))
+                            .accessibility_label(format!("Remove {} from preset", item.name))
+                            .tooltip("Remove from preset")
+                            .on_click(cx.listener(move |this, _, _, cx| this.remove_item(i, cx)))
+                            .child(Icon::empty().path("icons/x.svg").size(px(15.))),
+                    )
+                },
+            ))
+    }
+
+    #[cfg(test)]
+    pub(super) fn row_status_text(&self, i: usize) -> String {
+        match self.status(i) {
+            Status::Idle | Status::Waiting => String::new(),
+            Status::Working(text) => text.to_string(),
+            Status::Done { text, .. } => text.to_string(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(super) fn row_status_failed(&self, i: usize) -> bool {
+        matches!(
+            self.status(i),
+            Status::Done {
+                outcome: DoneOutcome::NotDeleted,
+                ..
+            }
+        )
     }
 
     /// The scrolling list, or a word when a filter leaves nothing.
@@ -380,6 +476,9 @@ impl Shredder {
             .min_h_0()
             .role(Role::List)
             .aria_label("Files")
+            .on_scroll(cx.listener(|this, _, _, _| {
+                this.follow_deletion = false;
+            }))
             .child(
                 uniform_list(
                     "files",

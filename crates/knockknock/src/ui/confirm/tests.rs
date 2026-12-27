@@ -509,3 +509,383 @@ async fn selection_stays_the_same_object_during_a_real_run(cx: &mut TestAppConte
     let after = app.read(cx, |view| view.selection.clone());
     assert!(std::sync::Arc::ptr_eq(&before, &after));
 }
+#[gpui_kit::test]
+async fn real_run_rows_show_status_per_item(cx: &mut TestAppContext) {
+    use super::super::progress::{ProgressItem, RunProgress};
+    use crate::core::run::{FileOutcome, RunEvent, Step};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    let dir = temp_dir();
+    let a = file(dir.path(), "files/a.txt");
+    let b = file(dir.path(), "files/b.txt");
+    let computer = empty_computer(dir.path());
+    let session = session(dir.path(), computer);
+    preset(
+        &session,
+        "Sources",
+        vec![path_item(&a, PathKind::File), path_item(&b, PathKind::File)],
+    );
+    let runner = session.runner.clone();
+    let app = opened(session, cx).await;
+
+    app.update(cx, |view, _, cx| {
+        let mut progress = RunProgress::new(vec![
+            ProgressItem {
+                path: Some(a.clone()),
+                kind: super::super::model::Kind::File,
+                files: 1,
+                covered: false,
+            },
+            ProgressItem {
+                path: Some(b.clone()),
+                kind: super::super::model::Kind::File,
+                files: 1,
+                covered: false,
+            },
+        ]);
+        progress.apply(&RunEvent::Started {
+            files: 2,
+            folders: 0,
+            profiles: 0,
+            trash: 0,
+        });
+        let total = crate::core::review::Counts {
+            files: 2,
+            folders: 0,
+            profiles: 0,
+            trash: 0,
+        };
+        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        deletion.started = true;
+        view.deletion = Some(deletion);
+        view.follow_deletion = true;
+        view.followed_item = None;
+        cx.notify();
+    });
+
+    // Waiting: nothing.
+    app.read(cx, |view| {
+        assert_eq!(view.row_status_text(0), "");
+        assert_eq!(view.row_status_text(1), "");
+        assert_eq!(view.row_status_text(1), "");
+    });
+
+    // Step only for the item that owns the current file.
+    let a_path: Arc<Path> = Arc::from(a.as_path());
+    let b_path: Arc<Path> = Arc::from(b.as_path());
+    app.update(cx, |view, _, cx| {
+        let d = view.deletion.as_mut().unwrap();
+        d.progress.apply(&RunEvent::Step {
+            path: a_path.clone(),
+            step: Step::Overwriting { size: 10 },
+        });
+        cx.notify();
+    });
+    app.read(cx, |view| {
+        assert_eq!(view.row_status_text(0), "Overwriting");
+        assert_eq!(view.row_status_text(1), "");
+    });
+    app.update(cx, |view, _, cx| {
+        let d = view.deletion.as_mut().unwrap();
+        d.progress.apply(&RunEvent::Step {
+            path: b_path.clone(),
+            step: Step::Checking {
+                size: 10,
+                sample: false,
+            },
+        });
+        cx.notify();
+    });
+    app.read(cx, |view| {
+        assert_eq!(view.row_status_text(0), "Deleting");
+        assert_eq!(view.row_status_text(1), "Checking");
+    });
+
+    // A file that cannot be deleted says "Not deleted" with the other rows untouched.
+    app.update(cx, |view, _, cx| {
+        let d = view.deletion.as_mut().unwrap();
+        d.progress.apply(&RunEvent::File {
+            path: a_path.clone(),
+            outcome: FileOutcome::Failed,
+            recoverable: None,
+            failure: None,
+        });
+        d.progress.apply(&RunEvent::Item(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "target_id": a.to_string_lossy(),
+                "requested_path": a.to_string_lossy(),
+                "kind": "file",
+                "status": "failed",
+                "root_removed": false,
+                "files_overwritten": 0,
+                "files_may_be_recoverable": 0,
+                "files_failed": 1,
+                "files_not_started": 0,
+                "directories_removed": 0,
+                "links_removed": 0,
+                "bytes_overwritten": 0,
+                "write_check": "not_run",
+                "recoverable_reasons": [],
+                "failures": [],
+                "on_ssd": false
+            }))
+            .unwrap(),
+        )));
+        cx.notify();
+    });
+    app.read(cx, |view| {
+        assert_eq!(view.row_status_text(0), "Not deleted");
+        assert!(view.row_status_failed(0));
+        assert_eq!(view.row_status_text(1), "Checking"); // untouched
+    });
+}
+
+#[gpui_kit::test]
+async fn stopped_folder_row_shows_counts(cx: &mut TestAppContext) {
+    use super::super::progress::{ProgressItem, RunProgress};
+    use crate::core::run::{FileOutcome, RunEvent};
+    use std::sync::Arc;
+
+    let dir = temp_dir();
+    let folder = dir.path().join("bulk");
+    std::fs::create_dir_all(&folder).unwrap();
+    for i in 0..5 {
+        std::fs::write(folder.join(format!("{i}.txt")), "x").unwrap();
+    }
+    let computer = empty_computer(dir.path());
+    let session = session(dir.path(), computer);
+    preset(
+        &session,
+        "Bulk",
+        vec![path_item(&folder, PathKind::Directory)],
+    );
+    let runner = session.runner.clone();
+    let app = opened(session, cx).await;
+
+    app.update(cx, |view, _, cx| {
+        let mut progress = RunProgress::new(vec![ProgressItem {
+            path: Some(folder.clone()),
+            kind: super::super::model::Kind::Folder,
+            files: 5,
+            covered: false,
+        }]);
+        progress.apply(&RunEvent::Started {
+            files: 5,
+            folders: 1,
+            profiles: 0,
+            trash: 0,
+        });
+        // 1 overwritten, 4 not started => stopped mid folder.
+        progress.apply(&RunEvent::File {
+            path: Arc::from(folder.join("0.txt").as_path()),
+            outcome: FileOutcome::Overwritten,
+            recoverable: None,
+            failure: None,
+        });
+        progress.apply(&RunEvent::Item(Box::new(
+            serde_json::from_value(serde_json::json!({
+                "target_id": folder.to_string_lossy(),
+                "requested_path": folder.to_string_lossy(),
+                "kind": "directory",
+                "status": "not_started",
+                "root_removed": false,
+                "files_overwritten": 1,
+                "files_may_be_recoverable": 0,
+                "files_failed": 0,
+                "files_not_started": 4,
+                "directories_removed": 0,
+                "links_removed": 0,
+                "bytes_overwritten": 0,
+                "write_check": "not_run",
+                "recoverable_reasons": [],
+                "failures": [],
+                "on_ssd": false
+            }))
+            .unwrap(),
+        )));
+        let total = crate::core::review::Counts {
+            files: 5,
+            folders: 1,
+            profiles: 0,
+            trash: 0,
+        };
+        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        deletion.started = true;
+        view.deletion = Some(deletion);
+        cx.notify();
+    });
+
+    app.read(cx, |view| {
+        assert_eq!(
+            view.row_status_text(0),
+            "Partly deleted (1 overwritten, 4 not started)"
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn no_remove_button_during_run_and_back_after_report_closed(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let session = fixture.session();
+    let runner = session.runner.clone();
+    let app = opened(session, cx).await;
+
+    // Before run: remove is allowed.
+    app.read(cx, |view| {
+        assert!(!view.running());
+        assert!(view.shown_deletion().is_none());
+    });
+
+    app.update(cx, |view, _, cx| {
+        use super::super::progress::{ProgressItem, RunProgress};
+        use crate::core::run::RunEvent;
+        let mut progress = RunProgress::new(view.selection.entries.iter().map(|entry| {
+            let item = &view.presets[entry.preset].items[entry.item];
+            ProgressItem {
+                path: match item {
+                    crate::core::vault::Item::Path { path, .. } => {
+                        Some(std::path::PathBuf::from(path))
+                    }
+                    crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
+                        Some(std::path::PathBuf::from(profile_path))
+                    }
+                    crate::core::vault::Item::RecycleBin => None,
+                },
+                kind: entry.kind,
+                files: entry.files,
+                covered: matches!(entry.note, Some(super::super::model::Note::Inside(_))),
+            }
+        }));
+        progress.apply(&RunEvent::Started {
+            files: view.selection.files as usize,
+            folders: 0,
+            profiles: 0,
+            trash: 0,
+        });
+        let total = crate::core::review::Counts {
+            files: view.selection.files as usize,
+            folders: 0,
+            profiles: 0,
+            trash: 0,
+        };
+        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        deletion.started = true;
+        view.deletion = Some(deletion);
+        cx.notify();
+    });
+
+    // During run: no remove button / running.
+    app.read(cx, |view| {
+        assert!(view.deleting());
+        assert!(view.running());
+    });
+
+    // Finish -> report shown (no list). Close report -> remove button returns.
+    app.update(cx, |view, _, cx| {
+        let d = view.deletion.as_mut().unwrap();
+        d.report = Some(vec!["Overwritten: a.txt".into()]);
+        cx.notify();
+    });
+    app.click(cx, "main-button");
+    app.wait(cx, |view| view.deletion.is_none());
+    cx.executor().run_until_parked();
+    app.wait(cx, |view| !view.rows.is_empty());
+    // The × is back after closing the report.
+    app.wait(cx, |view| view.selection.files > 0);
+    app.read(cx, |view| {
+        assert!(matches!(view.mode, super::super::run::Mode::Ready));
+        assert!(view.shown_deletion().is_none());
+        assert!(!view.running());
+        assert!(!view.rows.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+async fn following_stops_after_scroll(cx: &mut TestAppContext) {
+    use super::super::progress::{ProgressItem, RunProgress};
+    use crate::core::run::{RunEvent, Step};
+    use std::path::Path;
+    use std::sync::Arc;
+
+    let dir = temp_dir();
+    let a = file(dir.path(), "files/a.txt");
+    let b = file(dir.path(), "files/b.txt");
+    let computer = empty_computer(dir.path());
+    let session = session(dir.path(), computer);
+    preset(
+        &session,
+        "Sources",
+        vec![path_item(&a, PathKind::File), path_item(&b, PathKind::File)],
+    );
+    let runner = session.runner.clone();
+    let app = opened(session, cx).await;
+
+    app.update(cx, |view, _, cx| {
+        let mut progress = RunProgress::new(vec![
+            ProgressItem {
+                path: Some(a.clone()),
+                kind: super::super::model::Kind::File,
+                files: 1,
+                covered: false,
+            },
+            ProgressItem {
+                path: Some(b.clone()),
+                kind: super::super::model::Kind::File,
+                files: 1,
+                covered: false,
+            },
+        ]);
+        progress.apply(&RunEvent::Started {
+            files: 2,
+            folders: 0,
+            profiles: 0,
+            trash: 0,
+        });
+        let total = crate::core::review::Counts {
+            files: 2,
+            folders: 0,
+            profiles: 0,
+            trash: 0,
+        };
+        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        deletion.started = true;
+        view.deletion = Some(deletion);
+        view.follow_deletion = true;
+        view.followed_item = None;
+        cx.notify();
+    });
+
+    // First item change is followed.
+    let a_path: Arc<Path> = Arc::from(a.as_path());
+    app.update(cx, |view, _, _cx| {
+        let d = view.deletion.as_mut().unwrap();
+        d.progress.apply(&RunEvent::Step {
+            path: a_path,
+            step: Step::Overwriting { size: 1 },
+        });
+        view.follow_real_run();
+    });
+    app.read(cx, |view| {
+        assert!(view.follow_deletion);
+        assert_eq!(view.followed_item, Some(0));
+    });
+
+    // User scroll stops following.
+    app.update(cx, |view, _, _| {
+        view.follow_deletion = false;
+    });
+    let b_path: Arc<Path> = Arc::from(b.as_path());
+    app.update(cx, |view, _, _cx| {
+        let d = view.deletion.as_mut().unwrap();
+        d.progress.apply(&RunEvent::Step {
+            path: b_path,
+            step: Step::Overwriting { size: 1 },
+        });
+        view.follow_real_run();
+    });
+    app.read(cx, |view| {
+        assert!(!view.follow_deletion);
+        assert_eq!(view.followed_item, Some(0)); // unchanged
+    });
+}

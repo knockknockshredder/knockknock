@@ -90,6 +90,7 @@ impl Content {
 impl Shredder {
     /// Shows or hides what a counted item holds.
     pub(super) fn toggle_content(&mut self, i: usize, cx: &mut Context<Self>) {
+        self.follow_deletion = false;
         if self.filter.expanded.remove(&i) {
             self.rebuild_rows(cx);
             return;
