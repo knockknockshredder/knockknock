@@ -16,8 +16,11 @@ impl Shredder {
         } else {
             self.log.last_text(self.path_display).into()
         };
-        // The small log belongs to the simulated run of the measurements.
-        let mini = matches!(self.mode, Mode::Running(_)) && !self.log_open;
+        // The small log belongs to the simulated run and to a real deletion run.
+        let run_mini = (matches!(self.mode, Mode::Running(_))
+            || self.shown_deletion().is_some_and(|d| d.running()))
+            && !self.log_open;
+        let mini = run_mini && !self.log.last_file_indexes().is_empty();
         let chevron = if self.log_open {
             "icons/chevron-down.svg"
         } else {

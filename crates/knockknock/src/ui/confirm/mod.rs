@@ -319,6 +319,10 @@ impl Shredder {
         std::thread::spawn(move || {
             let _ = answer.send(runner.confirm(id, &selected, pin, consents, events));
         });
+        if self.filter.tab == super::list::Tab::CheckFirst {
+            self.filter.tab = super::list::Tab::All;
+            self.rebuild_rows(cx);
+        }
         self.deletion = Some(Deletion::new(stopper, total, progress));
         self.watch_run(received, returned, window, cx);
         cx.notify();

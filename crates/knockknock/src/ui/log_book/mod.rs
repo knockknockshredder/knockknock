@@ -198,6 +198,8 @@ pub struct LogBook {
     next_file_number: u64,
     stopped: bool,
     last_files: Vec<usize>,
+    // The line being worked on now: the file of the latest Step or Progress.
+    working: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -222,7 +224,13 @@ impl LogBook {
             next_file_number: 1,
             stopped: false,
             last_files: Vec::new(),
+            working: None,
         }
+    }
+
+    /// The line being worked on now.
+    pub fn is_working(&self, index: usize) -> bool {
+        self.working == Some(index)
     }
 
     pub fn apply(&mut self, event: &RunEvent) {
@@ -233,6 +241,7 @@ impl LogBook {
                 profiles,
                 trash,
             } => {
+                self.working = None;
                 self.pending_removal.clear();
                 self.stopped = false;
                 self.push_text(started_text(*files, *folders, *profiles, *trash));
@@ -242,6 +251,7 @@ impl LogBook {
                     if let Entry::File(file) = &mut self.lines[index] {
                         file.apply_step(step);
                     }
+                    self.mark_working(index);
                 } else if matches!(step, Step::Removing) {
                     // A directory emits Removing with no File event; wait.
                     self.pending_removal.insert(path.as_ref().to_path_buf(), 0);
@@ -250,6 +260,7 @@ impl LogBook {
                     if let Entry::File(file) = &mut self.lines[line] {
                         file.apply_step(step);
                     }
+                    self.mark_working(line);
                 }
             }
             RunEvent::Progress {
@@ -263,6 +274,7 @@ impl LogBook {
                 if let Entry::File(file) = &mut self.lines[line] {
                     file.apply_progress(*pass, *passes, *done, *total);
                 }
+                self.mark_working(line);
             }
             RunEvent::Warning { path, detail } => {
                 let number = self
@@ -289,6 +301,9 @@ impl LogBook {
                     file.finish(*outcome, *recoverable, *failure);
                 }
                 self.open.remove(path.as_ref());
+                if self.working == Some(line) {
+                    self.working = None;
+                }
             }
             RunEvent::Item(_) => {}
             RunEvent::Stopping => {
@@ -306,6 +321,7 @@ impl LogBook {
                     }
                 }
                 self.open.clear();
+                self.working = None;
                 self.push_text(finished_text(finished, self.stopped));
             }
         }
@@ -362,6 +378,7 @@ impl LogBook {
         self.open.clear();
         self.pending_removal.clear();
         self.last_files.clear();
+        self.working = None;
         self.next_file_number = 1;
         self.stopped = false;
         self.started = Instant::now();
@@ -379,7 +396,7 @@ impl LogBook {
             line.apply_step(&Step::Removing);
         }
         self.lines.push(Entry::File(line));
-        self.remember_file(index);
+        self.touch_file(index);
         self.open.insert(path.as_ref().to_path_buf(), index);
         index
     }
@@ -397,15 +414,23 @@ impl LogBook {
             line.apply_step(&Step::Removing);
         }
         self.lines.push(Entry::File(line));
-        self.remember_file(index);
+        self.touch_file(index);
         index
     }
 
-    fn remember_file(&mut self, index: usize) {
+    fn touch_file(&mut self, index: usize) {
+        if let Some(pos) = self.last_files.iter().position(|&i| i == index) {
+            self.last_files.remove(pos);
+        }
         self.last_files.push(index);
         if self.last_files.len() > 3 {
             self.last_files.remove(0);
         }
+    }
+
+    fn mark_working(&mut self, index: usize) {
+        self.working = Some(index);
+        self.touch_file(index);
     }
 
     pub fn last_file_indexes(&self) -> &[usize] {

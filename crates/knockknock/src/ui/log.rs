@@ -78,7 +78,7 @@ fn path_short(path: &str) -> String {
         .join(MAIN_SEPARATOR_STR)
 }
 
-fn file_end(file: &FileLine) -> SharedString {
+fn file_end(file: &FileLine, is_working: bool, run_going: bool) -> SharedString {
     match (file.outcome, file.failure, file.recoverable) {
         (Some(FileOutcome::Failed), Some(reason), _) => reason_text(reason).into(),
         (Some(FileOutcome::MayBeRecoverable), _, Some(reason)) => recoverable_text(reason).into(),
@@ -86,20 +86,29 @@ fn file_end(file: &FileLine) -> SharedString {
         (Some(FileOutcome::Overwritten), _, _) => {
             file.size.map(format::size).unwrap_or_default().into()
         }
-        (None, _, _) => file.current.map(step_label).unwrap_or_default().into(),
+        (None, _, _) => {
+            if is_working {
+                file.current.map(step_label).unwrap_or_default().into()
+            } else if run_going && !file.steps.is_empty() {
+                "Not removed yet".into()
+            } else {
+                String::new().into()
+            }
+        }
         _ => String::new().into(),
     }
 }
 
-fn file_color(file: &FileLine) -> Rgba {
+fn file_color(file: &FileLine, is_working: bool) -> Rgba {
     match file.outcome {
         Some(FileOutcome::Failed) => theme::ERROR,
         Some(_) => theme::LOG_TEXT,
-        None => theme::WHITE,
+        None if is_working => theme::WHITE,
+        None => theme::LOG_TEXT,
     }
 }
 
-fn bar_colors(file: &FileLine) -> [Rgba; 4] {
+fn bar_colors(file: &FileLine, is_working: bool) -> [Rgba; 4] {
     let mut out = [theme::STEP_OFF; 4];
     for (i, kind) in STEP_ORDER.iter().copied().enumerate() {
         if file.steps.has(kind) {
@@ -108,7 +117,7 @@ fn bar_colors(file: &FileLine) -> [Rgba; 4] {
                     Some(FileOutcome::Failed) => theme::ERROR,
                     _ => theme::STEP_DONE,
                 }
-            } else if file.current == Some(kind) {
+            } else if is_working && file.current == Some(kind) {
                 step_color(kind)
             } else {
                 theme::STEP_DONE
@@ -152,7 +161,7 @@ impl Shredder {
         self.log.len()
     }
 
-    fn file_line_view(&self, file: &FileLine, show_full: bool) -> Line {
+    fn file_line_view(&self, file: &FileLine, index: usize, show_full: bool) -> Line {
         let path = displayed_file_path(file, self.path_display);
         let text = if show_full {
             path
@@ -162,8 +171,9 @@ impl Shredder {
                 _ => path,
             }
         };
-        let is_running = file.outcome.is_none() && file.current.is_some();
-        let text = if is_running && !self.reduce_motion {
+        let is_working = self.log.is_working(index);
+        let run_going = self.running();
+        let text = if is_working && !self.reduce_motion {
             let total = file.bytes_total.max(file.size.unwrap_or(0)).max(1);
             let pass = file.pass.max(1);
             let passes = file.passes.max(1);
@@ -176,14 +186,14 @@ impl Shredder {
         Line {
             number: format::count(file.number).into(),
             text: text.into(),
-            color: file_color(file),
-            background: if is_running {
+            color: file_color(file, is_working),
+            background: if is_working {
                 Some(theme::ROW_HOVER)
             } else {
                 None
             },
-            steps: Some(bar_colors(file)),
-            end: file_end(file),
+            steps: Some(bar_colors(file, is_working)),
+            end: file_end(file, is_working, run_going),
         }
     }
 
@@ -197,7 +207,7 @@ impl Shredder {
                 steps: None,
                 end: SharedString::default(),
             }),
-            log_book::Line::File(file) => Some(self.file_line_view(file, true)),
+            log_book::Line::File(file) => Some(self.file_line_view(file, n, true)),
         }
     }
 
@@ -215,7 +225,7 @@ impl Shredder {
             .line_height(px(21.))
             .children(indexes.iter().enumerate().filter_map(|(pos, &idx)| {
                 let line = match self.log.line(idx)? {
-                    log_book::Line::File(file) => self.file_line_view(file, false),
+                    log_book::Line::File(file) => self.file_line_view(file, idx, false),
                     log_book::Line::Plain(_) => return None,
                 };
                 let opacity = match last - pos {
@@ -302,5 +312,76 @@ impl Shredder {
                     )
                     .child(Scrollbar::vertical(&self.log_scroll)),
             )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::path::Path;
+    use std::sync::Arc;
+
+    fn line_with_steps() -> FileLine {
+        let mut line = FileLine {
+            number: 1,
+            path: Arc::from(Path::new("C:/a.txt")),
+            steps: log_book::Steps::default(),
+            current: Some(StepKind::Checking),
+            pass: 0,
+            passes: 0,
+            bytes_done: 0,
+            bytes_total: 0,
+            size: Some(10),
+            outcome: None,
+            recoverable: None,
+            failure: None,
+        };
+        line.steps.set(StepKind::Overwriting);
+        line.steps.set(StepKind::Checking);
+        line
+    }
+
+    #[test]
+    fn calm_waiting_line_says_not_removed_yet_only_while_running() {
+        let line = line_with_steps();
+        assert_eq!(file_end(&line, false, true).as_ref(), "Not removed yet");
+        assert_eq!(file_end(&line, false, false).as_ref(), "");
+    }
+
+    #[test]
+    fn working_line_shows_current_step() {
+        let line = line_with_steps();
+        assert_eq!(file_end(&line, true, true).as_ref(), "Checking");
+    }
+
+    #[test]
+    fn calm_waiting_line_uses_calm_colors_and_done_steps() {
+        let line = line_with_steps();
+        assert_eq!(file_color(&line, false), theme::LOG_TEXT);
+        assert_eq!(
+            bar_colors(&line, false),
+            [
+                theme::STEP_DONE,
+                theme::STEP_DONE,
+                theme::STEP_OFF,
+                theme::STEP_OFF
+            ]
+        );
+        assert_eq!(bar_colors(&line, false)[1], theme::STEP_DONE);
+    }
+
+    #[test]
+    fn working_line_uses_active_colors() {
+        let line = line_with_steps();
+        assert_eq!(file_color(&line, true), theme::WHITE);
+        assert_eq!(
+            bar_colors(&line, true),
+            [
+                theme::STEP_DONE,
+                theme::BLUE,
+                theme::STEP_OFF,
+                theme::STEP_OFF
+            ]
+        );
     }
 }

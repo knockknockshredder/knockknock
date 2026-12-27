@@ -17,7 +17,10 @@ impl Shredder {
             Tab::All,
             format!("All {}", format::count(self.selection.entries.len() as u64)),
         )];
-        if matches!(self.mode, Mode::Ready) && self.selection.noted > 0 {
+        if matches!(self.mode, Mode::Ready)
+            && self.selection.noted > 0
+            && self.shown_deletion().is_none()
+        {
             tabs.push((
                 Tab::CheckFirst,
                 format!("Check first {}", format::count(self.selection.noted)),

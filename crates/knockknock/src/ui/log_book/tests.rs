@@ -760,3 +760,181 @@ fn a_changed_setting_hides_names_in_old_plain_lines() {
         assert_eq!(log.last_text(mode), "Removed an item from the preset");
     }
 }
+
+#[test]
+fn working_index_tracks_overwrite_all_then_remove_all() {
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::Started {
+        files: 5,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    let names: Vec<String> = (1..=5).map(|n| format!("C:/f{n}.txt")).collect();
+
+    // Overwrite/check all files first; no File results yet.
+    for name in &names {
+        book.apply(&step(name, Step::Overwriting { size: 10 }));
+        assert_one_working(&book, name);
+        book.apply(&progress(name, 1, 1, 10, 10));
+        assert_one_working(&book, name);
+        book.apply(&step(
+            name,
+            Step::Checking {
+                size: 10,
+                sample: true,
+            },
+        ));
+        assert_one_working(&book, name);
+    }
+
+    let files = file_lines(&book);
+    assert_eq!(files.len(), 5);
+    assert!(files.iter().all(|f| f.outcome.is_none()));
+    // Only the last file being checked is working.
+    assert_one_working(&book, "C:/f5.txt");
+
+    // Remove them together at the end: files come back for renaming/removing.
+    for name in &names {
+        book.apply(&step(name, Step::Removing));
+        assert_one_working(&book, name);
+        book.apply(&file(name, FileOutcome::Overwritten, None, None));
+        assert_no_working(&book);
+    }
+
+    assert_no_working(&book);
+    let files = file_lines(&book);
+    assert!(files
+        .iter()
+        .all(|f| f.outcome == Some(FileOutcome::Overwritten)));
+}
+
+#[test]
+fn finished_clears_working_and_new_run_resets() {
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    book.apply(&step("C:/a.txt", Step::Overwriting { size: 10 }));
+    assert_one_working(&book, "C:/a.txt");
+
+    book.apply(&RunEvent::Finished(Box::new(finished(0, 0, 0, 1, false))));
+    assert_no_working(&book);
+
+    // New run.
+    book.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    book.apply(&step("C:/b.txt", Step::Overwriting { size: 10 }));
+    assert_one_working(&book, "C:/b.txt");
+    let files = file_lines(&book);
+    assert_eq!(files.last().unwrap().path.as_ref(), Path::new("C:/b.txt"));
+}
+
+#[test]
+fn clear_resets_working_index() {
+    let mut book = LogBook::new();
+    book.apply(&step("C:/a.txt", Step::Overwriting { size: 10 }));
+    assert_one_working(&book, "C:/a.txt");
+    book.clear();
+    assert_no_working(&book);
+    assert!(book.is_empty());
+}
+
+#[test]
+fn last_three_files_are_most_recently_worked_on_without_duplicates() {
+    let mut book = LogBook::new();
+    for n in 1..=5 {
+        let name = format!("C:/f{n}.txt");
+        book.apply(&step(&name, Step::Overwriting { size: 10 }));
+    }
+    let last = last_paths(&book);
+    assert_eq!(last, vec!["f3.txt", "f4.txt", "f5.txt"]);
+
+    // Files come back for removal; the working one must become last.
+    book.apply(&step("C:/f2.txt", Step::Removing));
+    let last = last_paths(&book);
+    assert_eq!(last, vec!["f4.txt", "f5.txt", "f2.txt"]);
+
+    // Working the same file again moves it to the end without duplicating.
+    book.apply(&step("C:/f4.txt", Step::Removing));
+    let last = last_paths(&book);
+    assert_eq!(last, vec!["f5.txt", "f2.txt", "f4.txt"]);
+}
+
+#[test]
+fn hidden_path_modes_still_render_file_paths() {
+    let mut book = LogBook::new();
+    book.apply(&step(
+        "C:/Users/secret/Documents/diary.txt",
+        Step::Overwriting { size: 10 },
+    ));
+    book.apply(&file(
+        "C:/Users/secret/Documents/diary.txt",
+        FileOutcome::Overwritten,
+        None,
+        None,
+    ));
+    let line = book.line(0).unwrap();
+    match line {
+        super::Line::File(file) => {
+            let full = paths::display(&file.path, PathDisplay::Full, file.number);
+            let numbered = paths::display(&file.path, PathDisplay::Numbered, file.number);
+            let hidden = paths::display(&file.path, PathDisplay::PartlyHidden, file.number);
+            assert!(full.contains("diary.txt"));
+            assert_eq!(numbered, "File_1");
+            assert!(!hidden.contains("secret"));
+            assert!(!hidden.contains("diary.txt"));
+            assert!(hidden.contains("***"));
+        }
+        _ => panic!("expected file line"),
+    }
+}
+
+fn assert_one_working(book: &LogBook, path: &str) {
+    let mut working = Vec::new();
+    for i in 0..book.len() {
+        if book.is_working(i) {
+            working.push(i);
+        }
+    }
+    assert_eq!(
+        working.len(),
+        1,
+        "expected exactly one working line, got {working:?}"
+    );
+    match book.line(working[0]).unwrap() {
+        super::Line::File(file) => assert_eq!(file.path.as_ref(), Path::new(path)),
+        _ => panic!("working line must be a file line"),
+    }
+}
+
+fn assert_no_working(book: &LogBook) {
+    let working: Vec<usize> = (0..book.len()).filter(|&i| book.is_working(i)).collect();
+    assert!(
+        working.is_empty(),
+        "expected no working line, got {working:?}"
+    );
+}
+
+fn last_paths(book: &LogBook) -> Vec<String> {
+    book.last_file_indexes()
+        .iter()
+        .filter_map(|&i| match book.line(i)? {
+            super::Line::File(file) => Some(
+                file.path
+                    .file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .into_owned(),
+            ),
+            _ => None,
+        })
+        .collect()
+}
