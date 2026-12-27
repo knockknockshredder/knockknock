@@ -1,0 +1,472 @@
+use std::collections::HashMap;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+
+use crate::core::run::{
+    End, FileOutcome, Finished, RootResultDto, RootStatus, RunEvent, Step, UnknownItem,
+};
+use crate::ui::model::Kind;
+
+/// One selected item to track.
+#[derive(Debug, Clone)]
+pub struct ProgressItem {
+    pub path: Option<PathBuf>,
+    pub kind: Kind,
+    pub files: u64,
+    /// Lies inside another selected item and is counted by that item.
+    pub covered: bool,
+}
+
+/// Where a run is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Phase {
+    Starting,
+    Deleting,
+    Stopping,
+    CleaningUp,
+    Over,
+}
+
+/// What is known about one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemState {
+    Waiting,
+    Working,
+    Done(DoneState),
+}
+
+/// The end state of one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DoneState {
+    Overwritten,
+    MayBeRecoverable,
+    NotDeleted,
+    NotStarted,
+    /// The run broke off before this item reported.
+    Unknown,
+}
+
+/// Counts for one item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct Counts {
+    pub overwritten: u64,
+    pub may_be_recoverable: u64,
+    pub not_deleted: u64,
+    pub not_started: u64,
+}
+
+impl Counts {
+    fn from_result(result: &RootResultDto) -> Self {
+        Self {
+            overwritten: result.files_overwritten,
+            may_be_recoverable: result.files_may_be_recoverable,
+            not_deleted: result.files_failed,
+            not_started: result.files_not_started,
+        }
+    }
+
+    fn processed(self) -> u64 {
+        self.overwritten + self.may_be_recoverable + self.not_deleted
+    }
+}
+
+/// A snapshot of one item.
+#[derive(Debug, Clone, Copy)]
+pub struct ItemView {
+    pub kind: Kind,
+    pub total_files: u64,
+    pub counts: Counts,
+    pub state: ItemState,
+}
+
+impl ItemView {
+    pub fn processed(&self) -> u64 {
+        self.counts.processed()
+    }
+}
+
+/// The file being worked on now.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Current {
+    pub path: Arc<Path>,
+    pub step: Step,
+    pub bytes_done: u64,
+    pub bytes_total: u64,
+}
+
+#[derive(Debug, Clone)]
+struct ItemSlot {
+    path: Option<PathBuf>,
+    kind: Kind,
+    total_files: u64,
+    counts: Counts,
+    state: ItemState,
+    saw_file: bool,
+    has_result: bool,
+    covered: bool,
+}
+
+impl ItemSlot {
+    fn new(item: ProgressItem) -> Self {
+        Self {
+            path: item.path,
+            kind: item.kind,
+            total_files: item.files,
+            counts: Counts::default(),
+            state: ItemState::Waiting,
+            saw_file: false,
+            has_result: false,
+            covered: item.covered,
+        }
+    }
+
+    fn view(&self) -> ItemView {
+        ItemView {
+            kind: self.kind,
+            total_files: self.total_files,
+            counts: self.counts,
+            state: self.state,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum Lookup {
+    Item(usize),
+    Trash,
+    Unplaced,
+}
+
+/// Progress of a real deletion, fed by run events.
+#[derive(Debug)]
+pub struct RunProgress {
+    items: Vec<ItemSlot>,
+    exact: HashMap<PathBuf, usize>,
+    trash_index: Option<usize>,
+    phase: Phase,
+    current: Option<Current>,
+    unplaced: Counts,
+    total_files: u64,
+    clean_end: bool,
+}
+
+impl RunProgress {
+    pub fn new(items: impl IntoIterator<Item = ProgressItem>) -> Self {
+        let items: Vec<ItemSlot> = items.into_iter().map(ItemSlot::new).collect();
+        let mut exact = HashMap::new();
+        let mut trash_index = None;
+        let mut total_files = 0u64;
+        for (index, item) in items.iter().enumerate() {
+            if !item.covered {
+                total_files += item.total_files;
+            }
+            match &item.path {
+                Some(path) => {
+                    if !item.covered {
+                        exact.insert(path.clone(), index);
+                    }
+                }
+                None => {
+                    trash_index = Some(index);
+                }
+            }
+        }
+        Self {
+            items,
+            exact,
+            trash_index,
+            phase: Phase::Starting,
+            current: None,
+            unplaced: Counts::default(),
+            total_files,
+            clean_end: false,
+        }
+    }
+
+    pub fn apply(&mut self, event: &RunEvent) {
+        match event {
+            RunEvent::Started { .. } => {
+                self.phase = Phase::Deleting;
+            }
+            RunEvent::Step { path, step } => {
+                self.phase_if_active();
+                self.set_current(path.clone(), *step);
+                self.mark_working_path(path);
+            }
+            RunEvent::Progress {
+                path, done, total, ..
+            } => {
+                self.phase_if_active();
+                self.set_progress(path.clone(), *done, *total);
+                self.mark_working_path(path);
+            }
+            RunEvent::Warning { .. } => {}
+            RunEvent::File { path, outcome, .. } => {
+                self.phase_if_active();
+                self.record_file(path, *outcome);
+            }
+            RunEvent::Item(result) => {
+                self.phase_if_active();
+                self.record_item(result);
+            }
+            RunEvent::Stopping => {
+                self.phase = Phase::Stopping;
+            }
+            RunEvent::CleaningUp => {
+                self.phase = Phase::CleaningUp;
+            }
+            RunEvent::Finished(finished) => {
+                self.finish(finished);
+            }
+        }
+    }
+
+    pub fn phase(&self) -> Phase {
+        self.phase
+    }
+
+    pub fn item(&self, index: usize) -> Option<ItemView> {
+        self.items.get(index).map(ItemSlot::view)
+    }
+
+    pub fn items_len(&self) -> usize {
+        self.items.len()
+    }
+
+    pub fn processed(&self) -> u64 {
+        let items: u64 = self.items.iter().map(|item| item.counts.processed()).sum();
+        items + self.unplaced.processed()
+    }
+
+    pub fn total(&self) -> u64 {
+        self.total_files
+    }
+
+    pub fn percent(&self) -> u8 {
+        if matches!(self.phase, Phase::Over) && self.clean_end {
+            return 100;
+        }
+        let raw = self.raw_percent();
+        if matches!(self.phase, Phase::Over) {
+            raw
+        } else {
+            raw.min(99)
+        }
+    }
+
+    fn raw_percent(&self) -> u8 {
+        if self.total_files == 0 {
+            return 0;
+        }
+        let processed = self.processed();
+        let ratio = (processed.saturating_mul(100)) / self.total_files;
+        ratio.min(100) as u8
+    }
+
+    pub fn current(&self) -> Option<&Current> {
+        self.current.as_ref()
+    }
+
+    pub fn processed_in(&self, index: usize) -> u64 {
+        self.items
+            .get(index)
+            .map(|item| item.counts.processed())
+            .unwrap_or(0)
+    }
+
+    pub fn unplaced(&self) -> Counts {
+        self.unplaced
+    }
+
+    fn phase_if_active(&mut self) {
+        if matches!(self.phase, Phase::Starting) {
+            self.phase = Phase::Deleting;
+        }
+    }
+
+    fn set_current(&mut self, path: Arc<Path>, step: Step) {
+        self.current = Some(Current {
+            path,
+            step,
+            bytes_done: 0,
+            bytes_total: 0,
+        });
+    }
+
+    fn set_progress(&mut self, path: Arc<Path>, done: u64, total: u64) {
+        match &mut self.current {
+            Some(current) if current.path.as_ref() == path.as_ref() => {
+                current.bytes_done = done;
+                current.bytes_total = total;
+            }
+            _ => {
+                self.current = Some(Current {
+                    path,
+                    // Progress implies an overwrite is happening.
+                    step: Step::Overwriting { size: total },
+                    bytes_done: done,
+                    bytes_total: total,
+                });
+            }
+        }
+    }
+
+    fn mark_working_path(&mut self, path: &Path) {
+        if let Lookup::Item(index) = self.lookup(path) {
+            let item = &mut self.items[index];
+            if !item.has_result && matches!(item.state, ItemState::Waiting) {
+                item.state = ItemState::Working;
+            }
+        }
+    }
+
+    fn record_file(&mut self, path: &Path, outcome: FileOutcome) {
+        match self.lookup(path) {
+            Lookup::Item(index) => {
+                let item = &mut self.items[index];
+                item.saw_file = true;
+                if !item.has_result {
+                    apply_outcome(&mut item.counts, outcome);
+                    item.state = ItemState::Working;
+                }
+            }
+            Lookup::Trash => {
+                if let Some(index) = self.trash_index {
+                    let item = &mut self.items[index];
+                    item.saw_file = true;
+                    if !item.has_result {
+                        apply_outcome(&mut item.counts, outcome);
+                        item.state = ItemState::Working;
+                    }
+                } else {
+                    apply_outcome(&mut self.unplaced, outcome);
+                }
+            }
+            Lookup::Unplaced => {
+                apply_outcome(&mut self.unplaced, outcome);
+            }
+        }
+    }
+
+    fn record_item(&mut self, result: &RootResultDto) {
+        let index = if result.requested_path.is_empty() {
+            self.trash_index
+        } else {
+            self.exact.get(Path::new(&result.requested_path)).copied()
+        };
+        let Some(index) = index else {
+            return;
+        };
+        let item = &mut self.items[index];
+        item.counts = Counts::from_result(result);
+        item.state = ItemState::Done(done_from_status(result.status));
+        item.has_result = true;
+    }
+
+    fn finish(&mut self, finished: &Finished) {
+        self.phase = Phase::Over;
+        self.current = None;
+        let broke = matches!(&finished.end, End::Broke { .. });
+        self.clean_end = !finished.stopped && !broke;
+        let unknown = match &finished.end {
+            End::Reported { .. } => &[][..],
+            End::Broke { unknown, .. } => unknown.as_slice(),
+        };
+        let unknown_empty = unknown.iter().any(|item| item.path.is_empty());
+        for (index, item) in self.items.iter_mut().enumerate() {
+            if item.has_result || item.covered {
+                continue;
+            }
+            let is_unknown = is_unknown_item(
+                item,
+                index == self.trash_index.unwrap_or(usize::MAX),
+                unknown,
+                unknown_empty,
+            );
+            if is_unknown {
+                // Counts stay as observed; status is unknown because the run broke off.
+                item.state = ItemState::Done(DoneState::Unknown);
+            } else {
+                // No result reported: nothing is known to have been deleted.
+                let processed = item.counts.processed();
+                if processed < item.total_files {
+                    item.counts.not_started += item.total_files - processed;
+                }
+                item.state = ItemState::Done(DoneState::NotStarted);
+            }
+            item.has_result = true;
+        }
+        let states: Vec<ItemState> = self.items.iter().map(|item| item.state).collect();
+        for index in 0..self.items.len() {
+            let item = &self.items[index];
+            if item.has_result || !item.covered {
+                continue;
+            }
+            let state = item
+                .path
+                .as_deref()
+                .and_then(|path| match self.lookup(path) {
+                    Lookup::Item(owner) => Some(states[owner]),
+                    Lookup::Trash | Lookup::Unplaced => None,
+                })
+                .unwrap_or(ItemState::Done(DoneState::NotStarted));
+            let item = &mut self.items[index];
+            item.state = state;
+            item.has_result = true;
+        }
+    }
+
+    fn lookup(&self, path: &Path) -> Lookup {
+        if let Some(&index) = self.exact.get(path) {
+            return Lookup::Item(index);
+        }
+        // Nearest folder above that is an item: walk ancestors from parent upward.
+        for ancestor in path.ancestors().skip(1) {
+            if let Some(&index) = self.exact.get(ancestor) {
+                return Lookup::Item(index);
+            }
+        }
+        if self.trash_index.is_some() {
+            Lookup::Trash
+        } else {
+            Lookup::Unplaced
+        }
+    }
+}
+
+fn is_unknown_item(
+    item: &ItemSlot,
+    is_trash: bool,
+    unknown: &[UnknownItem],
+    unknown_empty: bool,
+) -> bool {
+    if is_trash && unknown_empty {
+        return true;
+    }
+    let Some(path) = &item.path else {
+        return false;
+    };
+    unknown
+        .iter()
+        .any(|entry| !entry.path.is_empty() && Path::new(&entry.path) == path.as_path())
+}
+
+fn done_from_status(status: RootStatus) -> DoneState {
+    match status {
+        RootStatus::Overwritten => DoneState::Overwritten,
+        RootStatus::MayBeRecoverable => DoneState::MayBeRecoverable,
+        RootStatus::NotStarted => DoneState::NotStarted,
+        RootStatus::Failed => DoneState::NotDeleted,
+    }
+}
+
+fn apply_outcome(counts: &mut Counts, outcome: FileOutcome) {
+    match outcome {
+        FileOutcome::Overwritten => counts.overwritten += 1,
+        FileOutcome::MayBeRecoverable => counts.may_be_recoverable += 1,
+        FileOutcome::Failed => counts.not_deleted += 1,
+    }
+}
+
+#[cfg(test)]
+mod tests;
