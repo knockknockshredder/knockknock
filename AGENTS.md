@@ -234,9 +234,11 @@ pnpm lint         # TypeScript type checking
 pnpm tauri build  # Native production build
 ```
 
-Rust-specific checks:
+Rust-specific checks. The engine belongs to the workspace in the repository
+root, the Tauri app to the one in `src-tauri/`:
 
 ```bash
+cargo test -p knockknock-engine -- --test-threads=1
 cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
 cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
 ```
@@ -244,6 +246,7 @@ cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
 Clippy must pass without warnings:
 
 ```bash
+cargo clippy -p knockknock-engine --all-targets -- -D warnings
 cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
 ```
 

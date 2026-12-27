@@ -85,10 +85,13 @@ The current scripts perform:
 * `pnpm test` — Rust tests followed by Vitest frontend tests
 * `pnpm lint` — TypeScript type checking with `tsc --noEmit`
 
-Rust workspace checks:
+Rust workspace checks. The engine belongs to the workspace in the repository
+root, the Tauri app to the one in `src-tauri/`:
 
 ```bash
 cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
+cargo clippy -p knockknock-engine --all-targets --features disposable-tests -- -D warnings
+cargo test -p knockknock-engine -- --test-threads=1
 cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --features knockknock-engine/disposable-tests -- -D warnings
 cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
 ```
@@ -108,6 +111,7 @@ with the `disposable-tests` feature and refuse to run unless
 `KNOCKKNOCK_DISPOSABLE=1` is set. Run them only on a disposable machine:
 
 ```bash
+KNOCKKNOCK_DISPOSABLE=1 cargo test -p knockknock-engine --features disposable-tests -- --test-threads=1
 KNOCKKNOCK_DISPOSABLE=1 cargo test --manifest-path src-tauri/Cargo.toml --workspace --features knockknock-engine/disposable-tests -- --test-threads=1
 ```
 
@@ -128,7 +132,7 @@ Set `KNOCKKNOCK_RAW_FS`, `KNOCKKNOCK_RAW_IMAGE`, and `KNOCKKNOCK_RAW_MOUNT` to a
 fresh image and mount directory, then run it on a disposable machine:
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine --test raw_disk -- --ignored --nocapture --test-threads=1
+cargo test -p knockknock-engine --test raw_disk -- --ignored --nocapture --test-threads=1
 ```
 
 Paths must be absolute. The image name must start with `raw-disk` (and end in
@@ -158,7 +162,7 @@ new directory on a disposable ext4 filesystem with `KNOCKKNOCK_DISPOSABLE=1`:
 ```bash
 KNOCKKNOCK_DISPOSABLE=1 bash scripts/storage-images.sh <new directory>
 KNOCKKNOCK_DISPOSABLE=1 KNOCKKNOCK_IMAGES=<new directory>/mnt \
-  cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine \
+  cargo test -p knockknock-engine \
   --features disposable-tests --lib on_prepared_images \
   -- --ignored --test-threads=1
 KNOCKKNOCK_DISPOSABLE=1 bash scripts/storage-images.sh --teardown <new directory>
