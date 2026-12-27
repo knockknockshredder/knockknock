@@ -3,7 +3,6 @@ name = "knockknock-engine"
 version = "0.7.1"
 edition = "2021"
 rust-version = "1.86"
-workspace = "../../src-tauri"
 
 [lib]
 name = "knockknock_engine"

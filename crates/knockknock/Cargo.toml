@@ -1,0 +1,33 @@
+[package]
+name = "knockknock"
+version = "0.7.1"
+description = "Open-source local data deletion utility for Windows, macOS, and Linux"
+authors = ["KnockKnock Contributors"]
+edition = "2021"
+rust-version = "1.100"
+license = "MIT"
+repository = "https://github.com/knockknockshredder/knockknock"
+homepage = "https://knockknockapp.org"
+
+[features]
+# Lets a script click through the running app, take screenshots and measure it.
+# Never on by default: a release build must not carry it.
+driver = ["gpui-kit/driver", "gpui-kit/profiler", "dep:serde_json"]
+
+[dependencies]
+gpui-kit = { version = "=1.1.0", default-features = false, features = [
+  "gpui-pre",
+  "component",
+  "assets",
+  "x11",
+] }
+serde_json = { version = "1", optional = true }
+
+[dev-dependencies]
+gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_UI_WindowsAndMessaging"] }
+
+[target.'cfg(target_os = "macos")'.dependencies]
+objc2-app-kit = { version = "0.3", features = ["NSWorkspace", "NSAccessibility"] }

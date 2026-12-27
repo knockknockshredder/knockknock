@@ -1,0 +1,168 @@
+//! The 40 pixel title bar: name, settings toggle and the window buttons.
+
+use gpui_kit::component::{Icon, TitleBar};
+use gpui_kit::{
+    div, prelude::*, px, ClickEvent, Context, FontWeight, IntoElement, MouseButton, Role,
+    SharedString, Window, WindowControlArea,
+};
+
+use super::app::{Page, Shredder};
+use super::theme;
+
+/// What a window button does. Windows handles the pointer itself through the
+/// control area; Linux needs a click handler. macOS draws its own buttons.
+#[derive(Clone, Copy)]
+enum WindowAction {
+    Minimize,
+    Maximize,
+    Close,
+}
+
+impl WindowAction {
+    fn run(self, window: &mut Window) {
+        match self {
+            Self::Minimize => window.minimize_window(),
+            Self::Maximize => window.zoom_window(),
+            Self::Close => window.remove_window(),
+        }
+    }
+}
+
+/// A 40 by 36 button that does not start a window drag.
+fn bar_button(
+    id: &'static str,
+    label: impl Into<SharedString>,
+    icon: &'static str,
+    icon_size: f32,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    div()
+        .id(id)
+        .role(Role::Button)
+        .aria_label(label.into())
+        .tab_stop(true)
+        .focusable()
+        .occlude()
+        .w(px(40.))
+        .h(px(36.))
+        .flex()
+        .flex_none()
+        .items_center()
+        .justify_center()
+        .rounded(px(6.))
+        .border_2()
+        .border_color(gpui_kit::transparent_black())
+        .text_color(theme::MUTED)
+        .hover(|style| style.text_color(theme::TEXT))
+        .focus_visible(|style| style.border_color(theme::WHITE))
+        .on_mouse_down(MouseButton::Left, |_, window, cx| {
+            window.prevent_default();
+            cx.stop_propagation();
+        })
+        .child(Icon::empty().path(icon).size(px(icon_size)))
+}
+
+fn window_button(
+    id: &'static str,
+    label: &'static str,
+    icon: &'static str,
+    icon_size: f32,
+    action: WindowAction,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let area = match action {
+        WindowAction::Minimize => WindowControlArea::Min,
+        WindowAction::Maximize => WindowControlArea::Max,
+        WindowAction::Close => WindowControlArea::Close,
+    };
+    bar_button(id, label, icon, icon_size)
+        .when(cfg!(target_os = "windows"), |this| {
+            this.window_control_area(area)
+        })
+        .on_click(move |event, window, cx| {
+            cx.stop_propagation();
+            // On Windows the pointer is already handled by the control area.
+            if !cfg!(target_os = "windows") || matches!(event, ClickEvent::Keyboard(_)) {
+                action.run(window);
+            }
+        })
+}
+
+impl Shredder {
+    pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let settings = self.page == Page::Settings;
+        let (flip_label, flip_icon) = if settings {
+            ("Back to files", "icons/x.svg")
+        } else {
+            ("Settings", "icons/settings.svg")
+        };
+
+        TitleBar::new()
+            .window_controls(false)
+            .h(theme::TITLE_HEIGHT)
+            .pl(if cfg!(target_os = "macos") {
+                px(80.)
+            } else {
+                px(18.)
+            })
+            .pr(px(6.))
+            .bg(theme::CHROME)
+            .child(
+                div()
+                    .id("home")
+                    .role(Role::Button)
+                    .tab_stop(true)
+                    .focusable()
+                    .occlude()
+                    .flex()
+                    .items_center()
+                    .h(px(36.))
+                    .text_size(px(15.))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .focus_visible(|style| style.border_b_2().border_color(theme::WHITE))
+                    .on_mouse_down(MouseButton::Left, |_, window, cx| {
+                        window.prevent_default();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(|this, _, _, cx| this.show(Page::Files, cx)))
+                    .child("KnockKnock"),
+            )
+            .child(
+                div()
+                    .flex()
+                    .child(
+                        bar_button("flip-page", flip_label, flip_icon, 18.)
+                            .mr(px(8.))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                let page = if settings {
+                                    Page::Files
+                                } else {
+                                    Page::Settings
+                                };
+                                this.show(page, cx);
+                            })),
+                    )
+                    .when(!cfg!(target_os = "macos"), |this| {
+                        this.child(window_button(
+                            "minimize",
+                            "Minimize window",
+                            "icons/minus.svg",
+                            16.,
+                            WindowAction::Minimize,
+                        ))
+                        .child(window_button(
+                            "maximize",
+                            "Maximize window",
+                            "icons/square.svg",
+                            13.,
+                            WindowAction::Maximize,
+                        ))
+                        .child(window_button(
+                            "close",
+                            "Close window",
+                            "icons/x.svg",
+                            17.,
+                            WindowAction::Close,
+                        ))
+                    }),
+            )
+    }
+}

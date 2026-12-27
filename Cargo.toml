@@ -1,0 +1,20 @@
+# The old Tauri app stays in its own workspace until the port replaces it.
+[workspace]
+members = ["crates/knockknock-engine", "crates/knockknock"]
+exclude = ["src-tauri"]
+resolver = "2"
+
+# Keep target/ small: line tables keep backtraces in our code, dependencies need
+# no symbols.
+[profile.dev]
+debug = "line-tables-only"
+
+[profile.dev.package."*"]
+debug = false
+
+# Smaller download. Unwinding stays: a panic on a worker thread must not take the
+# whole process down in the middle of a deletion.
+[profile.release]
+lto = true
+codegen-units = 1
+strip = true

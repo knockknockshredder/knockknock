@@ -1,5 +1,6 @@
 [workspace]
-members = ["../crates/knockknock-engine"]
+# One-member workspace: the engine belongs to the workspace in the repository
+# root now, and this app only depends on it.
 
 [package]
 name = "knockknock"

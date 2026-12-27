@@ -2114,7 +2114,6 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
- "tempfile",
  "thiserror 1.0.69",
  "windows 0.59.0",
  "windows-sys 0.59.0",
