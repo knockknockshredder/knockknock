@@ -170,7 +170,7 @@ fn lock_folder(folder: &Path) -> io::Result<()> {
 #[cfg(unix)]
 fn lock_folder(folder: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
-    fs::set_permissions(folder, fs::Permissions::from_mode(0))
+    fs::set_permissions(folder, fs::Permissions::from_mode(0o000))
 }
 
 /// The presets of the design, without what the demo cannot make.

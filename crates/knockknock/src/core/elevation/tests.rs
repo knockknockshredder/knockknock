@@ -23,7 +23,7 @@ type During = Box<dyn Fn() + Send + Sync>;
 struct Prompt {
     asked: Mutex<Vec<(PathBuf, String)>>,
     during: Mutex<Option<During>>,
-    answer: Mutex<Option<Answer>>,
+    answer: Mutex<Option<Result<(), RestartError>>>,
 }
 
 struct Windows {
@@ -36,14 +36,14 @@ impl System for Windows {
         self.elevated
     }
 
-    fn run_as_admin(&self, program: &Path, argument: &str) -> Answer {
+    fn run_as_admin(&self, program: &Path, argument: &str) -> Result<(), RestartError> {
         let asked = (program.to_path_buf(), argument.to_string());
         self.prompt.asked.lock().unwrap().push(asked);
         if let Some(during) = self.prompt.during.lock().unwrap().as_ref() {
             during();
         }
         let answer = self.prompt.answer.lock().unwrap().take();
-        answer.unwrap_or(Answer::Started)
+        answer.unwrap_or(Ok(()))
     }
 }
 
@@ -106,7 +106,7 @@ impl Fixture {
         *self.prompt.during.lock().unwrap() = Some(Box::new(act));
     }
 
-    fn answer(&self, answer: Answer) {
+    fn answer(&self, answer: Result<(), RestartError>) {
         *self.prompt.answer.lock().unwrap() = Some(answer);
     }
 
@@ -307,14 +307,19 @@ fn nothing_changes_while_the_prompt_is_open() {
 #[test]
 fn a_declined_or_failed_prompt_leaves_a_working_app() {
     let fixture = Fixture::new().without_pin();
-    for answer in [Answer::Declined, Answer::Failed("no".to_string())] {
-        fixture.answer(answer.clone());
+    for declined in [true, false] {
+        fixture.answer(Err(if declined {
+            RestartError::Declined
+        } else {
+            RestartError::Failed("no".to_string())
+        }));
 
         let refused = fixture.restart().unwrap_err();
 
-        match answer {
-            Answer::Declined => assert!(matches!(refused, RestartError::Declined)),
-            _ => assert!(matches!(refused, RestartError::Failed(why) if why == "no")),
+        if declined {
+            assert!(matches!(refused, RestartError::Declined));
+        } else {
+            assert!(matches!(refused, RestartError::Failed(why) if why == "no"));
         }
         assert!(fixture.folder_is_held());
         fixture.dir.lock().unwrap();

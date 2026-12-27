@@ -80,13 +80,6 @@ impl From<RestartHoldError> for RestartError {
     }
 }
 
-#[derive(Debug, Clone)]
-pub(super) enum Answer {
-    Started,
-    Declined,
-    Failed(String),
-}
-
 /// The operating system, so that no test opens a prompt.
 pub(super) trait System: Send + Sync {
     /// Whether this copy has admin rights; `None` where the app cannot restart
@@ -94,7 +87,7 @@ pub(super) trait System: Send + Sync {
     fn elevated(&self) -> Option<bool>;
 
     /// Blocks while the prompt is open.
-    fn run_as_admin(&self, program: &Path, argument: &str) -> Answer;
+    fn run_as_admin(&self, program: &Path, argument: &str) -> Result<(), RestartError>;
 }
 
 #[cfg(not(windows))]
@@ -106,8 +99,8 @@ impl System for Unsupported {
         None
     }
 
-    fn run_as_admin(&self, _: &Path, _: &str) -> Answer {
-        Answer::Failed("not supported".to_string())
+    fn run_as_admin(&self, _: &Path, _: &str) -> Result<(), RestartError> {
+        Err(RestartError::Failed("not supported".to_string()))
     }
 }
 
@@ -164,14 +157,9 @@ impl Elevation {
         // Each guard gives way again on every return but the last.
         let restart = self.runner.hold_for_restart()?;
         let (_presets, saved) = self.runner.presets().hold_for_restart(lost.is_some())?;
-        match self.system.run_as_admin(&program, RESTARTED) {
-            Answer::Started => {
-                // Before the presets are let go, so that nothing gets in between.
-                restart.leave();
-                Ok(Started { saved })
-            }
-            Answer::Declined => Err(RestartError::Declined),
-            Answer::Failed(why) => Err(RestartError::Failed(why)),
-        }
+        self.system.run_as_admin(&program, RESTARTED)?;
+        // Before the presets are let go, so that nothing gets in between.
+        restart.leave();
+        Ok(Started { saved })
     }
 }

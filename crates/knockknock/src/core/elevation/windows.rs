@@ -17,7 +17,7 @@ use windows_sys::Win32::UI::Shell::{
 };
 use windows_sys::Win32::UI::WindowsAndMessaging::SW_SHOWNORMAL;
 
-use super::{Answer, System};
+use super::{RestartError, System};
 
 pub(super) struct Windows;
 
@@ -30,7 +30,7 @@ impl System for Windows {
 
     /// The program is passed as its own string, never as part of a command
     /// line, so no character in its path needs quoting.
-    fn run_as_admin(&self, program: &Path, argument: &str) -> Answer {
+    fn run_as_admin(&self, program: &Path, argument: &str) -> Result<(), RestartError> {
         let verb = wide("runas".as_ref());
         let file = wide(program.as_os_str());
         let parameters = wide(argument.as_ref());
@@ -62,11 +62,11 @@ impl System for Windows {
         // process handle is asked for.
         let answer = unsafe {
             if ShellExecuteExW(&mut info) != 0 {
-                Answer::Started
+                Ok(())
             } else {
                 match GetLastError() {
-                    ERROR_CANCELLED => Answer::Declined,
-                    error => Answer::Failed(format!("error {error}")),
+                    ERROR_CANCELLED => Err(RestartError::Declined),
+                    error => Err(RestartError::Failed(format!("error {error}"))),
                 }
             }
         };

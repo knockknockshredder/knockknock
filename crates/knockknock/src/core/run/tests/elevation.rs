@@ -1,20 +1,25 @@
 use super::*;
-use crate::core::elevation::{Answer, Elevation, RestartError, System};
+use crate::core::elevation::{Elevation, RestartError, System};
 
 /// Answers for the administrator prompt, and may look on while it is open.
-struct Prompt(Box<dyn Fn() -> Answer + Send + Sync>);
+struct Prompt(Box<Answering>);
+
+type Answering = dyn Fn() -> Result<(), RestartError> + Send + Sync;
 
 impl System for Prompt {
     fn elevated(&self) -> Option<bool> {
         Some(false)
     }
 
-    fn run_as_admin(&self, _: &Path, _: &str) -> Answer {
+    fn run_as_admin(&self, _: &Path, _: &str) -> Result<(), RestartError> {
         (self.0)()
     }
 }
 
-fn elevation(fixture: &Fixture, answer: impl Fn() -> Answer + Send + Sync + 'static) -> Elevation {
+fn elevation(
+    fixture: &Fixture,
+    answer: impl Fn() -> Result<(), RestartError> + Send + Sync + 'static,
+) -> Elevation {
     Elevation::with(fixture.runner.clone(), Box::new(Prompt(Box::new(answer))))
 }
 
@@ -60,7 +65,7 @@ fn no_run_starts_while_asking_or_after_the_restart() {
     let fixture = Arc::new(Fixture::new());
     let file = fixture.file("a.txt");
     let review = Arc::new(fixture.review());
-    let answers = Arc::new(Mutex::new(vec![Answer::Started, Answer::Declined]));
+    let answers = Arc::new(Mutex::new(vec![Ok(()), Err(RestartError::Declined)]));
     let (seen, inside, shown) = (fixture.clone(), answers.clone(), review.clone());
     let elevation = elevation(&fixture, move || {
         let (result, _) = seen.start(&shown, None);
