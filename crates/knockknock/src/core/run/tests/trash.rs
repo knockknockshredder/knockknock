@@ -137,6 +137,7 @@ pub(super) fn stand_in(trash: &Arc<Mutex<FakeTrash>>, hooks: &Arc<Hooks>) -> Tra
                     progress.clone(),
                     cancel,
                     journal,
+                    None,
                 );
                 // The record follows only once the content is gone, and can only
                 // make the result worse.
@@ -162,6 +163,7 @@ pub(super) fn stand_in(trash: &Arc<Mutex<FakeTrash>>, hooks: &Arc<Hooks>) -> Tra
                     progress,
                     &CancellationToken::new(),
                     journal,
+                    None,
                 );
                 for record in records.roots {
                     let item = batch

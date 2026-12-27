@@ -8,11 +8,13 @@ use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
+use knockknock_engine::browser::cleanup::execute_roots_while_closed;
 use knockknock_engine::browser::process::CloseResult;
 use knockknock_engine::shredder::errors::ShredError;
 use knockknock_engine::shredder::types::ShredResult;
 use knockknock_engine::shredder::{FileStep, ProgressReporter};
 
+use super::browsers::Closed;
 use super::*;
 use crate::core::elevation::PresetsLostConfirmed;
 use crate::core::faults::{fail, Step as FaultStep};
@@ -23,6 +25,7 @@ use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind};
 
 mod after;
+mod browser_data;
 mod browsers;
 mod cleanup;
 mod elevation;
@@ -71,6 +74,7 @@ struct OpenBrowsers {
 /// The browsers of this computer, made up, with their data below `root`.
 fn stand_ins(browsers: &Arc<Mutex<OpenBrowsers>>, root: PathBuf) -> Browsers {
     let (close, closed) = (browsers.clone(), browsers.clone());
+    let deleting = browsers.clone();
     Browsers {
         close: Box::new(move |browser, profiles, _| {
             let act = {
@@ -90,25 +94,30 @@ fn stand_ins(browsers: &Arc<Mutex<OpenBrowsers>>, root: PathBuf) -> Browsers {
             browsers.open.remove(browser);
             CloseResult::Closed
         }),
-        closed: Box::new(move |browser, _| {
-            let (browsers, browser) = (closed.clone(), browser.to_string());
-            Box::new(move || {
-                let (answer, checks, act) = {
-                    let mut browsers = browsers.lock().unwrap();
-                    browsers.checks += 1;
-                    let answer = !browsers.open.contains(browser.as_str())
-                        && !browsers.unknown.contains(browser.as_str());
-                    (answer, browsers.checks, browsers.on_check.take())
-                };
-                if let Some(mut act) = act {
-                    act(checks);
-                    browsers.lock().unwrap().on_check = Some(act);
-                }
-                answer
-            })
-        }),
-        bases: Box::new(move |_| vec![root.clone()]),
+        closed: looking(closed),
+        closed_while_deleting: looking(deleting),
+        bases: Box::new(move |browser| vec![root.join(browser), root.join("far").join(browser)]),
     }
+}
+
+fn looking(closed: Arc<Mutex<OpenBrowsers>>) -> Closed {
+    Box::new(move |browser, _| {
+        let (browsers, browser) = (closed.clone(), browser.to_string());
+        Box::new(move || {
+            let (answer, checks, act) = {
+                let mut browsers = browsers.lock().unwrap();
+                browsers.checks += 1;
+                let answer = !browsers.open.contains(browser.as_str())
+                    && !browsers.unknown.contains(browser.as_str());
+                (answer, browsers.checks, browsers.on_check.take())
+            };
+            if let Some(mut act) = act {
+                act(checks);
+                browsers.lock().unwrap().on_check = Some(act);
+            }
+            answer
+        })
+    })
 }
 
 struct Tap {
@@ -165,7 +174,7 @@ impl ProgressReporter for Tap {
 fn tapped(hooks: &Arc<Hooks>) -> Engine {
     let hooks = hooks.clone();
     Box::new(
-        move |request, policy, protection, progress, cancel, journal| {
+        move |request, policy, protection, progress, cancel, journal, closed| {
             // Not waited for: while one run is held in the hook, a second one that
             // got this far goes past it and fails the test instead of hanging it.
             if let Ok(mut hook) = hooks.before.try_lock() {
@@ -177,7 +186,12 @@ fn tapped(hooks: &Arc<Hooks>) -> Engine {
                 inner: progress,
                 hooks: hooks.clone(),
             });
-            execute_roots_core(request, policy, protection, tap, cancel, journal)
+            match closed {
+                Some(closed) => execute_roots_while_closed(
+                    request, policy, protection, tap, cancel, journal, closed,
+                ),
+                None => execute_roots_core(request, policy, protection, tap, cancel, journal),
+            }
         },
     )
 }

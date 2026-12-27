@@ -169,6 +169,8 @@ fn stand_ins(world: &Arc<Mutex<World>>) -> Surroundings {
             };
             review_deletion(&request, protection)
         }),
+        data: Box::new(|_| Vec::new()),
+        running: Box::new(|_, _| false),
     }
 }
 

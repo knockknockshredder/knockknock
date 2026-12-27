@@ -30,7 +30,7 @@ fn a_panic_while_the_presets_are_saved_still_finishes_the_run() {
 fn a_panic_while_the_results_are_counted_still_finishes_the_run() {
     let mut fixture = Fixture::new();
     // Counts that cannot be added up.
-    let engine: Engine = Box::new(|request, _, _, _, _, _| BatchRootResult {
+    let engine: Engine = Box::new(|request, _, _, _, _, _, _| BatchRootResult {
         run_id: String::new(),
         roots: request
             .roots

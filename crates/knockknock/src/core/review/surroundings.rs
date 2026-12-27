@@ -3,12 +3,14 @@
 
 use std::path::{Path, PathBuf};
 
+use knockknock_engine::browser::process::has_running_processes;
 use knockknock_engine::drive::{detect_drive_info, DriveType};
 use knockknock_engine::shredder::cancel::CancellationToken;
 #[cfg(test)]
 use knockknock_engine::shredder::review::BrowserToClose;
 use knockknock_engine::shredder::review::{review_deletion, DeletionReview, ReviewRequest};
 
+use crate::core::browser_data::{system_folders, DataFolders};
 use crate::core::scan::{detected_profiles, ListedBin, Protection, TrashReason, TrashReport};
 
 type Trash = Box<dyn Fn() -> Result<TrashReport, TrashReason> + Send + Sync>;
@@ -16,6 +18,7 @@ type Listed = Box<dyn Fn() -> Result<Vec<ListedBin>, TrashReason> + Send + Sync>
 type Profiles = Box<dyn Fn(&str) -> Vec<PathBuf> + Send + Sync>;
 type Magnetic = Box<dyn Fn(&Path) -> bool + Send + Sync>;
 type Engine = Box<dyn Fn(&ReviewRequest, &Protection) -> DeletionReview + Send + Sync>;
+type Running = Box<dyn Fn(&str, &[PathBuf]) -> bool + Send + Sync>;
 
 pub(super) struct Surroundings {
     pub trash: Trash,
@@ -26,6 +29,9 @@ pub(super) struct Surroundings {
     /// Whether the path is on a drive known to be magnetic.
     pub magnetic: Magnetic,
     pub review: Engine,
+    pub data: DataFolders,
+    /// Whether closing the browser using these folders would find processes.
+    pub running: Running,
 }
 
 impl Surroundings {
@@ -40,6 +46,8 @@ impl Surroundings {
             profiles: Box::new(detected_profiles),
             magnetic: Box::new(is_magnetic),
             review: Box::new(review_deletion),
+            data: Box::new(system_folders),
+            running: Box::new(has_running_processes),
         }
     }
 }
@@ -56,6 +64,7 @@ pub(in crate::core) struct Drives {
 #[cfg(test)]
 impl Surroundings {
     pub fn standing_in(
+        root: PathBuf,
         listed: impl Fn() -> Vec<ListedBin> + Send + Sync + 'static,
         profiles: Vec<PathBuf>,
         open: impl Fn(&str) -> bool + Send + Sync + 'static,
@@ -63,6 +72,8 @@ impl Surroundings {
     ) -> Self {
         use std::sync::atomic::Ordering::Relaxed;
         let offers = drives.clone();
+        let open = std::sync::Arc::new(open);
+        let running = open.clone();
         let listed = std::sync::Arc::new(listed);
         let again = listed.clone();
         Self {
@@ -96,6 +107,8 @@ impl Surroundings {
                     .collect();
                 review
             }),
+            data: Box::new(move |browser| vec![root.join(browser), root.join("far").join(browser)]),
+            running: Box::new(move |browser, _| running(browser)),
         }
     }
 }

@@ -90,6 +90,7 @@ pub struct ReviewItem {
     status: Status,
     forecast: Option<knockknock_engine::shredder::types::RecoverableReason>,
     protected: Option<FailureReason>,
+    browser_data: Vec<&'static str>,
 }
 
 impl ReviewItem {
@@ -121,6 +122,12 @@ impl ReviewItem {
             }
         }
         found
+    }
+
+    /// The browsers whose data this item holds or is part of. It is deleted
+    /// only while each of them is confirmed closed.
+    pub fn browser_data(&self) -> &[&'static str] {
+        &self.browser_data
     }
 
     pub fn status(&self) -> Status {
@@ -214,6 +221,9 @@ impl Review {
         &self.0.read_only
     }
 
+    /// The running browsers that a run closes first: those of the chosen
+    /// profiles, and those whose data a chosen file or folder holds or lies in.
+    /// [`ReviewItem::browser_data`] says which item needs which.
     pub fn browsers_to_close(&self) -> &[BrowserToClose] {
         &self.0.browsers_to_close
     }
@@ -307,10 +317,11 @@ impl Reviews {
         open: impl Fn(&str) -> bool + Send + Sync + 'static,
         drives: Arc<Drives>,
     ) -> Self {
+        let root = dir.path().parent().expect("a folder above").to_path_buf();
         Self::with(
             dir,
             presets,
-            Surroundings::standing_in(listed, profiles, open, drives),
+            Surroundings::standing_in(root, listed, profiles, open, drives),
         )
     }
 

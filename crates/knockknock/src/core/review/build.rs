@@ -3,12 +3,16 @@
 use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
+use knockknock_engine::browser::paths::browser_by_id;
 use knockknock_engine::shredder::policy::ProtectedLocations;
-use knockknock_engine::shredder::review::{DeletionReview, ReviewBrowser, ReviewRequest};
+use knockknock_engine::shredder::review::{
+    BrowserToClose, DeletionReview, ReviewBrowser, ReviewRequest,
+};
 use knockknock_engine::shredder::types::DeletionPolicy;
 use knockknock_engine::trash::{item_key, BinSelection};
 
 use super::{Blocker, Excluded, Frozen, ReviewError, ReviewId, ReviewItem, Shared, Source, Status};
+use crate::core::browser_data::Browsers;
 use crate::core::scan::{
     check_root, overlap, EntryKind, FailureReason, ListedBin, Place, Protection, Share, TrashBin,
 };
@@ -95,6 +99,8 @@ pub(super) fn build(shared: &Shared, id: ReviewId, source: Source) -> Result<Fro
     for (index, entry) in items.iter_mut().enumerate() {
         entry.target_id = index.to_string();
     }
+    let mut browsers_to_close = engine.browsers_to_close.clone();
+    announce(shared, &mut items, &mut browsers_to_close);
 
     let mut policy = DeletionPolicy {
         method: settings.overwrite_method,
@@ -144,13 +150,48 @@ pub(super) fn build(shared: &Shared, id: ReviewId, source: Source) -> Result<Fro
         selection,
         trash_refused,
         read_only,
-        browsers_to_close: engine.browsers_to_close,
+        browsers_to_close,
         free_space: engine.cleanup.free_space,
         restart_to_finish: engine.cleanup.restart_to_finish,
         shadow_copies_possible: engine.shadow_copies_possible,
         blocker,
         mark,
     })
+}
+
+/// Name for each item the browsers whose data it takes, and add to those to
+/// close the ones that run and that only a file or folder concerns.
+fn announce(shared: &Shared, items: &mut [ReviewItem], close: &mut Vec<BrowserToClose>) {
+    let data = Browsers::find(&*shared.surroundings.data);
+    let mut checked = HashSet::new();
+    for entry in items.iter_mut() {
+        if entry.status != Status::Included {
+            continue;
+        }
+        match &entry.item {
+            Item::Path { path, .. } => {
+                for browser in data.concerned_by(Path::new(path)) {
+                    entry.browser_data.push(browser.id);
+                    let listed = close.iter().any(|known| known.browser_id == browser.id);
+                    if !listed
+                        && checked.insert(browser.id)
+                        && (shared.surroundings.running)(browser.id, &browser.paths)
+                    {
+                        close.push(BrowserToClose {
+                            browser_id: browser.id.to_string(),
+                            name: browser.name.to_string(),
+                        });
+                    }
+                }
+            }
+            Item::BrowserProfile { browser_id, .. } => {
+                entry
+                    .browser_data
+                    .extend(browser_by_id(browser_id).map(|browser| browser.id));
+            }
+            Item::RecycleBin => {}
+        }
+    }
 }
 
 /// Of a listing, only the entries that were reviewed before and are still
@@ -324,6 +365,7 @@ impl Verdicts<'_> {
             protected: (status == Status::Included)
                 .then(|| self.protected(item))
                 .flatten(),
+            browser_data: Vec::new(),
         }
     }
 }

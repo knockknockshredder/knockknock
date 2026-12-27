@@ -13,6 +13,7 @@ macro_rules! fault {
 
 #[cfg(test)]
 mod boundary_tests;
+mod browser_data;
 mod data_dir;
 pub mod elevation;
 #[cfg(test)]

@@ -7,6 +7,9 @@
 //! - `recovery`: what an earlier start left part way.
 //! - `trash`: the Recycle Bin or Trash of a run.
 //!
+//! A chosen file or folder that holds, or lies in, the data of a browser waits
+//! and goes with the profiles.
+//!
 //! One run at a time. It takes its items from a frozen review and nowhere else,
 //! and asks for the PIN itself, whatever a view does. Files and folders go
 //! first, then the browser profiles, then the Trash, then, with consent, the
@@ -25,14 +28,16 @@ mod trash;
 use std::cmp::Reverse;
 use std::collections::BTreeMap;
 use std::panic::{catch_unwind, AssertUnwindSafe};
+use std::path::Path;
 use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use knockknock_engine::browser::cleanup::execute_roots_while_closed;
 use knockknock_engine::shredder::cancel::{begin_global_operation, CancellationToken};
 use knockknock_engine::shredder::journal::JournalStore;
 use knockknock_engine::shredder::recovery::Recovered;
 use knockknock_engine::shredder::root_execution::types::{
-    BatchRootResult, ExecuteRootsRequest, TargetKind,
+    BatchRootResult, ExecuteRootRequest, ExecuteRootsRequest, TargetKind,
 };
 use knockknock_engine::shredder::types::DeletionPolicy;
 use knockknock_engine::shredder::{execute_roots_core, ProgressReporter};
@@ -42,10 +47,11 @@ pub use events::*;
 pub use outcome::{FileTotals, ListUpdate, Tally, Totals};
 pub use recovery::{Unfinished, UnfinishedError, UnfinishedReason, UnfinishedRecord};
 
-use browsers::Browsers;
+use browsers::{Browsers, Guarded};
 use cleanup::{Clean, Removed};
 use trash::Trash;
 
+use super::browser_data;
 use super::data_dir::{NoRun, Restart, RunClaim};
 use super::elevation::RestartError;
 use super::pin::{Authorized, CheckError, Pin, PinStore};
@@ -95,6 +101,8 @@ type Engine = Box<
             Arc<dyn ProgressReporter>,
             &CancellationToken,
             &JournalStore,
+            // `Some` for what concerns a browser: asked before each file.
+            Option<&(dyn Fn() -> bool + Send + Sync)>,
         ) -> BatchRootResult
         + Send
         + Sync,
@@ -155,7 +163,14 @@ impl Drop for Slot<'_> {
 
 impl Runner {
     pub fn new(dir: DataDir, presets: PresetStore, reviews: Reviews) -> Self {
-        let engine = Box::new(execute_roots_core);
+        let engine: Engine = Box::new(
+            |request, policy, protection, progress, cancel, journal, closed| match closed {
+                Some(closed) => execute_roots_while_closed(
+                    request, policy, protection, progress, cancel, journal, closed,
+                ),
+                None => execute_roots_core(request, policy, protection, progress, cancel, journal),
+            },
+        );
         let trash = Trash::system();
         let browsers = Browsers::system();
         let clean = cleanup::system();
@@ -190,6 +205,10 @@ impl Runner {
     /// error means that no run began; otherwise `events` got `Started` and, last,
     /// `Finished`. `consents` are those given in the confirmation of this
     /// review.
+    ///
+    /// The start is the cut-off for files and folders: an item removed from a
+    /// preset while files are already being deleted is still deleted. The
+    /// interface locks presets during a run.
     pub fn start(
         &self,
         review: ReviewId,
@@ -319,13 +338,30 @@ impl Runner {
         journal: &JournalStore,
         events: Sender<RunEvent>,
     ) {
+        // Chosen files and folders that concern a browser wait until it is closed.
+        let data = browser_data::Browsers::find(&*self.0.browsers.bases);
+        let mut guarded = Vec::new();
+        let mut plain = Vec::new();
+        for root in &run.roots.roots {
+            let browsers = data.concerned_by(Path::new(&root.path));
+            if browsers.is_empty() {
+                plain.push(root.clone());
+            } else {
+                guarded.push(Guarded {
+                    root: root.clone(),
+                    browsers: browsers.into_iter().cloned().collect(),
+                });
+            }
+        }
         self.announce(&run, &events);
         let reporter: Arc<dyn ProgressReporter> = Arc::new(Reporter::new(events.clone()));
         let mut items = Vec::new();
         let mut removed = Removed::default();
         let mut unknown = Vec::new();
-        if !run.roots.roots.is_empty() {
-            let request = run.roots.clone();
+        if !plain.is_empty() {
+            let request = ExecuteRootsRequest {
+                roots: plain.clone(),
+            };
             let done = unpanicked(|| {
                 let batch = (self.0.engine)(
                     request,
@@ -334,21 +370,27 @@ impl Runner {
                     reporter.clone(),
                     &slot.cancel,
                     journal,
+                    None,
                 );
                 report(batch, &events, &mut items, &mut removed);
             });
             if done.is_none() {
-                unknown = broke(&run);
+                unknown = broke(&plain);
             }
         }
         // Before the browsers and the Trash, so that as little time as possible
         // lies between a deletion and the saved list that no longer has it.
-        let list = unpanicked(|| outcome::drop_removed(&self.0.presets, &run, &items))
-            .unwrap_or(ListUpdate::Broke);
+        let saved = |run: &Run, items: &[RootResultDto]| {
+            unpanicked(|| outcome::drop_removed(&self.0.presets, run, items))
+                .unwrap_or(ListUpdate::Broke)
+        };
+        let mut list = saved(&run, &items);
         let mut entries = Vec::new();
         let mut trash_tally = None;
         let phase = Phase {
             browsers: &self.0.browsers,
+            engine: &self.0.engine,
+            guarded: &guarded,
             trash: &self.0.trash,
             reviews: &self.0.reviews,
             cancel: &slot.cancel,
@@ -359,14 +401,29 @@ impl Runner {
         if unknown.is_empty() {
             let done = unpanicked(|| phase.delete(&mut run, &mut items, &mut removed));
             if done.is_none() {
-                unknown = unreported(&run, &items);
+                unknown = unreported(&run, &guarded, &items);
             }
         } else {
             // After a fault nothing more is started.
-            for target in &run.profiles {
-                let result = browsers::entry(target, RootStatus::NotStarted);
+            let profiles = run
+                .profiles
+                .iter()
+                .map(|target| browsers::entry(target, RootStatus::NotStarted));
+            let chosen = guarded.iter().map(|guarded| {
+                let root = &guarded.root;
+                let status = RootStatus::NotStarted;
+                blank(&root.target_id, &root.path, status, root.kind)
+            });
+            for result in profiles.chain(chosen) {
                 let _ = events.send(RunEvent::Item(result.clone()));
                 items.push(result);
+            }
+        }
+        // Again, for the files and folders that waited for a browser.
+        if !guarded.is_empty() {
+            match saved(&run, &items) {
+                ListUpdate::Unchanged => {}
+                update => list = update,
             }
         }
         if unknown.is_empty() {
@@ -472,6 +529,9 @@ enum Halt {
 /// What the deletions after the files and folders work with.
 struct Phase<'a> {
     browsers: &'a Browsers,
+    engine: &'a Engine,
+    /// The chosen files and folders that concern a browser.
+    guarded: &'a [Guarded],
     trash: &'a Trash,
     reviews: &'a Reviews,
     cancel: &'a CancellationToken,
@@ -556,9 +616,8 @@ fn report(
 }
 
 /// The files and folders of a deletion that broke off.
-fn broke(run: &Run) -> Vec<UnknownItem> {
-    run.roots
-        .roots
+fn broke(roots: &[ExecuteRootRequest]) -> Vec<UnknownItem> {
+    roots
         .iter()
         .map(|root| UnknownItem {
             target_id: root.target_id.clone(),
@@ -567,12 +626,20 @@ fn broke(run: &Run) -> Vec<UnknownItem> {
         .collect()
 }
 
-/// The profiles without a result when their deletion broke off. One that was
-/// left out is known not to have been touched.
-fn unreported(run: &Run, items: &[RootResultDto]) -> Vec<UnknownItem> {
+/// What has no result when the deletion after the plain files and folders broke
+/// off. A profile that was left out is known not to have been touched.
+fn unreported(run: &Run, guarded: &[Guarded], items: &[RootResultDto]) -> Vec<UnknownItem> {
+    let reported = |id: &str| items.iter().any(|item| item.target_id == id);
+    let chosen = guarded
+        .iter()
+        .filter(|guarded| !reported(&guarded.root.target_id))
+        .map(|guarded| UnknownItem {
+            target_id: guarded.root.target_id.clone(),
+            path: guarded.root.path.clone(),
+        });
     run.profiles
         .iter()
-        .filter(|target| !items.iter().any(|item| item.target_id == target.target_id))
+        .filter(|target| !reported(&target.target_id))
         .filter(|target| {
             let item = target.item();
             !run.left_out.iter().any(|left| left.item == item)
@@ -581,5 +648,6 @@ fn unreported(run: &Run, items: &[RootResultDto]) -> Vec<UnknownItem> {
             target_id: target.target_id.clone(),
             path: target.profile_path.clone(),
         })
+        .chain(chosen)
         .collect()
 }

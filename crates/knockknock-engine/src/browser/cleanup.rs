@@ -225,16 +225,39 @@ fn delete_while_closed(
         method: request.method,
         write_check: request.write_check,
     };
-    let adapter = crate::shredder::platform_adapter();
-    Ok(crate::shredder::execute_roots_with_io(
+    Ok(execute_roots_while_closed(
         ExecuteRootsRequest { roots },
+        policy,
+        protection,
+        progress,
+        cancel,
+        journal,
+        closed,
+    ))
+}
+
+/// `execute_roots_core` for targets that hold, or are part of, a browser's data.
+/// `closed` is asked before each file is written, and once it says no nothing
+/// more is written.
+pub fn execute_roots_while_closed(
+    request: ExecuteRootsRequest,
+    policy: DeletionPolicy,
+    protection: &Protection,
+    progress: Arc<dyn ProgressReporter>,
+    cancel: &CancellationToken,
+    journal: &JournalStore,
+    closed: &(dyn Fn() -> bool + Send + Sync),
+) -> BatchRootResult {
+    let adapter = crate::shredder::platform_adapter();
+    crate::shredder::execute_roots_with_io(
+        request,
         policy,
         protection,
         &ClosedIo::new(adapter.as_ref(), closed),
         progress,
         cancel,
         journal,
-    ))
+    )
 }
 
 /// Firefox's lock state can be unreadable once `.parentlock` is gone, which
