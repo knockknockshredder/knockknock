@@ -75,6 +75,31 @@ impl Places {
     }
 }
 
+#[cfg(any(test, feature = "driver"))]
+impl Places {
+    /// For a test or the demo: these profiles by browser id and these bins in
+    /// place of the computer's, with its protection rules. Only counting looks
+    /// here; review and deletion still use the computer's own.
+    pub(in crate::core) fn with_stand_ins(
+        dir: &DataDir,
+        profiles: Vec<(String, PathBuf)>,
+        bins: Vec<ListedBin>,
+    ) -> Result<Self, FailureReason> {
+        Ok(Self {
+            protection: protection(dir)?,
+            profiles: Box::new(move |browser| {
+                profiles
+                    .iter()
+                    .filter(|(id, _)| id == browser)
+                    .map(|(_, path)| path.clone())
+                    .collect()
+            }),
+            trash: Box::new(move |_| Ok(Some(bins.clone()))),
+            portion: PORTION,
+        })
+    }
+}
+
 /// What is deleted of a browser profile: what 0.7.1 deletes of one, which
 /// offers no choice.
 pub(in crate::core) const PROFILE_PARTS: [BrowserDataType; 4] = [

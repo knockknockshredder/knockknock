@@ -1,5 +1,6 @@
 //! The one owner of the core's objects, and which screen the app starts with.
 
+use crate::core::computer::Computer;
 use crate::core::pin::{FileError, PinStore, Protection};
 use crate::core::review::Reviews;
 use crate::core::run::{Runner, Unfinished, UnfinishedError};
@@ -70,6 +71,8 @@ pub struct Session {
     pub presets: PresetStore,
     pub runner: Runner,
     pub scanner: Scanner,
+    /// The browsers, or what a demo puts in their place.
+    pub computer: Computer,
     /// What the recovery of this app start did, for the screen of stage 3f.
     #[allow(dead_code)]
     pub unfinished: Option<Result<Unfinished, UnfinishedError>>,
@@ -83,6 +86,7 @@ impl Session {
             pins: PinStore::new(dir.clone()),
             runner: Runner::new(dir.clone(), presets.clone(), reviews),
             scanner: Scanner::default(),
+            computer: Computer::default(),
             presets,
             dir,
             unfinished: None,

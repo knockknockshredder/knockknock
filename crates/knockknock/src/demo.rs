@@ -2,8 +2,8 @@
 //! with files and presets of its own, so that checks and screenshots never read
 //! the user's browsers, Trash or files. Only built with the `driver` feature.
 //!
-//! It has no browser profile and no Trash: the core would look for those on the
-//! computer itself.
+//! Its browsers and Trash are folders inside it, and no preset holds them from
+//! the start: review and deletion would use the computer's own.
 //!
 //! With `--start <screen>` it opens one of the screens before the presets
 //! instead, from a folder of that screen's own inside the demo folder.
@@ -13,7 +13,9 @@ use std::fs::{self, File};
 use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 
+use crate::core::computer::{Browser, Computer, Profile, Running};
 use crate::core::pin::{NoPinConfirmed, Pin, Protection};
+use crate::core::scan::{ListedBin, ListedEntry};
 use crate::core::vault::{Item, Mode, PathKind, PresetStore};
 use crate::core::DataDir;
 use crate::ui::session::{self, Failure, Gate, Session};
@@ -116,7 +118,8 @@ impl Demo {
         }
         lock_folder(&files.join("Documents").join("Drafts").join("sealed")).map_err(io)?;
 
-        let session = Session::new(DataDir::new(&folder));
+        let mut session = Session::new(DataDir::new(&folder));
+        session.computer = computer(&folder).map_err(io)?;
         open(&session)?;
         if session.presets.mode() == Mode::MemoryOnly {
             fill(&session.presets, &files).map_err(|error| error.to_string())?;
@@ -238,6 +241,73 @@ fn lock_folder(folder: &Path) -> io::Result<()> {
 fn lock_folder(folder: &Path) -> io::Result<()> {
     use std::os::unix::fs::PermissionsExt as _;
     fs::set_permissions(folder, fs::Permissions::from_mode(0o000))
+}
+
+/// Browsers and profiles of the design: browser, profile folder, running,
+/// cached files.
+const PROFILES: [(&str, &str, Running, u64); 4] = [
+    ("chrome", "Chrome/Default", Running::Open, 400),
+    ("chrome", "Chrome/Profile 1", Running::Closed, 60),
+    ("firefox", "Firefox/default-release", Running::Closed, 140),
+    ("edge", "Edge/Default", Running::Unknown, 30),
+];
+const BINNED: u64 = 60;
+
+/// The browsers and the Trash of the demo, as folders inside it.
+fn computer(folder: &Path) -> io::Result<Computer> {
+    let mut browsers: Vec<Browser> = Vec::new();
+    for (id, name, running, cached) in PROFILES {
+        let path = folder.join("browsers").join(name);
+        let cache = path.join("Cache");
+        fs::create_dir_all(&cache)?;
+        for i in 0..cached {
+            write(
+                &cache.join(format!("f_{i:06x}")),
+                1_000 + (i * 977) % 30_000,
+            )?;
+        }
+        for (file, bytes) in [
+            ("Cookies", 180_000),
+            ("History", 900_000),
+            ("Login Data", 40_000),
+            ("Preferences", 2_000),
+        ] {
+            write(&path.join(file), bytes)?;
+        }
+        let profile = Profile { path, running };
+        match browsers.iter_mut().find(|browser| browser.id == id) {
+            Some(browser) => browser.profiles.push(profile),
+            None => browsers.push(Browser {
+                id: id.to_owned(),
+                profiles: vec![profile],
+            }),
+        }
+    }
+    let bin = folder.join("bin");
+    fs::create_dir_all(&bin)?;
+    let entries = (0..BINNED)
+        .map(|i| {
+            let name = NAMES[(i % 8) as usize];
+            let extension = EXTENSIONS[((i / 3) % 5) as usize];
+            let stored = bin.join(format!("{name}-{}.{extension}", 500 + i));
+            let bytes = 3_000 + (i * 7_919) % 200_000;
+            write(&stored, bytes)?;
+            Ok(ListedEntry {
+                id: i.to_string(),
+                stored,
+                record: None,
+                folder: false,
+                bytes,
+                unreadable: 0,
+            })
+        })
+        .collect::<io::Result<Vec<_>>>()?;
+    let bins = vec![ListedBin {
+        drive: "Demo".to_owned(),
+        error: None,
+        entries,
+    }];
+    Ok(Computer::standing_in(browsers, bins))
 }
 
 /// The presets of the design, without what the demo cannot make.
