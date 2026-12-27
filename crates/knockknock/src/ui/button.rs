@@ -47,6 +47,8 @@ pub fn solid(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button 
                 .hover(theme::SOFT.into())
                 .active(theme::STEP_DONE.into()),
         )
+        // The component fills a custom button at rest with a fifth of its colour.
+        .bg(theme::TEXT)
         .h(px(44.))
         .px(px(20.))
         .rounded(px(8.))
