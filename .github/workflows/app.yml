@@ -48,8 +48,10 @@ jobs:
           - system: macos
             platform: macos-15
           # Ubuntu 22.04 is the oldest system the 0.7 AppImage is built on.
+          # X11 runs on 24.04: with 22.04's software Vulkan (Mesa 23.2) the
+          # app's X11 window stays black, while its Wayland window draws.
           - system: x11
-            platform: ubuntu-22.04
+            platform: ubuntu-24.04
           - system: wayland
             platform: ubuntu-22.04
 
