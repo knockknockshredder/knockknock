@@ -1,7 +1,7 @@
 //! Opening, and turning the PIN on and off, and the reset.
 
 use super::*;
-use crate::core::pin::AfterWrong;
+use crate::core::pin::{AfterWrong, ResetError};
 
 fn reset(store: &PresetStore) -> Result<crate::core::pin::Erased, crate::core::pin::ResetError> {
     store.reset(ResetBy::ForgotPin(ForgotPinConfirmed))
@@ -651,4 +651,28 @@ fn an_authorization_shows_nothing_in_debug_output() {
     let (f, _) = Fixture::with_list();
     let authorized = f.authorize(PIN).unwrap();
     assert_eq!(format!("{authorized:?}"), "Authorized { .. }");
+}
+
+/// Two stores of one folder would save over each other.
+#[test]
+fn a_second_store_of_one_folder_leaves_the_saved_list_alone() {
+    let f = Fixture::new();
+    let dir = f.dir();
+    let first = PresetStore::new(dir.clone());
+    assert!(first.turn_on(pin(PIN)).unwrap().saved.is_ok());
+    add(&first, "first");
+    let list = f.read(VAULT);
+    let second = PresetStore::new(dir);
+
+    let opened = second.open(f.authorize(PIN).unwrap(), Some(pin(PIN)));
+    assert!(matches!(opened, Err(OpenError::OtherStore)));
+    let turned_on = second.turn_on(pin(NEW));
+    assert!(matches!(turned_on, Err(TurnOnError::OtherStore)));
+    assert!(matches!(reset(&second), Err(ResetError::OtherStore)));
+    assert_eq!(f.read(VAULT), list);
+
+    drop(first);
+    assert!(second
+        .open(f.authorize(PIN).unwrap(), Some(pin(PIN)))
+        .is_ok());
 }

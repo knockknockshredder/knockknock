@@ -3,7 +3,7 @@ use std::fs::{self, File, TryLockError};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU8, Ordering};
-use std::sync::{Arc, Mutex, PoisonError};
+use std::sync::{Arc, Mutex, PoisonError, Weak};
 use std::time::{Duration, Instant};
 
 use super::elevation::RESTARTED;
@@ -35,6 +35,30 @@ pub struct DataDir {
     lock: Arc<Mutex<Option<File>>>,
     /// Shared by the clones too.
     restart: Arc<AtomicU8>,
+    /// What is under way in the folder. Shared by the clones, as the file lock
+    /// is, so that two owners in one process cannot work side by side. Another
+    /// [`DataDir`] of the same folder cannot take that lock.
+    busy: Arc<Mutex<Busy>>,
+}
+
+#[derive(Debug, Default)]
+struct Busy {
+    run: bool,
+    /// The one store that may write or erase the saved list.
+    list: Weak<()>,
+}
+
+/// The one run of the folder, until dropped.
+pub(in crate::core) struct RunClaim(Arc<Mutex<Busy>>);
+
+impl Drop for RunClaim {
+    fn drop(&mut self) {
+        busy(&self.0).run = false;
+    }
+}
+
+fn busy(busy: &Mutex<Busy>) -> std::sync::MutexGuard<'_, Busy> {
+    busy.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
 /// Why the data folder cannot be used. The texts are technical diagnostics, not
@@ -78,6 +102,7 @@ impl DataDir {
             path: path.into(),
             lock: Arc::default(),
             restart: Arc::default(),
+            busy: Arc::default(),
         }
     }
 
@@ -125,6 +150,29 @@ impl DataDir {
             match self.lock() {
                 Err(LockError::InUse) if started.elapsed() < wait => std::thread::sleep(RETRY),
                 result => return result,
+            }
+        }
+    }
+
+    /// `None` while a run is under way.
+    pub(in crate::core) fn claim_run(&self) -> Option<RunClaim> {
+        let mut busy = busy(&self.busy);
+        if busy.run {
+            return None;
+        }
+        busy.run = true;
+        Some(RunClaim(self.busy.clone()))
+    }
+
+    /// Whether `owner` is, or now becomes, the one that may write or erase the
+    /// saved list. It stays that until the last handle on `owner` is gone.
+    pub(in crate::core) fn claim_list(&self, owner: &Arc<()>) -> bool {
+        let mut busy = busy(&self.busy);
+        match busy.list.upgrade() {
+            Some(held) => Arc::ptr_eq(&held, owner),
+            None => {
+                busy.list = Arc::downgrade(owner);
+                true
             }
         }
     }

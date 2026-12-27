@@ -35,6 +35,9 @@ pub struct Erased {
 #[derive(Debug, thiserror::Error)]
 pub enum ResetError {
     /// Nothing changed.
+    #[error("another store holds the saved list")]
+    OtherStore,
+    /// Nothing changed.
     #[error("the saved list cannot be removed")]
     SavedList(#[source] VaultError),
     /// Nothing changed.

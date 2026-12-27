@@ -28,6 +28,7 @@ mod cleanup;
 mod elevation;
 mod panics;
 mod recovery;
+mod shared;
 mod stop;
 mod trash;
 

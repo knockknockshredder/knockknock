@@ -24,6 +24,9 @@ pub struct Opened {
 pub enum OpenError {
     #[error("already open")]
     AlreadyOpen,
+    /// Two stores would save over each other.
+    #[error("another store holds the saved list")]
+    OtherStore,
     #[error("the PIN is needed")]
     PinRequired,
     #[error("this is not the PIN")]
@@ -64,6 +67,8 @@ pub enum TurnOnError {
     /// Open the presets first, so that they are the ones that get saved.
     #[error("the presets are not open")]
     NotOpen,
+    #[error("another store holds the saved list")]
+    OtherStore,
     #[error("a list from before could not be removed")]
     OldList(#[source] VaultError),
     /// A saved list without a PIN is there. It is opened from a locked app.
@@ -135,6 +140,9 @@ impl PresetStore {
                 })
             }
             Settled::On(hash) => {
+                if !self.owns_list() {
+                    return Err(OpenError::OtherStore);
+                }
                 let pin = pin.ok_or(OpenError::PinRequired)?;
                 // Without a saved list nothing else would notice a wrong PIN.
                 if !pin::matches(&pin, &hash).map_err(CheckError::from)? {
@@ -235,6 +243,9 @@ impl PresetStore {
     /// [`Self::reset`].
     pub fn turn_on(&self, pin: Pin) -> Result<TurnedOn, TurnOnError> {
         let writer = self.write();
+        if !self.owns_list() {
+            return Err(TurnOnError::OtherStore);
+        }
         let locked = match self.state().access {
             Access::Memory => false,
             Access::Locked => true,
@@ -354,6 +365,9 @@ impl PresetStore {
     /// that a preset names is touched.
     pub fn reset(&self, by: ResetBy) -> Result<Erased, ResetError> {
         let writer = self.write();
+        if !self.owns_list() {
+            return Err(ResetError::OtherStore);
+        }
         if let ResetBy::Pin(authorized) = by {
             self.0
                 .pins

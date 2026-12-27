@@ -118,6 +118,8 @@ pub(super) struct Shared {
     pub vault: VaultFile,
     writer: Mutex<()>,
     state: Mutex<State>,
+    /// Names this store to [`DataDir::claim_list`].
+    owner: Arc<()>,
 }
 
 /// Held by whatever writes the list or changes the PIN, for its whole run.
@@ -171,7 +173,14 @@ impl PresetStore {
                 saved: 0,
                 opened: 0,
             }),
+            owner: Arc::default(),
         }))
+    }
+
+    /// Whether this is the one store that may write or erase the saved list of
+    /// its data folder.
+    pub(super) fn owns_list(&self) -> bool {
+        self.0.dir.claim_list(&self.0.owner)
     }
 
     pub fn mode(&self) -> Mode {

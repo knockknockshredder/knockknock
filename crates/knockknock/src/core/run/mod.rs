@@ -46,7 +46,7 @@ use browsers::Browsers;
 use cleanup::{Clean, Removed};
 use trash::Trash;
 
-use super::data_dir::Restart;
+use super::data_dir::{Restart, RunClaim};
 use super::elevation::RestartError;
 use super::pin::{CheckError, Pin, PinStore};
 use super::review::{ReviewId, Reviews, Run, TakeError};
@@ -100,6 +100,8 @@ type Engine = Box<
 
 struct Active {
     run: u64,
+    /// Kept from every other run of the data folder.
+    _claim: RunClaim,
     cancel: CancellationToken,
     /// Set once `Started` is sent, so that nothing comes before it.
     events: Option<Sender<RunEvent>>,
@@ -232,11 +234,14 @@ impl Runner {
         if self.0.dir.is_restarting() {
             return Err(LockError::Restarting.into());
         }
+        // Before the token: a refused run must not replace the running one's.
+        let claim = self.0.dir.claim_run().ok_or(StartError::RunActive)?;
         state.runs += 1;
         // The engine's free-space cleanup reads this one.
         let cancel = begin_global_operation();
         state.active = Some(Active {
             run: state.runs,
+            _claim: claim,
             cancel: cancel.clone(),
             events: None,
         });
