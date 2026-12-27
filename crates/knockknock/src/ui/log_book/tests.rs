@@ -747,3 +747,16 @@ fn private_bytes() -> u64 {
         number * 1024
     }
 }
+
+#[test]
+fn a_changed_setting_hides_names_in_old_plain_lines() {
+    let mut log = LogBook::new();
+    log.say_hiding(
+        "Removed diary.txt from the preset",
+        "Removed an item from the preset",
+    );
+    assert!(log.last_text(PathDisplay::Full).contains("diary.txt"));
+    for mode in [PathDisplay::Numbered, PathDisplay::PartlyHidden] {
+        assert_eq!(log.last_text(mode), "Removed an item from the preset");
+    }
+}

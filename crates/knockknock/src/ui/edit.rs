@@ -85,6 +85,18 @@ impl Shredder {
         cx.notify();
     }
 
+    /// A log line with a name or path in it, and what stands there when the
+    /// log hides names.
+    fn say_hiding(
+        &mut self,
+        full: impl Into<String>,
+        hidden: impl Into<String>,
+        cx: &mut Context<Self>,
+    ) {
+        self.log.say_hiding(full, hidden);
+        cx.notify();
+    }
+
     /// The one short line above the footer, also kept in the log.
     pub(super) fn tell(&mut self, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let text = text.into();
@@ -116,12 +128,12 @@ impl Shredder {
         name: &str,
         cx: &mut Context<Self>,
     ) {
-        let shown = match self.path_display {
-            crate::core::settings::PathDisplay::Full => name.to_owned(),
-            _ => "An item".to_owned(),
-        };
         match self.update_presets(cx, |store| store.remove_items(preset, &[item])) {
-            Ok(()) => self.say(format!("Removed {shown} from the preset"), cx),
+            Ok(()) => self.say_hiding(
+                format!("Removed {name} from the preset"),
+                "Removed an item from the preset",
+                cx,
+            ),
             Err(refused) => self.tell(refused.text(), cx),
         }
     }
@@ -175,15 +187,20 @@ impl Shredder {
     }
 
     /// A line in the panel that asked, or above the footer.
+    fn show_note(&mut self, dest: &Dest, text: impl Into<SharedString>, cx: &mut Context<Self>) {
+        let text = Some(text.into());
+        match &mut self.modal {
+            Some(Modal::Add(panel)) if panel.takes(dest) => panel.notice = text,
+            _ => self.notice = text,
+        }
+        cx.notify();
+    }
+
+    /// The same, and in the log.
     fn report(&mut self, dest: &Dest, text: impl Into<SharedString>, cx: &mut Context<Self>) {
         let text = text.into();
-        match &mut self.modal {
-            Some(Modal::Add(panel)) if panel.takes(dest) => {
-                panel.notice = Some(text.clone());
-                self.say(text, cx);
-            }
-            _ => self.tell(text, cx),
-        }
+        self.show_note(dest, text.clone(), cx);
+        self.say(text, cx);
     }
 
     fn added(&mut self, dest: Dest, items: Vec<Item>, refused: &[Refusal], cx: &mut Context<Self>) {
@@ -194,21 +211,12 @@ impl Shredder {
             return;
         }
         for refusal in refused {
-            let path = match self.path_display {
-                crate::core::settings::PathDisplay::Full => refusal.path.display().to_string(),
-                _ => "An item".to_string(),
-            };
-            self.say(
-                format!(
-                    "Not added, {}: {}",
-                    reason_text(refusal.reason).to_lowercase(),
-                    path
-                ),
-                cx,
-            );
+            let line = format!("Not added, {}", reason_text(refusal.reason).to_lowercase());
+            self.say_hiding(format!("{line}: {}", refusal.path.display()), line, cx);
         }
-        if let Some(line) = refusal_line(refused, self.path_display) {
-            self.report(&dest, line, cx);
+        // The window names the file whatever the log may show.
+        if let Some(line) = refusal_line(refused) {
+            self.show_note(&dest, line, cx);
         }
         if items.is_empty() {
             return;
@@ -346,20 +354,13 @@ impl Shredder {
 }
 
 /// What to say about refused paths, once and short.
-pub fn refusal_line(
-    refused: &[Refusal],
-    mode: crate::core::settings::PathDisplay,
-) -> Option<String> {
+pub fn refusal_line(refused: &[Refusal]) -> Option<String> {
     let first = refused.first()?;
-    let name = match mode {
-        crate::core::settings::PathDisplay::Full => first
-            .path
-            .file_name()
-            .unwrap_or(first.path.as_os_str())
-            .to_string_lossy()
-            .into_owned(),
-        _ => "An item".to_owned(),
-    };
+    let name = first
+        .path
+        .file_name()
+        .unwrap_or(first.path.as_os_str())
+        .to_string_lossy();
     let mut line = format!(
         "Not added: {name}, {}",
         reason_text(first.reason).to_lowercase()

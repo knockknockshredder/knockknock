@@ -1,5 +1,6 @@
 //! The 40 pixel title bar: name, settings toggle and the window buttons.
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::{Icon, TitleBar};
 use gpui_kit::{
     div, prelude::*, px, ClickEvent, Context, FontWeight, IntoElement, MouseButton, Role,
@@ -35,11 +36,12 @@ fn bar_button(
     label: impl Into<SharedString>,
     icon: &'static str,
     icon_size: f32,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
     div()
         .id(id)
         .role(Role::Button)
         .aria_label(label.into())
+        .test_support()
         .tab_stop(true)
         .focusable()
         .occlude()
@@ -72,7 +74,7 @@ fn window_button(
     icon: &'static str,
     icon_size: f32,
     action: WindowAction,
-) -> gpui_kit::Stateful<gpui_kit::Div> {
+) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
     let area = match action {
         WindowAction::Minimize => WindowControlArea::Min,
         WindowAction::Maximize => WindowControlArea::Max,
@@ -98,7 +100,7 @@ impl Shredder {
         // Before the presets are open there is nothing to switch to.
         let open = self.gate == Gate::Open;
         let (flip_label, flip_icon) = if settings {
-            ("Back to files", "icons/x.svg")
+            ("Back to files", "icons/house.svg")
         } else {
             ("Settings", "icons/settings.svg")
         };

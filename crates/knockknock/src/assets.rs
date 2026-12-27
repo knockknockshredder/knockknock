@@ -17,6 +17,7 @@ icon_assets!(
         File,
         Folder,
         Globe,
+        House,
         Minus,
         Pencil,
         Plus,
@@ -74,4 +75,46 @@ pub fn load_fonts(cx: &mut App) -> Result<()> {
         Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Regular.ttf")),
         Cow::Borrowed(include_bytes!("../assets/fonts/GeistMono-Medium.ttf")),
     ])
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::Path;
+
+    use super::*;
+
+    fn icon_paths(folder: &Path, found: &mut Vec<String>) {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                icon_paths(&path, found);
+            } else if path.extension().is_some_and(|extension| extension == "rs") {
+                let source = std::fs::read_to_string(&path).unwrap();
+                found.extend(
+                    source
+                        .split('"')
+                        .filter(|text| text.starts_with("icons/") && text.ends_with(".svg"))
+                        .map(str::to_owned),
+                );
+            }
+        }
+    }
+
+    /// The kit draws nothing, without an error, for an icon that is not
+    /// compiled in.
+    #[test]
+    fn every_icon_named_in_the_source_is_compiled_in() {
+        let mut found = Vec::new();
+        icon_paths(
+            &Path::new(env!("CARGO_MANIFEST_DIR")).join("src/ui"),
+            &mut found,
+        );
+        assert!(!found.is_empty());
+        for path in found {
+            assert!(
+                matches!(Assets.load(&path), Ok(Some(_))),
+                "{path} is not compiled in"
+            );
+        }
+    }
 }

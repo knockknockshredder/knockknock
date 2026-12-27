@@ -5,7 +5,7 @@
 mod summary;
 #[cfg(test)]
 mod tests;
-mod view;
+pub(in crate::ui) mod view;
 
 use std::collections::{BTreeSet, HashMap};
 use std::sync::mpsc::channel;

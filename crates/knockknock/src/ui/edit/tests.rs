@@ -22,6 +22,7 @@ use super::{Dest, Refused};
 use crate::core::computer::{Browser, Computer, Profile, Running};
 use crate::core::pin::{NoPinConfirmed, Pin};
 use crate::core::scan::{ListedBin, ListedEntry};
+use crate::core::settings::PathDisplay;
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind};
 use crate::core::DataDir;
@@ -149,7 +150,7 @@ impl App_ {
                 super::super::add_panel::Target::New { error, .. } => *error,
                 super::super::add_panel::Target::Preset(_) => None,
             },
-            Some(Modal::Confirm(_)) | None => None,
+            Some(Modal::Confirm(_)) | Some(Modal::ProtectionOff(_)) | None => None,
         })
     }
 
@@ -541,5 +542,25 @@ async fn a_profile_and_the_trash_are_ticked_and_expanded(cx: &mut TestAppContext
             shown,
             [vec!["History".to_owned()], vec!["letter.txt".to_owned()]]
         );
+    });
+}
+
+#[gpui_kit::test]
+async fn hidden_names_apply_to_the_log_and_not_to_the_window(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let session = session(dir.path(), empty_computer(dir.path()));
+    preset(&session, "Sources", Vec::new());
+    let app = open(session, cx).await;
+    let missing = [dir.path().join("gone.txt")];
+
+    app.update(cx, |view, _, cx| {
+        view.path_display = PathDisplay::Numbered;
+        view.dropped(&missing, cx);
+    });
+
+    app.read(cx, |view| {
+        assert!(view.notice.as_deref().unwrap().contains("gone.txt"));
+        assert!(!view.log.last_text(PathDisplay::Numbered).contains("gone"));
+        assert!(view.log.last_text(PathDisplay::Full).contains("gone.txt"));
     });
 }

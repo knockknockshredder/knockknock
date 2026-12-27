@@ -139,6 +139,11 @@ pub struct PlainLine {
 #[derive(Debug, Clone)]
 pub enum PlainKind {
     Text(String),
+    /// Both forms are kept, so that a changed setting covers old lines too.
+    Hiding {
+        full: String,
+        hidden: String,
+    },
     Warning {
         path: Arc<Path>,
         detail: String,
@@ -150,6 +155,10 @@ impl PlainLine {
     pub fn render(&self, mode: PathDisplay) -> String {
         match &self.kind {
             PlainKind::Text(text) => text.clone(),
+            PlainKind::Hiding { full, hidden } => match mode {
+                PathDisplay::Full => full.clone(),
+                PathDisplay::Numbered | PathDisplay::PartlyHidden => hidden.clone(),
+            },
             PlainKind::Warning {
                 path,
                 detail,
@@ -309,6 +318,14 @@ impl LogBook {
 
     /// Compatibility for the simulated run.
     pub fn start_run(&mut self) {}
+
+    /// A plain line that names something, and its form without the name.
+    pub fn say_hiding(&mut self, full: impl Into<String>, hidden: impl Into<String>) {
+        self.push_plain(PlainKind::Hiding {
+            full: full.into(),
+            hidden: hidden.into(),
+        });
+    }
 
     pub fn len(&self) -> usize {
         self.lines.len()

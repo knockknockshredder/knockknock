@@ -459,7 +459,7 @@ impl Shredder {
 }
 
 /// A button of the dialog, with a focus kept by the dialog.
-fn action(
+pub(in crate::ui) fn action(
     id: &'static str,
     label: SharedString,
     focus: &FocusHandle,

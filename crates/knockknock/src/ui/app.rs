@@ -8,8 +8,8 @@ use std::sync::Arc;
 
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::{
-    div, prelude::*, px, Context, Entity, ExternalPaths, FocusHandle, FontWeight, IntoElement,
-    MouseMoveEvent, Pixels, Point, Render, ScrollStrategy, SharedString, Subscription, Task,
+    div, prelude::*, Context, Entity, ExternalPaths, FocusHandle, IntoElement, MouseMoveEvent,
+    Pixels, Point, Render, ScrollStrategy, SharedString, Subscription, Task,
     UniformListScrollHandle, Window,
 };
 
@@ -93,7 +93,6 @@ pub struct Shredder {
     pub(super) log_open: bool,
     pub(super) path_display: PathDisplay,
     #[allow(dead_code)] // settings page will set it; clear reads stored value
-    pub(super) auto_clear_log: bool,
     pub(super) light: Light,
     pub(super) pointer: Option<Point<Pixels>>,
     pub(super) map: Rc<RefCell<Option<MapCache>>>,
@@ -102,6 +101,7 @@ pub struct Shredder {
     pub(super) find: Entity<InputState>,
     pub(super) frame_requested: bool,
     pub(super) reduce_motion: bool,
+    pub(super) settings_page: super::settings_page::State,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -137,12 +137,12 @@ impl Shredder {
             Ok(session) => (Gate::Opening, Some(session)),
             Err(failure) => (Gate::Failed(failure), None),
         };
-        let (path_display, auto_clear_log) = session
+        let path_display = session
             .as_ref()
             .map(|s| {
-                let store = crate::core::settings::SettingsStore::load(s.dir.clone());
-                let st = store.settings();
-                (st.path_display, st.auto_clear_log)
+                crate::core::settings::SettingsStore::load(s.dir.clone())
+                    .settings()
+                    .path_display
             })
             .unwrap_or_default();
         let mut this = Self {
@@ -180,7 +180,6 @@ impl Shredder {
             log: LogBook::new(),
             log_open: false,
             path_display,
-            auto_clear_log,
             light: Light::default(),
             pointer: None,
             map: Rc::default(),
@@ -189,6 +188,7 @@ impl Shredder {
             find,
             frame_requested: false,
             reduce_motion: false,
+            settings_page: super::settings_page::State::default(),
             _subscriptions: subscriptions,
         };
         this.log.say("Counting files");
@@ -337,14 +337,7 @@ impl Render for Shredder {
                     .child(self.render_notices(cx))
                     .child(self.render_footer(cx)),
                 // The settings themselves come in a later stage.
-                Page::Settings => this.child(
-                    div()
-                        .px(px(28.))
-                        .pt(px(24.))
-                        .text_size(px(46.))
-                        .font_weight(FontWeight::SEMIBOLD)
-                        .child("Settings"),
-                ),
+                Page::Settings => this.child(self.render_settings(cx)),
             });
 
         root.on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
@@ -359,7 +352,9 @@ impl Render for Shredder {
                 .flex_1()
                 .min_h_0()
                 .flex()
-                .child(self.render_sidebar(short, cx))
+                .when(self.page != Page::Settings, |this| {
+                    this.child(self.render_sidebar(short, cx))
+                })
                 .child(main),
         )
         .children(self.render_modal(window, cx))
