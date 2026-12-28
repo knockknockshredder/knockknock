@@ -72,6 +72,7 @@ impl Shredder {
         div()
             .flex_none()
             .flex()
+            .when(show_report_close, |this| this.flex_wrap())
             .items_end()
             .gap(px(8.))
             .px(px(28.))
@@ -80,7 +81,9 @@ impl Shredder {
             .child(
                 div()
                     .flex_1()
-                    .min_w_0()
+                    // In a narrow window the buttons of a report go below its
+                    // heading: how many files are left must stay readable.
+                    .min_w(px(if show_report_close { 360. } else { 0. }))
                     .font_features(tabular)
                     .child({
                         let base = div()
@@ -106,7 +109,10 @@ impl Shredder {
             .map(|this| {
                 if show_report_close {
                     let retry = deletion.is_some_and(|d| d.to_try_again().is_some());
-                    return this
+                    let buttons = div()
+                        .flex_none()
+                        .flex()
+                        .gap(px(8.))
                         .when(retry, |this| {
                             this.child(solid("try-again", "Try again", cx).on_click(
                                 cx.listener(|this, _, window, cx| {
@@ -142,6 +148,7 @@ impl Shredder {
                                 )
                                 .on_click(cx.listener(|this, _, _, cx| this.close_report(cx))),
                         );
+                    return this.child(buttons);
                 }
                 if run_heading {
                     return this;
