@@ -2,13 +2,14 @@ mod assets;
 pub mod core;
 #[cfg(feature = "driver")]
 mod demo;
+mod start_error;
 mod system;
 mod ui;
 
 use crate::core::DataDir;
 use crate::ui::session::{Failure, Session};
 use gpui_kit::component::TitleBar;
-use gpui_kit::{px, size, App, AppContext as _, Bounds, TaskExt as _, WindowBounds, WindowOptions};
+use gpui_kit::{px, size, App, AppContext as _, Bounds, WindowBounds, WindowOptions};
 
 /// The identifier of the 0.7 app, kept so the system treats both as one app.
 const APP_ID: &str = "org.knockknockapp.shredder";
@@ -45,6 +46,7 @@ fn driver_start() -> (Result<Session, Failure>, Option<ui::self_check::Request>)
 }
 
 pub fn run() {
+    start_error::watch();
     // The data folder comes before the window: a second copy gets none, and with
     // it nothing it could save or delete with.
     #[cfg(feature = "driver")]
@@ -94,6 +96,7 @@ pub fn run() {
                         this.tray = ui::shell::tray::install(window, cx);
                     });
                 }
+                start_error::window_opened();
                 view
             });
 
@@ -102,6 +105,11 @@ pub fn run() {
                 request.start(window, cx);
                 return;
             }
-            window.detach_and_log_err(cx);
+            cx.spawn(async move |_| {
+                if let Err(error) = window.await {
+                    start_error::exit(&format!("{error:#}"));
+                }
+            })
+            .detach();
         });
 }
