@@ -61,6 +61,14 @@ pub fn run() {
     gpui_kit::application()
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
+            // Without a display server GPUI on Linux goes on without any window,
+            // so the app would run unseen.
+            if cx.compositor_name() == "headless" {
+                start_error::exit(
+                    "No display was found: WAYLAND_DISPLAY and DISPLAY name none. \
+                     Start the app in a desktop session.",
+                );
+            }
             gpui_kit::init(cx);
             cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
             // The notification system needs the app identity before any window or

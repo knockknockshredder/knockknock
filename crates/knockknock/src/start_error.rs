@@ -25,8 +25,8 @@ pub fn window_opened() {
     WINDOW_OPEN.store(true, Ordering::Relaxed);
 }
 
-/// Writes the reason down first: the message itself needs a desktop that may be
-/// what is missing.
+/// Writes the reason down and to the terminal first: the message itself needs a
+/// desktop that may be what is missing.
 pub fn exit(reason: &str) -> ! {
     // A panic while this message is shown must not lead back here.
     window_opened();
@@ -34,9 +34,11 @@ pub fn exit(reason: &str) -> ! {
     let written = std::fs::File::create(&log)
         .and_then(|mut file| writeln!(file, "{TITLE}\n\n{reason}"))
         .is_ok();
+    let text = text(reason, written.then_some(log.as_path()));
+    let _ = writeln!(std::io::stderr(), "{TITLE}\n\n{text}");
     let _ = native_dialog::DialogBuilder::message()
         .set_title(TITLE)
-        .set_text(text(reason, written.then_some(log.as_path())))
+        .set_text(text)
         .set_level(native_dialog::MessageLevel::Error)
         .alert()
         .show();
