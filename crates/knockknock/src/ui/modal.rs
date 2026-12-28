@@ -12,7 +12,7 @@ use super::add_panel::AddPanel;
 use super::app::Shredder;
 use super::confirm::Confirm;
 use super::rename::Rename;
-use super::settings_page::ProtectionOffDialog;
+use super::settings_page::{PinDialog, ProtectionOffDialog};
 use super::stop_dialog::StopDialog;
 use super::theme;
 
@@ -23,6 +23,7 @@ pub enum Modal {
     Confirm(Box<Confirm>),
     ProtectionOff(ProtectionOffDialog),
     Stop(StopDialog),
+    Pin(PinDialog),
 }
 
 /// As long a preset name as the design lets one be typed.
@@ -98,10 +99,11 @@ impl Shredder {
         let field = match &modal {
             Modal::Add(panel) => panel.name_field(),
             Modal::Rename(rename) => Some(rename.input.clone()),
-            Modal::Confirm(_) | Modal::ProtectionOff(_) | Modal::Stop(_) => None,
+            Modal::Confirm(_) | Modal::ProtectionOff(_) | Modal::Stop(_) | Modal::Pin(_) => None,
         };
-        let stop_field = match &modal {
+        let pin_field = match &modal {
             Modal::Stop(dialog) => Some(dialog.field.clone()),
+            Modal::Pin(dialog) => dialog.fields.first().cloned(),
             _ => None,
         };
         let protection_cancel = match &modal {
@@ -109,7 +111,7 @@ impl Shredder {
             _ => None,
         };
         self.modal = Some(modal);
-        if let Some(field) = stop_field {
+        if let Some(field) = pin_field {
             field.update(cx, |field, cx| field.focus(window, cx));
         } else if let Some(field) = field {
             field.update(cx, |field, cx| field.focus(window, cx));
@@ -122,8 +124,13 @@ impl Shredder {
     }
 
     pub(super) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.modal.take().is_none() {
+        let Some(modal) = self.modal.take() else {
             return;
+        };
+        if let Modal::Pin(dialog) = modal {
+            for field in dialog.fields {
+                field.update(cx, |field, cx| field.wipe(window, cx));
+            }
         }
         if let Some(focus) = self.return_focus.take() {
             focus.focus(window, cx);
@@ -150,6 +157,7 @@ impl Shredder {
                 return Some(self.render_protection_off(dialog, window, cx))
             }
             Modal::Stop(dialog) => return Some(self.render_stop_dialog(dialog, cx)),
+            Modal::Pin(dialog) => return Some(self.render_pin_dialog(dialog, cx)),
             Modal::Add(panel) => (
                 self.panel_title(panel),
                 560.,

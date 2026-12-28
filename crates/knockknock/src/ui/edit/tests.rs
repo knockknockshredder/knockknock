@@ -182,6 +182,7 @@ impl App_ {
             Some(Modal::Confirm(_))
             | Some(Modal::ProtectionOff(_))
             | Some(Modal::Stop(_))
+            | Some(Modal::Pin(_))
             | None => None,
         })
     }

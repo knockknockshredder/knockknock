@@ -21,7 +21,12 @@ use super::theme;
 use crate::core::settings::{PathDisplay, ProtectionOffConfirmed, Settings, SettingsStore};
 use crate::core::{DataDir, DeletionMethod, WriteCheck};
 
+pub(super) use pin::PinDialog;
+
+mod pin;
+
 const EXAMPLE_PATH: &str = r"C:\Users\anna\Documents\notes.txt";
+const DELETING: &str = "Can be changed after the deletion";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum SettingKey {
@@ -83,6 +88,8 @@ pub(super) struct State {
     saving: bool,
     queued: VecDeque<Op>,
     error: [bool; 5],
+    /// What the last PIN change left to say.
+    pin_note: Option<&'static str>,
 }
 
 impl State {
@@ -145,7 +152,11 @@ impl Shredder {
         self.ensure_settings_loaded();
         let settings = self.settings_page.current();
         let deleting = self.running();
-        let save_error = |key: SettingKey| self.settings_page.error_for(key);
+        let save_error = |key: SettingKey| {
+            self.settings_page
+                .error_for(key)
+                .then_some("Couldn't save this setting")
+        };
 
         let overwrite_desc = overwrite_desc(settings.overwrite_method);
         let check_desc = write_check_desc(settings.write_check);
@@ -222,7 +233,7 @@ impl Shredder {
                                 overwrite_desc.into(),
                                 None,
                                 save_error(SettingKey::Overwrite),
-                                deleting.then_some("Can be changed after the deletion"),
+                                deleting.then_some(DELETING),
                                 Segmented::new(
                                     "setting-overwrite",
                                     "Overwrite",
@@ -238,7 +249,7 @@ impl Shredder {
                                 check_desc.into(),
                                 None,
                                 save_error(SettingKey::WriteCheck),
-                                deleting.then_some("Can be changed after the deletion"),
+                                deleting.then_some(DELETING),
                                 Segmented::new(
                                     "setting-write-check",
                                     "Check after writing",
@@ -254,7 +265,7 @@ impl Shredder {
                                 "Refuses system files, whole drives and other people\u{2019}s files".into(),
                                 None,
                                 save_error(SettingKey::ProtectSystemFiles),
-                                deleting.then_some("Can be changed after the deletion"),
+                                deleting.then_some(DELETING),
                                 div()
                                     .flex_none()
                                     .mr(px(-10.))
@@ -275,6 +286,7 @@ impl Shredder {
                             ),
                         ],
                     ))
+                    .child(self.render_pin_group(cx))
                     .child(group(
                         "Log",
                         vec![
@@ -543,19 +555,19 @@ fn row_shell(
     name: &'static str,
     description: SharedString,
     desc_font: Option<&'static str>,
-    save_error: bool,
+    error: Option<&'static str>,
     note: Option<&'static str>,
     control: AnyElement,
 ) -> AnyElement {
-    let desc: SharedString = if save_error {
-        "Couldn't save this setting".into()
+    let desc: SharedString = if let Some(error) = error {
+        error.into()
     } else if let Some(note) = note {
         note.into()
     } else {
         description.clone()
     };
-    let show_desc = save_error || note.is_some() || !description.is_empty();
-    let desc_color = if save_error {
+    let show_desc = error.is_some() || note.is_some() || !description.is_empty();
+    let desc_color = if error.is_some() {
         theme::ERROR
     } else {
         theme::MUTED

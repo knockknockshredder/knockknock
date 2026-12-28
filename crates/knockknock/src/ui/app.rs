@@ -210,6 +210,8 @@ impl Shredder {
         // is where the answer is shown.
         match self.confirm() {
             Some(confirm) if confirm.starting => {}
+            // A PIN change at work keeps its dialog for its answer.
+            _ if matches!(&self.modal, Some(Modal::Pin(dialog)) if dialog.busy) => {}
             confirm => {
                 if let (Some(_), Some(session)) = (confirm, &self.session) {
                     session.reviews.discard();

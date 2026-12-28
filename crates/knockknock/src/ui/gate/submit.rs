@@ -4,12 +4,12 @@
 use std::time::Duration;
 
 use crate::core::pin::{
-    AfterWrong, CheckError, FileError, ForgotPinConfirmed, NoPinConfirmed, Pin, PinStore, ResetBy,
-    ResetError,
+    AfterWrong, CheckError, FileError, ForgotPinConfirmed, NoPinConfirmed, NotChanged, Pin,
+    PinStore, ResetBy, ResetError,
 };
 use crate::core::vault::{
-    OpenError, Opened, PresetStore, SaveError, SaveOutcome, StartWithoutPinError, TurnOnError,
-    VaultError,
+    ChangePinError, OpenError, Opened, PresetStore, SaveError, SaveOutcome, StartWithoutPinError,
+    TurnOffError, TurnOnError, VaultError,
 };
 
 /// The presets are open; these go to the log.
@@ -134,6 +134,60 @@ pub fn unlock(pins: &PinStore, presets: &PresetStore, pin: Pin) -> Result<Notes,
         .open(proof, Some(pin))
         .map(opened)
         .map_err(open_problem)
+}
+
+fn change_problem(error: ChangePinError) -> Problem {
+    match error {
+        ChangePinError::Pin(error) => check_problem(error),
+        ChangePinError::RunActive => say("A deletion is running"),
+        ChangePinError::NotChanged(NotChanged::Undecided(_)) => {
+            say("The change broke off. Either PIN may be the right one")
+        }
+        ChangePinError::NotChanged(_) => say("Couldn't change the PIN. The old one still works"),
+        ChangePinError::NotOpen | ChangePinError::WrongPin => Problem::Changed,
+    }
+}
+
+/// Slow by design.
+pub fn change(
+    pins: &PinStore,
+    presets: &PresetStore,
+    current: Pin,
+    new: Pin,
+) -> Result<Notes, Problem> {
+    let proof = pins.authorize(Some(&current)).map_err(check_problem)?;
+    let changed = presets
+        .change_pin(proof, &current, new)
+        .map_err(change_problem)?;
+    let mut notes = Notes::new();
+    if !changed.finished {
+        notes.push("The new PIN is set. The next PIN check finishes the change");
+    }
+    notes.extend(saved(&changed.saved));
+    if !(changed.erased.saved_list && changed.erased.pin) && !notes.contains(&MAY_REMAIN) {
+        notes.push(MAY_REMAIN);
+    }
+    Ok(notes)
+}
+
+/// Slow by design.
+pub fn turn_off(pins: &PinStore, presets: &PresetStore, current: Pin) -> Result<Notes, Problem> {
+    let proof = pins.authorize(Some(&current)).map_err(check_problem)?;
+    // Built here: the dialog that says what is erased was confirmed.
+    let erased = presets
+        .turn_off(proof, NoPinConfirmed)
+        .map_err(|error| match error {
+            TurnOffError::Pin(error) => check_problem(error),
+            TurnOffError::RunActive => say("A deletion is running"),
+            TurnOffError::NotStored(_) => say("Couldn't turn off the PIN. It is still on"),
+            TurnOffError::List(_) => say("Couldn't read the saved list. The PIN is still on"),
+            TurnOffError::NotOpen => Problem::Changed,
+        })?;
+    Ok(if erased.saved_list && erased.pin {
+        Notes::new()
+    } else {
+        vec![MAY_REMAIN]
+    })
 }
 
 /// The user's choice to go on without a PIN.

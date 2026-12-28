@@ -1,7 +1,7 @@
 //! What the window shows before the presets are open: the first start, the PIN
 //! prompts, the reset behind "Forgot PIN?" and why nothing else can be shown.
 
-mod submit;
+pub(super) mod submit;
 #[cfg(test)]
 mod tests;
 

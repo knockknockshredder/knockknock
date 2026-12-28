@@ -18,7 +18,7 @@ pub mod computer;
 mod data_dir;
 pub mod elevation;
 #[cfg(test)]
-mod faults;
+pub(crate) mod faults;
 pub mod pin;
 pub mod review;
 pub mod run;
