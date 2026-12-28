@@ -26,8 +26,12 @@ impl Failure {
         match self {
             Self::AlreadyRunning => "KnockKnock is already running",
             Self::Restarting => "KnockKnock is restarting",
-            Self::CannotLock => "The data folder can't be locked",
-            Self::NoDataFolder => "The data folder can't be created",
+            Self::CannotLock => {
+                "The data folder can't be locked. Move KnockKnock to a writable folder"
+            }
+            Self::NoDataFolder => {
+                "The data folder can't be created. Move KnockKnock to a writable folder"
+            }
             Self::PinUnreadable => "The PIN file can't be read",
             Self::PinDamaged => "The PIN file is damaged",
             Self::ListUnreadable => "The saved list can't be read",
@@ -140,6 +144,15 @@ mod tests {
     fn gate_of(dir: &DataDir) -> Gate {
         let session = Session::new(dir.clone());
         gate(&session.pins, &session.presets)
+    }
+
+    #[test]
+    fn a_data_folder_that_cannot_be_used_says_what_to_do() {
+        for failure in [Failure::NoDataFolder, Failure::CannotLock] {
+            assert!(failure
+                .text()
+                .contains("Move KnockKnock to a writable folder"));
+        }
     }
 
     #[test]
