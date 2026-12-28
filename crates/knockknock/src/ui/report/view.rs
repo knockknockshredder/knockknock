@@ -4,37 +4,55 @@ use std::ops::Range;
 
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::{
-    div, prelude::*, px, svg, uniform_list, Context, FontWeight, IntoElement, Role, SharedString,
+    div, prelude::*, px, svg, uniform_list, Context, FontWeight, IntoElement, Role, ScrollStrategy,
+    SharedString, Window,
 };
 
-use super::Group;
+use super::{Group, Report};
 use crate::ui::app::Shredder;
 use crate::ui::list::row_shell;
+use crate::ui::model::Scans;
 use crate::ui::theme;
 
-pub(in crate::ui) fn refresh_rows(deletion: &mut crate::ui::deleting::Deletion) {
-    let Some(report) = deletion.report.as_ref() else {
-        deletion.report_rows.clear();
-        return;
-    };
-    let tab = deletion.tab.or_else(|| report.first_tab());
-    deletion.tab = tab;
-    let Some(tab) = tab else {
-        deletion.report_rows.clear();
-        return;
-    };
-    let query = deletion.report_query.trim().to_lowercase();
-    deletion.report_rows = report
-        .lines
-        .iter()
-        .enumerate()
-        .filter(|(_, line)| line.group == tab)
-        .filter(|(_, line)| query.is_empty() || line.search.contains(&query))
-        .map(|(i, _)| i)
-        .collect();
+/// Which lines the list shows, worked out once per change and not per frame.
+/// `query` is in lower case.
+pub(in crate::ui) fn refresh_rows(deletion: &mut crate::ui::deleting::Deletion, query: &str) {
+    let tab = deletion.tab;
+    deletion.report_rows = deletion.report.as_ref().map_or(Vec::new(), |report| {
+        let lines = report.lines.iter().enumerate();
+        lines
+            .filter(|(_, line)| Some(line.group) == tab && line.search.contains(query))
+            .map(|(i, _)| i)
+            .collect()
+    });
 }
 
 impl Shredder {
+    /// The deletion is over: its result takes the place of the run.
+    pub(in crate::ui) fn show_report(
+        &mut self,
+        report: Report,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        // An old search would hide what was not deleted.
+        self.filter.query.clear();
+        self.find
+            .update(cx, |find, cx| find.set_value("", window, cx));
+        if self.log.last_text(self.path_display) != report.log_line {
+            self.log.say(&report.log_line);
+        }
+        if let Some(deletion) = &mut self.deletion {
+            deletion.tab = report.first_tab();
+            deletion.report = Some(report);
+            refresh_rows(deletion, "");
+        }
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+        // The presets stay as they were on the page until the report is closed.
+        self.scans = Scans::default();
+        cx.notify();
+    }
+
     pub(in crate::ui) fn render_report_notes(&self) -> Option<impl IntoElement> {
         let report = self.shown_deletion()?.report.as_ref()?;
         if report.notes.is_empty() {
@@ -186,3 +204,6 @@ impl Shredder {
         )
     }
 }
+
+#[cfg(test)]
+mod tests;

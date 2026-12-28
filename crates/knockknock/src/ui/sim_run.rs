@@ -63,7 +63,7 @@ impl Shredder {
         std::thread::spawn(move || {
             send_made_up_run(items, total, events, answer);
         });
-        self.deletion = Some(Deletion::new(runner, total, progress));
+        self.deletion = Some(Deletion::new(runner, progress));
         self.watch_run(received, returned, window, cx);
         cx.notify();
     }

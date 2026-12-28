@@ -10,6 +10,7 @@ use gpui_kit::{
 use super::app::Shredder;
 use super::format;
 use super::map;
+use super::report::Group;
 use super::theme;
 
 /// The map's last layout and where it was painted, for hit testing.
@@ -37,7 +38,7 @@ impl Shredder {
         let inside = at - cache.bounds.origin;
         cache.layout.item_at(inside.x.into(), inside.y.into())
     }
-    fn hint(&self) -> String {
+    pub(super) fn hint(&self) -> String {
         if let Some(i) = self.hovered {
             let entry = self.selection.entry(i);
             let size = entry.bytes.map(|b| format!(", {}", format::size(b)));
@@ -49,29 +50,17 @@ impl Shredder {
             );
         }
         if let Some(report) = self.shown_deletion().and_then(|d| d.report.as_ref()) {
-            let mut parts = Vec::new();
-            if report
-                .lines
-                .iter()
-                .any(|l| l.group == super::report::Group::NotDeleted)
-            {
-                parts.push("Bright red: still here");
-            }
-            if report
-                .lines
-                .iter()
-                .any(|l| l.group == super::report::Group::MayBeRecoverable)
-            {
-                parts.push("Dark red: may be recoverable");
-            }
-            if report
-                .lines
-                .iter()
-                .any(|l| l.group == super::report::Group::NotStarted)
-            {
-                parts.push("Grey: not started");
-            }
-            return if parts.is_empty() {
+            let parts: Vec<&str> = [
+                (Group::NotDeleted, "Bright red: still here"),
+                (Group::MayBeRecoverable, "Dark red: may be recoverable"),
+                (Group::NotStarted, "Grey: not started"),
+            ]
+            .into_iter()
+            .filter(|(group, _)| report.has(*group))
+            .map(|(_, text)| text)
+            .collect();
+            // A deletion that broke off has no lines, and may have left all.
+            return if parts.is_empty() && !report.alarm {
                 "Nothing left".into()
             } else {
                 parts.join(". ")

@@ -88,14 +88,8 @@ pub(in crate::ui) fn running_deletion(view: &Shredder) -> Deletion {
         profiles: 0,
         trash: 0,
     });
-    let total = crate::core::review::Counts {
-        files: view.selection.files as usize,
-        folders: 0,
-        profiles: 0,
-        trash: 0,
-    };
     let runner = view.session.as_ref().unwrap().runner.clone();
-    let mut deletion = Deletion::new(runner, total, progress);
+    let mut deletion = Deletion::new(runner, progress);
     deletion.started = true;
     deletion
 }

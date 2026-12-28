@@ -113,10 +113,7 @@ impl Shredder {
                     this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     this.follow_deletion = false;
                     if let Some(deletion) = &mut this.deletion {
-                        if deletion.report.is_some() {
-                            deletion.report_query = this.filter.query.clone();
-                            crate::ui::report::view::refresh_rows(deletion);
-                        }
+                        super::report::view::refresh_rows(deletion, &this.filter.query);
                     }
                     this.rebuild_rows(cx);
                 }

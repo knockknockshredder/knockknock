@@ -8,7 +8,7 @@ use crate::core::run::{
 use crate::core::scan::{EntryName, FailureReason};
 use crate::core::vault::{Item, PathKind};
 
-fn item_result() -> RootResultDto {
+pub(in crate::ui) fn item_result() -> RootResultDto {
     RootResultDto {
         target_id: "t1".into(),
         requested_path: "C:/Users/x/Downloads/file.txt".into(),
@@ -29,7 +29,7 @@ fn item_result() -> RootResultDto {
     }
 }
 
-fn folder_result() -> RootResultDto {
+pub(in crate::ui) fn folder_result() -> RootResultDto {
     RootResultDto {
         target_id: "t2".into(),
         requested_path: "C:/Users/x/Downloads/folder".into(),
@@ -63,7 +63,7 @@ fn finished(end: End) -> Finished {
     }
 }
 
-fn reported(items: Vec<RootResultDto>) -> Finished {
+pub(in crate::ui) fn reported(items: Vec<RootResultDto>) -> Finished {
     finished(End::Reported {
         run_ids: vec!["run".into()],
         items,

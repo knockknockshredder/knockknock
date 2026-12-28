@@ -8,62 +8,63 @@ use gpui_kit::{div, prelude::*, px, Context, FontWeight, IntoElement, ScrollStra
 use super::app::Shredder;
 use super::format;
 use super::list::Tab;
+use super::report::{view::refresh_rows, Group};
 use super::theme;
 
-impl Shredder {
-    pub(super) fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
-        let report = self.shown_deletion().and_then(|d| d.report.as_ref());
-        let (labels, current, report_groups): (
-            Vec<String>,
-            usize,
-            Option<Vec<super::report::Group>>,
-        ) = if let Some(report) = report {
-            let tabs = report.tabs();
-            let selected = self
-                .shown_deletion()
-                .and_then(|d| d.tab)
-                .or_else(|| report.first_tab());
-            let current = tabs
-                .iter()
-                .position(|(group, _)| Some(*group) == selected)
-                .unwrap_or(0);
-            let groups = tabs.iter().map(|(g, _)| *g).collect();
-            let labels = tabs.into_iter().map(|(_, label)| label).collect();
-            (labels, current, Some(groups))
-        } else {
-            let mut tabs = vec![(
-                Tab::All,
-                format!("All {}", format::count(self.selection.entries.len() as u64)),
-            )];
-            if self.selection.noted > 0 && self.shown_deletion().is_none() {
-                tabs.push((
-                    Tab::CheckFirst,
-                    format!("Check first {}", format::count(self.selection.noted)),
-                ));
-            }
-            let current = tabs
-                .iter()
-                .position(|(tab, _)| *tab == self.filter.tab)
-                .unwrap_or(0);
-            let choices: Vec<Tab> = tabs.iter().map(|(tab, _)| *tab).collect();
-            // Store choices in labels path by encoding as names; handled below.
-            let labels = tabs.iter().map(|(_, label)| label.clone()).collect();
-            // stash choices via report_groups=None; we'll use choices captured separately
-            // by rebuilding below.
-            let _ = choices;
-            (labels, current, None)
-        };
+#[derive(Clone, Copy, PartialEq)]
+pub(super) enum Choice {
+    /// What the presets hold.
+    Items(Tab),
+    /// The results of a deletion.
+    Report(Group),
+}
 
-        // Recompute choices for normal mode.
-        let normal_choices: Vec<Tab> = if report_groups.is_none() {
-            let mut tabs = vec![Tab::All];
-            if self.selection.noted > 0 && self.shown_deletion().is_none() {
-                tabs.push(Tab::CheckFirst);
+impl Shredder {
+    pub(super) fn choose_tab(&mut self, choice: Choice, cx: &mut Context<Self>) {
+        match choice {
+            Choice::Items(tab) => {
+                self.filter.tab = tab;
+                self.follow_deletion = false;
+                self.rebuild_rows(cx);
             }
-            tabs
-        } else {
-            Vec::new()
+            Choice::Report(group) => {
+                if let Some(deletion) = &mut self.deletion {
+                    deletion.tab = Some(group);
+                    refresh_rows(deletion, &self.filter.query);
+                }
+                cx.notify();
+            }
+        }
+        self.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
+    }
+
+    pub(super) fn render_filter_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let shown = self.shown_deletion();
+        let (tabs, selected) = match shown.and_then(|d| Some((d.report.as_ref()?, d.tab))) {
+            Some((report, tab)) => {
+                let tabs = report.tabs().into_iter();
+                let tabs = tabs.map(|(group, label)| (Choice::Report(group), label));
+                (tabs.collect(), tab.map(Choice::Report))
+            }
+            None => {
+                let items = self.selection.entries.len() as u64;
+                let mut tabs = vec![(
+                    Choice::Items(Tab::All),
+                    format!("All {}", format::count(items)),
+                )];
+                if self.selection.noted > 0 && shown.is_none() {
+                    tabs.push((
+                        Choice::Items(Tab::CheckFirst),
+                        format!("Check first {}", format::count(self.selection.noted)),
+                    ));
+                }
+                (tabs, Some(Choice::Items(self.filter.tab)))
+            }
         };
+        let current = tabs
+            .iter()
+            .position(|(choice, _)| Some(*choice) == selected);
+        let choices: Vec<Choice> = tabs.iter().map(|(choice, _)| *choice).collect();
 
         div()
             .flex_none()
@@ -78,8 +79,9 @@ impl Shredder {
                 div().flex_1().min_w_0().child(
                     TabBar::new("tabs")
                         .underline()
-                        .selected_index(current)
-                        .children(labels.into_iter().map(|label| {
+                        .selected_index(current.unwrap_or(0))
+                        .children(tabs.into_iter().map(|(_, label)| {
+                            // The kit's tabs are smaller than the design's.
                             KitTab::new().h(px(44.)).aria_label(label.clone()).child(
                                 div()
                                     .px(px(12.))
@@ -92,22 +94,7 @@ impl Shredder {
                             let view = cx.entity();
                             move |&ix: &usize, _, cx| {
                                 view.update(cx, |this, cx| {
-                                    if let Some(groups) = &report_groups {
-                                        if let Some(group) = groups.get(ix).copied() {
-                                            if let Some(deletion) = &mut this.deletion {
-                                                deletion.tab = Some(group);
-                                                deletion.report_query = this.filter.query.clone();
-                                                super::report::view::refresh_rows(deletion);
-                                            }
-                                            this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                                            cx.notify();
-                                        }
-                                    } else if let Some(tab) = normal_choices.get(ix).copied() {
-                                        this.filter.tab = tab;
-                                        this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
-                                        this.follow_deletion = false;
-                                        this.rebuild_rows(cx);
-                                    }
+                                    this.choose_tab(choices[ix], cx);
                                 });
                             }
                         }),

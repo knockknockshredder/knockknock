@@ -11,6 +11,8 @@ use super::super::edit::tests::{
     empty_computer, file, open, open_sized, path_item, preset, session, App_,
 };
 use super::super::modal::Modal;
+use super::super::report::tests::{item_result, reported};
+use super::super::report::Report;
 use super::super::session::Session;
 use super::Stage;
 use crate::core::computer::Computer;
@@ -329,13 +331,7 @@ async fn a_running_deletion_shows_progress_then_the_plain_result(cx: &mut TestAp
             profiles: 0,
             trash: 0,
         });
-        let total = crate::core::review::Counts {
-            files: view.selection.files as usize,
-            folders: 0,
-            profiles: 0,
-            trash: 0,
-        };
-        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        let mut deletion = super::super::deleting::Deletion::new(runner, progress);
         deletion.started = true;
         view.deletion = Some(deletion);
         cx.notify();
@@ -355,31 +351,7 @@ async fn a_running_deletion_shows_progress_then_the_plain_result(cx: &mut TestAp
     // Finish the run by hand: the plain result page appears.
     app.update(cx, |view, _, cx| {
         let deletion = view.deletion.as_mut().unwrap();
-        deletion.report = Some(super::super::report::Report {
-            heading: "Deleted".to_owned(),
-            alarm: false,
-            sub: "2 files overwritten.".to_owned(),
-            log_line: "Finished: 2 files overwritten".to_owned(),
-            notes: Vec::new(),
-            lines: vec![
-                super::super::report::Line {
-                    group: super::super::report::Group::Overwritten,
-                    name: "a.txt".into(),
-                    folder: String::new().into(),
-                    note: "Overwritten".into(),
-                    search: "a.txt".into(),
-                },
-                super::super::report::Line {
-                    group: super::super::report::Group::Overwritten,
-                    name: "b.txt".into(),
-                    folder: String::new().into(),
-                    note: "Overwritten".into(),
-                    search: "b.txt".into(),
-                },
-            ],
-            counts: [0, 0, 0, 2],
-            stopped: false,
-        });
+        deletion.report = Some(Report::new(&reported(vec![item_result(), item_result()])));
         cx.notify();
     });
     assert!(on_screen(&app, cx, "run-heading"));
@@ -547,7 +519,6 @@ async fn a_run_that_breaks_off_before_its_start_closes_the_confirmation(cx: &mut
         let runner = view.session.as_ref().unwrap().runner.clone();
         view.deletion = Some(crate::ui::deleting::Deletion::new(
             runner,
-            Default::default(),
             crate::ui::progress::RunProgress::new([]),
         ));
         // Both senders are gone, as after a thread that broke off.
@@ -748,13 +719,7 @@ async fn real_run_rows_show_status_per_item(cx: &mut TestAppContext) {
             profiles: 0,
             trash: 0,
         });
-        let total = crate::core::review::Counts {
-            files: 2,
-            folders: 0,
-            profiles: 0,
-            trash: 0,
-        };
-        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        let mut deletion = super::super::deleting::Deletion::new(runner, progress);
         deletion.started = true;
         view.deletion = Some(deletion);
         view.follow_deletion = true;
@@ -902,13 +867,7 @@ async fn stopped_folder_row_shows_counts(cx: &mut TestAppContext) {
             }))
             .unwrap(),
         )));
-        let total = crate::core::review::Counts {
-            files: 5,
-            folders: 1,
-            profiles: 0,
-            trash: 0,
-        };
-        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        let mut deletion = super::super::deleting::Deletion::new(runner, progress);
         deletion.started = true;
         view.deletion = Some(deletion);
         cx.notify();
@@ -961,13 +920,7 @@ async fn no_remove_button_during_run_and_back_after_report_closed(cx: &mut TestA
             profiles: 0,
             trash: 0,
         });
-        let total = crate::core::review::Counts {
-            files: view.selection.files as usize,
-            folders: 0,
-            profiles: 0,
-            trash: 0,
-        };
-        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        let mut deletion = super::super::deleting::Deletion::new(runner, progress);
         deletion.started = true;
         view.deletion = Some(deletion);
         cx.notify();
@@ -982,22 +935,7 @@ async fn no_remove_button_during_run_and_back_after_report_closed(cx: &mut TestA
     // Finish -> report shown (no list). Close report -> remove button returns.
     app.update(cx, |view, _, cx| {
         let d = view.deletion.as_mut().unwrap();
-        d.report = Some(super::super::report::Report {
-            heading: "Deleted".to_owned(),
-            alarm: false,
-            sub: "1 file overwritten.".to_owned(),
-            log_line: "Finished: 1 file overwritten".to_owned(),
-            notes: Vec::new(),
-            lines: vec![super::super::report::Line {
-                group: super::super::report::Group::Overwritten,
-                name: "a.txt".into(),
-                folder: String::new().into(),
-                note: "Overwritten".into(),
-                search: "a.txt".into(),
-            }],
-            counts: [0, 0, 0, 1],
-            stopped: false,
-        });
+        d.report = Some(Report::new(&reported(vec![item_result()])));
         cx.notify();
     });
     app.click(cx, "close-report");
@@ -1055,13 +993,7 @@ async fn following_stops_after_scroll(cx: &mut TestAppContext) {
             profiles: 0,
             trash: 0,
         });
-        let total = crate::core::review::Counts {
-            files: 2,
-            folders: 0,
-            profiles: 0,
-            trash: 0,
-        };
-        let mut deletion = super::super::deleting::Deletion::new(runner, total, progress);
+        let mut deletion = super::super::deleting::Deletion::new(runner, progress);
         deletion.started = true;
         view.deletion = Some(deletion);
         view.follow_deletion = true;
@@ -1210,120 +1142,6 @@ async fn report_tabs_and_first_tab_for_a_run_with_one_locked_file(cx: &mut TestA
 }
 
 #[gpui_kit::test]
-async fn switching_tab_and_find_filter_the_report_lines(cx: &mut TestAppContext) {
-    let fixture = Fixture::new();
-    let app = opened(fixture.session(), cx).await;
-    app.update(cx, |view, _, cx| {
-        use super::super::progress::{ProgressItem, RunProgress};
-        use crate::core::run::RunEvent;
-        let mut progress = RunProgress::new(view.selection.entries.iter().map(|entry| {
-            let item = &view.presets[entry.preset].items[entry.item];
-            ProgressItem {
-                path: match item {
-                    crate::core::vault::Item::Path { path, .. } => {
-                        Some(std::path::PathBuf::from(path))
-                    }
-                    crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
-                        Some(std::path::PathBuf::from(profile_path))
-                    }
-                    crate::core::vault::Item::RecycleBin => None,
-                },
-                kind: entry.kind,
-                files: entry.files,
-                covered: matches!(entry.note, Some(super::super::model::Note::Inside(_))),
-            }
-        }));
-        progress.apply(&RunEvent::Started {
-            files: view.selection.files as usize,
-            folders: 0,
-            profiles: 0,
-            trash: 0,
-        });
-        let total = crate::core::review::Counts {
-            files: view.selection.files as usize,
-            folders: 0,
-            profiles: 0,
-            trash: 0,
-        };
-        let mut deletion = super::super::deleting::Deletion::new(
-            view.session.as_ref().unwrap().runner.clone(),
-            total,
-            progress,
-        );
-        deletion.started = true;
-        deletion.report = Some(super::super::report::Report {
-            heading: "2 files are still here".to_owned(),
-            alarm: true,
-            sub: "0 files overwritten, 2 not deleted.".to_owned(),
-            log_line: "Finished: 2 files not deleted".to_owned(),
-            notes: Vec::new(),
-            lines: vec![
-                super::super::report::Line {
-                    group: super::super::report::Group::NotDeleted,
-                    name: "a.txt".into(),
-                    folder: "C:/tmp".into(),
-                    note: "Not deleted".into(),
-                    search: "c:/tmp\\a.txt".into(),
-                },
-                super::super::report::Line {
-                    group: super::super::report::Group::NotDeleted,
-                    name: "b.txt".into(),
-                    folder: "C:/tmp".into(),
-                    note: "Not deleted".into(),
-                    search: "c:/tmp\\b.txt".into(),
-                },
-                super::super::report::Line {
-                    group: super::super::report::Group::Overwritten,
-                    name: "ok.txt".into(),
-                    folder: "C:/tmp".into(),
-                    note: "Overwritten".into(),
-                    search: "c:/tmp\\ok.txt".into(),
-                },
-            ],
-            counts: [2, 0, 0, 1],
-            stopped: false,
-        });
-        deletion.tab = Some(super::super::report::Group::NotDeleted);
-        deletion.report_query = String::new();
-        super::super::report::view::refresh_rows(&mut deletion);
-        view.deletion = Some(deletion);
-        cx.notify();
-    });
-
-    app.read(cx, |view| {
-        let d = view.deletion.as_ref().unwrap();
-        assert_eq!(d.tab, Some(super::super::report::Group::NotDeleted));
-        assert_eq!(d.report_rows.len(), 2);
-    });
-
-    // Switch tab.
-    app.update(cx, |view, _, cx| {
-        let d = view.deletion.as_mut().unwrap();
-        d.tab = Some(super::super::report::Group::Overwritten);
-        super::super::report::view::refresh_rows(d);
-        cx.notify();
-    });
-    app.read(cx, |view| {
-        let d = view.deletion.as_ref().unwrap();
-        assert_eq!(d.report_rows.len(), 1);
-    });
-
-    // Find filters.
-    app.update(cx, |view, _, cx| {
-        view.filter.query = "nope".into();
-        let d = view.deletion.as_mut().unwrap();
-        d.tab = Some(super::super::report::Group::NotDeleted);
-        d.report_query = view.filter.query.clone();
-        super::super::report::view::refresh_rows(d);
-        cx.notify();
-    });
-    app.read(cx, |view| {
-        let d = view.deletion.as_ref().unwrap();
-        assert_eq!(d.report_rows.len(), 0);
-    });
-}
-
-#[gpui_kit::test]
 async fn close_report_returns_to_normal_list_with_deleted_file_gone(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let app = opened(fixture.session(), cx).await;
@@ -1340,95 +1158,6 @@ async fn close_report_returns_to_normal_list_with_deleted_file_gone(cx: &mut Tes
     // The deleted file is gone from disk; the normal list is back.
     assert!(fixture.chosen.iter().all(|path| !path.exists()));
     assert!(!on_screen(&app, cx, "close-report"));
-}
-
-#[gpui_kit::test]
-async fn report_100000_lines_switch_tab_fast(cx: &mut TestAppContext) {
-    use std::time::Instant;
-    let dir = temp_dir();
-    let one = file(dir.path(), "files/one.txt");
-    let computer = empty_computer(dir.path());
-    let session = session(dir.path(), computer);
-    preset(&session, "One", vec![path_item(&one, PathKind::File)]);
-    let app = opened(session, cx).await;
-
-    app.update(cx, |view, _, cx| {
-        use super::super::progress::{ProgressItem, RunProgress};
-        use crate::core::run::RunEvent;
-        let mut progress = RunProgress::new(vec![ProgressItem {
-            path: Some(one.clone()),
-            kind: super::super::model::Kind::File,
-            files: 1,
-            covered: false,
-        }]);
-        progress.apply(&RunEvent::Started {
-            files: 1,
-            folders: 0,
-            profiles: 0,
-            trash: 0,
-        });
-        let total = crate::core::review::Counts {
-            files: 1,
-            folders: 0,
-            profiles: 0,
-            trash: 0,
-        };
-        let mut deletion = super::super::deleting::Deletion::new(
-            view.session.as_ref().unwrap().runner.clone(),
-            total,
-            progress,
-        );
-        deletion.started = true;
-        let mut lines = Vec::with_capacity(100_000);
-        for i in 0..100_000 {
-            let group = if i % 2 == 0 {
-                super::super::report::Group::NotDeleted
-            } else {
-                super::super::report::Group::Overwritten
-            };
-            let name = format!("file-{i}.txt");
-            lines.push(super::super::report::Line {
-                group,
-                name: name.clone().into(),
-                folder: "C:/tmp".into(),
-                note: if i % 2 == 0 {
-                    "Not deleted".into()
-                } else {
-                    "Overwritten".into()
-                },
-                search: format!("c:/tmp\\{}", name.to_lowercase()),
-            });
-        }
-        deletion.report = Some(super::super::report::Report {
-            heading: "50000 files are still here".to_owned(),
-            alarm: true,
-            sub: "50000 files overwritten, 50000 not deleted.".to_owned(),
-            log_line: "Finished: 50000 files overwritten, 50000 files not deleted".to_owned(),
-            notes: Vec::new(),
-            lines,
-            counts: [50_000, 0, 0, 50_000],
-            stopped: false,
-        });
-        deletion.tab = Some(super::super::report::Group::NotDeleted);
-        deletion.report_query.clear();
-        super::super::report::view::refresh_rows(&mut deletion);
-        view.deletion = Some(deletion);
-        cx.notify();
-    });
-
-    let start = Instant::now();
-    app.update(cx, |view, _, cx| {
-        let d = view.deletion.as_mut().unwrap();
-        d.tab = Some(super::super::report::Group::Overwritten);
-        super::super::report::view::refresh_rows(d);
-        cx.notify();
-    });
-    let elapsed = start.elapsed();
-    assert!(elapsed.as_secs_f64() < 1.0, "switch took {:?}", elapsed);
-    app.read(cx, |view| {
-        let d = view.deletion.as_ref().unwrap();
-        assert_eq!(d.report_rows.len(), 50_000);
-    });
 }
 
 #[gpui_kit::test]

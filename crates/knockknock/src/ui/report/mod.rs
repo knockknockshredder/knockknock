@@ -65,7 +65,9 @@ pub struct Report {
     pub log_line: String,
     pub notes: Vec<SharedString>,
     pub lines: Vec<Line>,
-    pub(super) counts: [u64; 4],
+    counts: [u64; 4],
+    /// How many of the lines each group has. The page asks in every frame.
+    held: [usize; 4],
     pub stopped: bool,
 }
 
@@ -79,6 +81,7 @@ impl Report {
             notes: vec!["The run broke off. What happened to the items is unknown".into()],
             lines: Vec::new(),
             counts: [0; 4],
+            held: [0; 4],
             stopped: false,
         }
     }
@@ -161,8 +164,12 @@ impl Report {
 
         let notes = build_notes(finished);
         let stopped = finished.stopped;
-        let has_not_deleted = lines.iter().any(|line| line.group == Group::NotDeleted);
-        let has_not_started = lines.iter().any(|line| line.group == Group::NotStarted);
+        let mut held = [0; 4];
+        for line in &lines {
+            held[line.group.index()] += 1;
+        }
+        let has_not_deleted = held[Group::NotDeleted.index()] > 0;
+        let has_not_started = held[Group::NotStarted.index()] > 0;
         let (heading, alarm) = heading(
             stopped,
             &counts,
@@ -182,6 +189,7 @@ impl Report {
             notes,
             lines,
             counts,
+            held,
             stopped,
         }
     }
@@ -191,10 +199,14 @@ impl Report {
         self.counts[group.index()]
     }
 
+    pub fn has(&self, group: Group) -> bool {
+        self.held[group.index()] > 0
+    }
+
     pub fn tabs(&self) -> Vec<(Group, String)> {
         let mut out = Vec::new();
         for group in GROUPS {
-            if self.lines.iter().any(|line| line.group == group) {
+            if self.has(group) {
                 let count = self.counts[group.index()];
                 let label = if count == 0 {
                     group.label().to_owned()
@@ -208,17 +220,16 @@ impl Report {
     }
 
     pub fn first_tab(&self) -> Option<Group> {
-        let has = |group: Group| self.lines.iter().any(|line| line.group == group);
-        if self.stopped && has(Group::NotStarted) {
+        if self.stopped && self.has(Group::NotStarted) {
             return Some(Group::NotStarted);
         }
-        if has(Group::NotDeleted) {
+        if self.has(Group::NotDeleted) {
             return Some(Group::NotDeleted);
         }
-        if has(Group::Overwritten) {
+        if self.has(Group::Overwritten) {
             return Some(Group::Overwritten);
         }
-        GROUPS.into_iter().find(|&group| has(group))
+        GROUPS.into_iter().find(|&group| self.has(group))
     }
 }
 
@@ -487,4 +498,4 @@ fn build_notes(finished: &Finished) -> Vec<SharedString> {
 }
 
 #[cfg(test)]
-mod tests;
+pub(super) mod tests;

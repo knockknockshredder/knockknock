@@ -295,7 +295,6 @@ impl Shredder {
         let consents = Consents {
             free_space_cleanup: confirm.cleanup && shown.review.free_space_cleanup_offered(),
         };
-        let total = shown.review.counts();
         let pin = match &confirm.pin {
             None => None,
             Some(field) => {
@@ -331,7 +330,7 @@ impl Shredder {
         }
         self.hovered = None;
         self.hovered_panel = None;
-        self.deletion = Some(Deletion::new(stopper, total, progress));
+        self.deletion = Some(Deletion::new(stopper, progress));
         self.watch_run(received, returned, window, cx);
         cx.notify();
     }

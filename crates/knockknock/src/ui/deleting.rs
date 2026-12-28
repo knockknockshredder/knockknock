@@ -7,7 +7,6 @@ use gpui_kit::{div, prelude::*, px, Context, Entity, IntoElement, SharedString, 
 
 use super::app::Shredder;
 use super::modal::Modal;
-use super::model::Scans;
 use super::pin_entry::{PinEntry, Submitted};
 use super::progress::{Counts as FileCounts, DoneState, RunProgress};
 use super::report::Report;
@@ -15,7 +14,6 @@ use super::stop_dialog::StopDialog;
 use super::theme;
 use super::work::POLL;
 use crate::core::pin::{CheckError, Pin};
-use crate::core::review::Counts;
 use crate::core::run::{End, Finished, RootStatus, RunEvent, Runner, StartError, Step, Stopped};
 
 pub struct Deletion {
@@ -34,11 +32,10 @@ pub struct Deletion {
     pub tab: Option<super::report::Group>,
     /// Indexes of `report.lines` shown for the selected tab and query.
     pub report_rows: Vec<usize>,
-    pub report_query: String,
 }
 
 impl Deletion {
-    pub fn new(runner: Runner, _total: Counts, progress: RunProgress) -> Self {
+    pub fn new(runner: Runner, progress: RunProgress) -> Self {
         Self {
             runner,
             started: false,
@@ -49,7 +46,6 @@ impl Deletion {
             report: None,
             tab: None,
             report_rows: Vec::new(),
-            report_query: String::new(),
         }
     }
 
@@ -178,7 +174,7 @@ impl Shredder {
         .detach();
     }
 
-    /// alse once there is nothing more to wait for.
+    /// `false` once there is nothing more to wait for.
     fn take_run_events(
         &mut self,
         events: &Receiver<RunEvent>,
@@ -238,26 +234,12 @@ impl Shredder {
             // The core returned without an end, or its thread broke off.
             Some(_) => {
                 if self.deleting() {
-                    let report = Report::broke_off();
-                    let log_line = report.log_line.clone();
-                    let query = self.filter.query.clone();
-                    if let Some(deletion) = &mut self.deletion {
-                        deletion.report = Some(report);
-                        deletion.tab = deletion.report.as_ref().and_then(|r| r.first_tab());
-                        deletion.report_query = query;
-                        super::report::view::refresh_rows(deletion);
-                    }
-                    if self.log.last_text(self.path_display) != log_line {
-                        self.log.say(&log_line);
-                    }
                     // The confirmation is still open when it broke off before
                     // the start was told.
                     if matches!(self.modal, Some(Modal::Stop(_) | Modal::Confirm(_))) {
                         self.close_modal(window, cx);
                     }
-                    // Keep selection stable until the report is closed.
-                    self.scans = Scans::default();
-                    cx.notify();
+                    self.show_report(Report::broke_off(), window, cx);
                 }
                 false
             }
@@ -272,18 +254,7 @@ impl Shredder {
                     && t.files.may_be_recoverable == 0
                     && t.files.not_started == 0
             });
-        let report = Report::new(&finished);
-        let log_line = report.log_line.clone();
-        let query = self.filter.query.clone();
-        if let Some(deletion) = &mut self.deletion {
-            deletion.report = Some(report);
-            deletion.tab = deletion.report.as_ref().and_then(|r| r.first_tab());
-            deletion.report_query = query;
-            super::report::view::refresh_rows(deletion);
-        }
-        if self.log.last_text(self.path_display) != log_line {
-            self.log.say(&log_line);
-        }
+        self.show_report(Report::new(&finished), window, cx);
         if matches!(self.modal, Some(Modal::Stop(_))) {
             self.close_modal(window, cx);
         }
@@ -295,8 +266,6 @@ impl Shredder {
         if auto_clear && clean {
             self.log.clear();
         }
-        // Keep selection stable until the report is closed.
-        self.scans = Scans::default();
         cx.notify();
     }
 
