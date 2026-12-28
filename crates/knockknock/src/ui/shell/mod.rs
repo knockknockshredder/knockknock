@@ -3,4 +3,5 @@
 
 pub(crate) mod closing;
 pub(crate) mod copy;
+pub(crate) mod notify;
 pub(crate) mod tray;

@@ -82,7 +82,8 @@ pub fn run() {
                 let view = cx.new(|cx| ui::app::Shredder::new(start, window, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
-                    weak.update(cx, ui::shell::closing::may_close).unwrap_or(true)
+                    weak.update(cx, ui::shell::closing::may_close)
+                        .unwrap_or(true)
                 });
                 view
             });

@@ -2,3 +2,138 @@
 // the deletion logic and out of platform code.
 
 pub const STOP_DELETION_FIRST: &str = "Stop the deletion first";
+
+pub const NOTIFY_FINISHED: &str = "Deletion finished";
+pub const NOTIFY_STOPPED: &str = "Deletion stopped";
+pub const NOTIFY_PROBLEMS: &str = "Deletion finished with problems";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct EndCounts {
+    pub overwritten: u64,
+    pub not_deleted: u64,
+    pub not_started: u64,
+    pub may_be_recoverable: u64,
+    pub unknown: u64,
+    pub stopped: bool,
+}
+
+impl EndCounts {
+    pub fn has_problems(self) -> bool {
+        self.not_deleted > 0
+            || self.not_started > 0
+            || self.may_be_recoverable > 0
+            || self.unknown > 0
+    }
+}
+
+pub fn notification_title(counts: EndCounts) -> &'static str {
+    if counts.stopped {
+        NOTIFY_STOPPED
+    } else if counts.has_problems() {
+        NOTIFY_PROBLEMS
+    } else {
+        NOTIFY_FINISHED
+    }
+}
+
+/// Body: counts only, never a path or file name (notifications stay in the
+/// system's history).
+pub fn notification_body(counts: EndCounts) -> String {
+    let mut parts = Vec::new();
+    if counts.overwritten > 0 {
+        parts.push(files(counts.overwritten, "overwritten"));
+    }
+    if counts.may_be_recoverable > 0 {
+        parts.push(files(counts.may_be_recoverable, "may be recoverable"));
+    }
+    if counts.not_deleted > 0 {
+        parts.push(files(counts.not_deleted, "not deleted"));
+    }
+    if counts.not_started > 0 {
+        parts.push(files(counts.not_started, "not started"));
+    }
+    if counts.unknown > 0 {
+        parts.push(files(counts.unknown, "unknown"));
+    }
+    if parts.is_empty() {
+        "No files were processed".into()
+    } else {
+        parts.join(", ")
+    }
+}
+
+fn files(n: u64, what: &str) -> String {
+    format!("{} {what}", super::super::format::files(n))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn counts() -> EndCounts {
+        EndCounts {
+            overwritten: 0,
+            not_deleted: 0,
+            not_started: 0,
+            may_be_recoverable: 0,
+            unknown: 0,
+            stopped: false,
+        }
+    }
+
+    #[test]
+    fn finished_without_problems() {
+        let c = EndCounts {
+            overwritten: 12_656,
+            ..counts()
+        };
+        assert_eq!(notification_title(c), "Deletion finished");
+        assert_eq!(notification_body(c), "12,656 files overwritten");
+    }
+
+    #[test]
+    fn stopped_is_said() {
+        let c = EndCounts {
+            overwritten: 1,
+            stopped: true,
+            ..counts()
+        };
+        assert_eq!(notification_title(c), "Deletion stopped");
+    }
+
+    #[test]
+    fn problems_are_said() {
+        let c = EndCounts {
+            overwritten: 12_656,
+            not_deleted: 3,
+            ..counts()
+        };
+        assert_eq!(notification_title(c), "Deletion finished with problems");
+        assert_eq!(
+            notification_body(c),
+            "12,656 files overwritten, 3 files not deleted"
+        );
+    }
+
+    #[test]
+    fn every_problem_kind_is_counted() {
+        let c = EndCounts {
+            overwritten: 1,
+            may_be_recoverable: 2,
+            not_deleted: 3,
+            not_started: 4,
+            unknown: 5,
+            stopped: false,
+        };
+        assert_eq!(
+            notification_body(c),
+            "1 file overwritten, 2 files may be recoverable, 3 files not deleted, 4 files not started, 5 files unknown"
+        );
+        assert!(c.has_problems());
+    }
+
+    #[test]
+    fn empty_run_is_plain() {
+        assert_eq!(notification_body(counts()), "No files were processed");
+    }
+}

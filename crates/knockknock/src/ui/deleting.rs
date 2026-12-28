@@ -282,6 +282,7 @@ impl Shredder {
         if auto_clear && clean {
             self.log.clear();
         }
+        super::shell::notify::notify_end_if_background(&finished, window, cx);
         cx.notify();
     }
 

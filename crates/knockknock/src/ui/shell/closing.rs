@@ -18,9 +18,9 @@ mod tests {
     use super::super::super::edit::tests::{
         empty_computer, file, open, path_item, preset, running_deletion, session,
     };
-    use crate::core::vault::PathKind;
     use super::copy;
     use super::may_close;
+    use crate::core::vault::PathKind;
     use gpui_kit::TestAppContext;
     use tempfile::tempdir;
 
