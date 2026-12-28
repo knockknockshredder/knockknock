@@ -617,3 +617,4 @@ async fn hidden_names_apply_to_the_log_and_not_to_the_window(cx: &mut TestAppCon
         assert!(view.log.last_text(PathDisplay::Full).contains("gone.txt"));
     });
 }
+

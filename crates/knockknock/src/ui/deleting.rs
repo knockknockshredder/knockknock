@@ -267,6 +267,9 @@ impl Shredder {
                     && t.files.not_started == 0
             });
         let retry = finished.retry.clone();
+        if matches!(finished.list, crate::core::run::ListUpdate::NotSaved(_)) {
+            self.save_failed = true;
+        }
         self.show_report(Report::new(&finished), window, cx);
         if let Some(deletion) = &mut self.deletion {
             deletion.retry = retry;
