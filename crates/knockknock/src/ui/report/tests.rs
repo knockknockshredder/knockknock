@@ -1,0 +1,394 @@
+use super::*;
+use crate::core::review::{LeftOut, LeftOutReason};
+use crate::core::run::{
+    Cleanup, CleanupStatus, CleanupStepDto, End, FileFailureDto, ListUpdate, ReasonCountDto,
+    RecoverableReason, RootResultDto, RootStatus, TargetKind, TrashEntry, TrashLeft, UnknownItem,
+    WriteCheckOutcome,
+};
+use crate::core::scan::{EntryName, FailureReason};
+use crate::core::vault::{Item, PathKind};
+
+fn item_result() -> RootResultDto {
+    RootResultDto {
+        target_id: "t1".into(),
+        requested_path: "C:/Users/x/Downloads/file.txt".into(),
+        kind: TargetKind::File,
+        status: RootStatus::Overwritten,
+        root_removed: true,
+        files_overwritten: 1,
+        files_may_be_recoverable: 0,
+        files_failed: 0,
+        files_not_started: 0,
+        directories_removed: 0,
+        links_removed: 0,
+        bytes_overwritten: 100,
+        write_check: WriteCheckOutcome::NotRun,
+        recoverable_reasons: Vec::new(),
+        failures: Vec::new(),
+        on_ssd: false,
+    }
+}
+
+fn folder_result() -> RootResultDto {
+    RootResultDto {
+        target_id: "t2".into(),
+        requested_path: "C:/Users/x/Downloads/folder".into(),
+        kind: TargetKind::Directory,
+        status: RootStatus::Overwritten,
+        root_removed: true,
+        files_overwritten: 10,
+        files_may_be_recoverable: 0,
+        files_failed: 0,
+        files_not_started: 0,
+        directories_removed: 2,
+        links_removed: 0,
+        bytes_overwritten: 1000,
+        write_check: WriteCheckOutcome::NotRun,
+        recoverable_reasons: Vec::new(),
+        failures: Vec::new(),
+        on_ssd: false,
+    }
+}
+
+fn finished(end: End) -> Finished {
+    Finished {
+        end,
+        stopped: false,
+        left_out: Vec::new(),
+        trash: Vec::new(),
+        cleanup: Cleanup::NotRequested,
+        list: ListUpdate::Unchanged,
+        totals: None,
+        retry: None,
+    }
+}
+
+fn reported(items: Vec<RootResultDto>) -> Finished {
+    finished(End::Reported {
+        run_ids: vec!["run".into()],
+        items,
+    })
+}
+
+#[test]
+fn all_overwritten() {
+    let mut a = item_result();
+    a.files_overwritten = 1;
+    let mut b = folder_result();
+    b.files_overwritten = 49;
+    let report = Report::new(&reported(vec![a, b]));
+    assert_eq!(report.heading, "Deleted");
+    assert!(!report.alarm);
+    assert_eq!(
+        report.sub,
+        "50 files overwritten. Old file names can stay in disk records."
+    );
+    assert_eq!(report.log_line, "Finished: 50 files overwritten");
+    assert_eq!(report.files(Group::Overwritten), 50);
+    assert_eq!(report.files(Group::NotDeleted), 0);
+    assert_eq!(
+        report.tabs(),
+        vec![(Group::Overwritten, "Overwritten 50".into())]
+    );
+    assert_eq!(report.first_tab(), Some(Group::Overwritten));
+    assert!(report.lines.iter().all(|l| l.group == Group::Overwritten));
+}
+
+#[test]
+fn one_locked_file_in_a_folder() {
+    let mut r = folder_result();
+    r.status = RootStatus::Failed;
+    r.root_removed = false;
+    r.files_overwritten = 9;
+    r.files_failed = 1;
+    r.failures.push(FileFailureDto {
+        path: "C:/Users/x/Downloads/folder/locked.txt".into(),
+        reason: FailureReason::InUse,
+        content_overwritten: false,
+        detail: String::new(),
+    });
+    let report = Report::new(&reported(vec![r]));
+    assert_eq!(report.heading, "1 file is still here");
+    assert!(report.alarm);
+    let not_deleted: Vec<_> = report
+        .lines
+        .iter()
+        .filter(|l| l.group == Group::NotDeleted)
+        .collect();
+    assert_eq!(not_deleted.len(), 1);
+    assert_eq!(not_deleted[0].name.as_ref(), "locked.txt");
+    assert_eq!(
+        not_deleted[0].folder.as_ref(),
+        "C:/Users/x/Downloads/folder"
+    );
+    assert_eq!(not_deleted[0].note.as_ref(), "In use");
+    assert!(report.lines.iter().any(|l| l.group == Group::Overwritten));
+}
+
+#[test]
+fn folder_could_not_be_removed_but_no_file_failed() {
+    let mut r = folder_result();
+    r.status = RootStatus::Failed;
+    r.root_removed = false;
+    r.files_overwritten = 10;
+    r.files_failed = 0;
+    r.failures.clear();
+    let report = Report::new(&reported(vec![r]));
+    assert_eq!(report.heading, "Not everything was deleted");
+    assert!(report.alarm);
+    let not_deleted: Vec<_> = report
+        .lines
+        .iter()
+        .filter(|l| l.group == Group::NotDeleted)
+        .collect();
+    assert_eq!(not_deleted.len(), 1);
+    assert_eq!(not_deleted[0].note.as_ref(), "Not deleted");
+    assert_eq!(not_deleted[0].name.as_ref(), "folder");
+}
+
+#[test]
+fn stopped_in_the_middle_of_a_folder() {
+    let mut r = folder_result();
+    r.status = RootStatus::NotStarted;
+    r.root_removed = false;
+    r.files_overwritten = 49;
+    r.files_not_started = 71;
+    let mut f = reported(vec![r]);
+    f.stopped = true;
+    let report = Report::new(&f);
+    assert_eq!(report.heading, "Stopped");
+    assert!(report.alarm);
+    assert_eq!(report.first_tab(), Some(Group::NotStarted));
+    let not_started: Vec<_> = report
+        .lines
+        .iter()
+        .filter(|l| l.group == Group::NotStarted)
+        .collect();
+    assert_eq!(not_started.len(), 1);
+    assert_eq!(
+        not_started[0].note.as_ref(),
+        "Partly deleted, 71 files not started"
+    );
+    assert!(report.sub.contains("49 files overwritten"));
+    assert!(report.sub.contains("71 not started"));
+    assert!(report.log_line.starts_with("Stopped: "));
+}
+
+#[test]
+fn only_may_be_recoverable() {
+    let mut r = item_result();
+    r.status = RootStatus::MayBeRecoverable;
+    r.files_overwritten = 0;
+    r.files_may_be_recoverable = 1;
+    r.recoverable_reasons.push(ReasonCountDto {
+        reason: RecoverableReason::FilesystemUnknown,
+        count: 1,
+    });
+    let report = Report::new(&reported(vec![r]));
+    assert_eq!(report.heading, "Deleted");
+    assert!(!report.alarm);
+    let rec: Vec<_> = report
+        .lines
+        .iter()
+        .filter(|l| l.group == Group::MayBeRecoverable)
+        .collect();
+    assert_eq!(rec.len(), 1);
+    assert_eq!(rec[0].note.as_ref(), "Unknown file system");
+}
+
+#[test]
+fn broke_with_unknown_items() {
+    let unknown = vec![
+        UnknownItem {
+            target_id: "t1".into(),
+            path: "C:/tmp/a.txt".into(),
+        },
+        UnknownItem {
+            target_id: "t2".into(),
+            path: "C:/tmp/b.txt".into(),
+        },
+    ];
+    let f = finished(End::Broke {
+        run_ids: vec!["run".into()],
+        items: vec![],
+        unknown,
+    });
+    let report = Report::new(&f);
+    assert_eq!(report.heading, "Not everything was deleted");
+    assert!(report.alarm);
+    let not_deleted: Vec<_> = report
+        .lines
+        .iter()
+        .filter(|l| l.group == Group::NotDeleted)
+        .collect();
+    assert_eq!(not_deleted.len(), 2);
+    assert!(not_deleted
+        .iter()
+        .all(|l| l.note.as_ref() == "Unknown: may be partly overwritten"));
+    assert_eq!(not_deleted[0].name.as_ref(), "a.txt");
+}
+
+#[test]
+fn trash_entries() {
+    let mut f = reported(vec![]);
+    let mut r = item_result();
+    r.requested_path = String::new();
+    r.files_overwritten = 1;
+    f.trash.push(TrashEntry {
+        name: Some(EntryName::Original(std::ffi::OsString::from("photo.jpg"))),
+        left: TrashLeft::Content,
+        result: r,
+    });
+    let report = Report::new(&f);
+    let lines: Vec<_> = report
+        .lines
+        .iter()
+        .filter(|l| l.group == Group::Overwritten)
+        .collect();
+    assert_eq!(lines.len(), 1);
+    assert_eq!(lines[0].name.as_ref(), "photo.jpg");
+    assert_eq!(lines[0].folder.as_ref(), crate::ui::model::trash_name());
+}
+
+#[test]
+fn empty_folder() {
+    let mut r = folder_result();
+    r.files_overwritten = 0;
+    r.status = RootStatus::Overwritten;
+    r.root_removed = true;
+    r.directories_removed = 1;
+    let report = Report::new(&reported(vec![r]));
+    let over: Vec<_> = report
+        .lines
+        .iter()
+        .filter(|l| l.group == Group::Overwritten)
+        .collect();
+    assert_eq!(over.len(), 1);
+    assert_eq!(over[0].note.as_ref(), "Removed");
+}
+
+#[test]
+fn singular_and_plural() {
+    let mut one = item_result();
+    one.files_failed = 1;
+    one.files_overwritten = 0;
+    one.status = RootStatus::Failed;
+    one.failures.push(FileFailureDto {
+        path: "C:/tmp/one.txt".into(),
+        reason: FailureReason::PermissionDenied,
+        content_overwritten: true,
+        detail: String::new(),
+    });
+    let report = Report::new(&reported(vec![one]));
+    assert_eq!(report.heading, "1 file is still here");
+    let line = report
+        .lines
+        .iter()
+        .find(|l| l.group == Group::NotDeleted)
+        .unwrap();
+    assert_eq!(line.note.as_ref(), "No permission, content already changed");
+
+    let mut many = folder_result();
+    many.files_may_be_recoverable = 12;
+    many.status = RootStatus::MayBeRecoverable;
+    many.files_overwritten = 0;
+    many.root_removed = false;
+    many.recoverable_reasons.push(ReasonCountDto {
+        reason: RecoverableReason::Sparse,
+        count: 12,
+    });
+    let report = Report::new(&reported(vec![many]));
+    let line = report
+        .lines
+        .iter()
+        .find(|l| l.group == Group::MayBeRecoverable)
+        .unwrap();
+    assert_eq!(line.note.as_ref(), "Sparse, 12 files");
+}
+
+#[test]
+fn nothing_lost_failures_match_not_deleted_lines() {
+    let mut r = folder_result();
+    r.status = RootStatus::Failed;
+    r.files_failed = 2;
+    r.files_overwritten = 0;
+    r.failures.push(FileFailureDto {
+        path: "C:/tmp/a.txt".into(),
+        reason: FailureReason::Io,
+        content_overwritten: false,
+        detail: String::new(),
+    });
+    r.failures.push(FileFailureDto {
+        path: "C:/tmp/b.txt".into(),
+        reason: FailureReason::Io,
+        content_overwritten: false,
+        detail: String::new(),
+    });
+    let failure_count = r.failures.len();
+    let report = Report::new(&reported(vec![r]));
+    let not_deleted = report
+        .lines
+        .iter()
+        .filter(|l| l.group == Group::NotDeleted)
+        .count();
+    assert_eq!(not_deleted, failure_count);
+}
+
+#[test]
+fn hundred_thousand_failures_fast() {
+    let mut r = folder_result();
+    r.status = RootStatus::Failed;
+    r.files_failed = 100_000;
+    r.files_overwritten = 0;
+    r.root_removed = false;
+    r.failures = (0..100_000)
+        .map(|i| FileFailureDto {
+            path: format!("C:/tmp/folder/file{i}.txt"),
+            reason: FailureReason::Io,
+            content_overwritten: false,
+            detail: String::new(),
+        })
+        .collect();
+    let f = reported(vec![r]);
+    let started = std::time::Instant::now();
+    let report = Report::new(&f);
+    let took = started.elapsed();
+    assert!(took.as_secs() < 2, "too slow: {took:?}");
+    assert_eq!(
+        report
+            .lines
+            .iter()
+            .filter(|l| l.group == Group::NotDeleted)
+            .count(),
+        100_000
+    );
+}
+
+#[test]
+fn notes_include_left_out_cleanup_and_unsaved_list() {
+    let mut f = reported(vec![item_result()]);
+    f.left_out.push(LeftOut {
+        item: Item::Path {
+            path: "C:/tmp/gone.txt".into(),
+            kind: PathKind::File,
+        },
+        reason: LeftOutReason::Removed,
+    });
+    f.cleanup = Cleanup::Steps(vec![CleanupStepDto {
+        volume: "C".into(),
+        status: CleanupStatus::Failed,
+        detail: String::new(),
+    }]);
+    f.list = ListUpdate::Broke;
+    let report = Report::new(&f);
+    assert_eq!(report.notes.len(), 3);
+    assert_eq!(
+        report.notes[0].as_ref(),
+        "Kept: C:/tmp/gone.txt (no longer in the presets)"
+    );
+    assert_eq!(report.notes[1].as_ref(), "Free space on C: failed");
+    assert_eq!(
+        report.notes[2].as_ref(),
+        "The saved list was not updated. Deleted items may still be listed"
+    );
+}
