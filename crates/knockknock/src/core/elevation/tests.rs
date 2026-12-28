@@ -407,3 +407,28 @@ fn offered_only_where_the_elevated_copy_is_the_same_user() {
         );
     }
 }
+
+/// What the administrator prompt starts must be the program that asked for it.
+#[cfg(windows)]
+#[test]
+fn a_held_program_can_be_started_but_not_replaced() {
+    use std::process::{Command, Stdio};
+    let temp = temp_dir();
+    let folder = temp.path().join("app");
+    let program = folder.join("app.exe");
+    let moved = folder.join("moved.exe");
+    std::fs::create_dir(&folder).unwrap();
+    let system = std::path::PathBuf::from(std::env::var_os("SystemRoot").unwrap());
+    std::fs::copy(system.join(r"System32\whoami.exe"), &program).unwrap();
+
+    let held = super::windows::hold(&program).unwrap();
+    assert!(std::fs::rename(&program, &moved).is_err());
+    assert!(std::fs::rename(&folder, temp.path().join("other")).is_err());
+    assert!(std::fs::write(&program, "other").is_err());
+    assert!(std::fs::remove_file(&program).is_err());
+    let started = Command::new(&program).stdout(Stdio::null()).status();
+    assert!(started.unwrap().success());
+
+    drop(held);
+    std::fs::rename(&program, &moved).unwrap();
+}

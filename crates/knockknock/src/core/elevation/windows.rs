@@ -1,8 +1,12 @@
 //! The administrator prompt of Windows.
 
 use std::ffi::OsStr;
+use std::fs::File;
+use std::io;
 use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::fs::OpenOptionsExt as _;
 use std::path::Path;
+use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{
     CloseHandle, GetLastError, ERROR_CANCELLED, ERROR_FILE_NOT_FOUND, ERROR_SUCCESS, HANDLE,
@@ -11,6 +15,7 @@ use windows_sys::Win32::Security::{
     GetTokenInformation, TokenElevation, TokenElevationType, TokenElevationTypeLimited,
     TOKEN_ELEVATION, TOKEN_ELEVATION_TYPE, TOKEN_INFORMATION_CLASS, TOKEN_QUERY,
 };
+use windows_sys::Win32::Storage::FileSystem::FILE_SHARE_READ;
 use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
@@ -25,6 +30,23 @@ use super::{RestartError, System, Unavailable};
 
 pub(super) struct Windows;
 
+static PROGRAM: OnceLock<io::Result<File>> = OnceLock::new();
+
+/// Keeps the file of this program open until the process ends. Windows lets any
+/// program of the user rename a running one, and the administrator prompt would
+/// then start whatever took its place. While this is open nothing can write,
+/// rename or remove it, nor rename a folder above it.
+pub(crate) fn hold_program() {
+    PROGRAM.get_or_init(|| hold(&std::env::current_exe()?));
+}
+
+pub(super) fn hold(program: &Path) -> io::Result<File> {
+    File::options()
+        .read(true)
+        .share_mode(FILE_SHARE_READ)
+        .open(program)
+}
+
 impl System for Windows {
     fn may_restart(&self) -> Result<(), Unavailable> {
         may_restart(
@@ -37,6 +59,11 @@ impl System for Windows {
     /// The program is passed as its own string, never as part of a command
     /// line, so no character in its path needs quoting.
     fn run_as_admin(&self, program: &Path, argument: &str) -> Result<(), RestartError> {
+        if !matches!(PROGRAM.get(), Some(Ok(_))) {
+            return Err(RestartError::Failed(
+                "the program file is not protected against replacement".to_owned(),
+            ));
+        }
         let verb = wide("runas".as_ref());
         let file = wide(program.as_os_str());
         let parameters = wide(argument.as_ref());

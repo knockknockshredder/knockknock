@@ -47,6 +47,8 @@ fn driver_start() -> (Result<Session, Failure>, Option<ui::self_check::Request>)
 
 pub fn run() {
     start_error::watch();
+    #[cfg(windows)]
+    core::elevation::hold_program();
     // The data folder comes before the window: a second copy gets none, and with
     // it nothing it could save or delete with.
     #[cfg(feature = "driver")]
