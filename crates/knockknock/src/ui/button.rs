@@ -116,6 +116,7 @@ impl RenderOnce for ShimmerButton {
     fn render(self, window: &mut Window, cx: &mut App) -> impl IntoElement {
         let focus = focus_of("main-button-focus", window, cx);
         let light = self.light;
+        let strength = if self.disabled { 0.45 } else { 1. };
         // One color per character: GPUI text has no gradient fill.
         let count = self.label.chars().count().max(1) as f32;
         let colors: Vec<_> = self
@@ -132,7 +133,11 @@ impl RenderOnce for ShimmerButton {
             })
             .collect();
         let glow = |color: gpui_kit::Rgba, x: f32| BoxShadow {
-            color: color.into(),
+            color: gpui_kit::Rgba {
+                a: color.a * strength,
+                ..color
+            }
+            .into(),
             offset: point(px(x), px(10.)),
             blur_radius: px(34.),
             spread_radius: px(-14.),
@@ -177,7 +182,7 @@ impl RenderOnce for ShimmerButton {
                 canvas(
                     |_, _, _| (),
                     move |bounds, _, window, _| {
-                        shimmer::paint_rim(window, bounds, 10., 2., light);
+                        shimmer::paint_rim(window, bounds, 10., 2., light, strength);
                     },
                 )
                 .absolute()
@@ -191,14 +196,11 @@ impl RenderOnce for ShimmerButton {
                     .min_w_0()
                     .px(px(16.))
                     .truncate()
+                    .opacity(strength)
                     .child(StyledText::new(self.label).with_highlights(colors)),
             )
-            .map(|this| {
-                if self.disabled {
-                    this.opacity(0.45)
-                } else {
-                    this.track_focus(&focus).on_click(self.on_click)
-                }
+            .when(!self.disabled, |this| {
+                this.track_focus(&focus).on_click(self.on_click)
             })
             .a11y_disabled(self.disabled)
     }

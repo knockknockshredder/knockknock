@@ -106,7 +106,7 @@ fn paint(window: &mut Window, bounds: Bounds<Pixels>, checked: bool, light: Ligh
         )
         .corner_radii(px(4.)),
     );
-    shimmer::paint_rim(window, bounds, 4., 1.5, light);
+    shimmer::paint_rim(window, bounds, 4., 1.5, light, 1.);
     paint_mark(window, Bounds::new(bounds.origin, size(px(20.), px(20.))));
 }
 

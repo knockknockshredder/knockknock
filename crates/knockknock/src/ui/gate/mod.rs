@@ -411,7 +411,7 @@ impl Shredder {
 
     fn render_first_start(&self, cx: &mut Context<Self>) -> AnyElement {
         self.column(
-            "Set a PIN to open the app. 6 to 32 digits. \
+            "Set a PIN of 6 to 32 digits. \
              If you forget it, your presets are lost. Your files stay.",
         )
         .children(self.start.pin.clone())

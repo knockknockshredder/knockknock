@@ -144,13 +144,15 @@ fn outline(bounds: Bounds<Pixels>, radius: f32) -> Vec<(f32, f32)> {
 }
 
 /// Paints the shimmering border of `bounds`, built from short colored pieces
-/// because GPUI gradients have only two stops and no conic form.
+/// because GPUI gradients have only two stops and no conic form. A `strength`
+/// below 1 darkens it: with opacity the overlaps of the pieces show as dots.
 pub fn paint_rim(
     window: &mut Window,
     bounds: Bounds<Pixels>,
     radius: f32,
     width: f32,
     light: Light,
+    strength: f32,
 ) {
     // The stroke is centered on its path, so pull the path in by half a width.
     let inner = bounds.dilate(px(-width / 2.));
@@ -174,7 +176,11 @@ pub fn paint_rim(
         path.line_to(point(px(b.0 + ux), px(b.1 + uy)));
         if let Ok(path) = path.build() {
             // Whole periods around the outline, so there is no seam.
-            let color = split_color(along - offset, SPLIT, RIM_GAIN, 0.);
+            let color = mix(
+                theme::BLACK,
+                split_color(along - offset, SPLIT, RIM_GAIN, 0.),
+                strength,
+            );
             window.paint_path(path, color);
         }
     }
