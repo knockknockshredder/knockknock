@@ -20,7 +20,7 @@ use windows::Win32::System::Com::{
 use windows::Win32::UI::Input::KeyboardAndMouse::GetActiveWindow;
 use windows::Win32::UI::Shell::{
     FileOpenDialog, IFileOpenDialog, FILEOPENDIALOGOPTIONS, FOS_ALLOWMULTISELECT,
-    FOS_DONTADDTORECENT, SIGDN_FILESYSPATH,
+    FOS_DONTADDTORECENT, FOS_FORCEFILESYSTEM, SIGDN_FILESYSPATH,
 };
 
 fn options(folders: bool) -> FILEOPENDIALOGOPTIONS {
@@ -29,7 +29,7 @@ fn options(folders: bool) -> FILEOPENDIALOGOPTIONS {
     } else {
         file_picker_options()
     };
-    FILEOPENDIALOGOPTIONS(asked | FOS_DONTADDTORECENT.0)
+    FILEOPENDIALOGOPTIONS(asked | FOS_DONTADDTORECENT.0 | FOS_FORCEFILESYSTEM.0)
 }
 
 pub type Answer = Result<Option<Vec<PathBuf>>, String>;
@@ -149,6 +149,7 @@ mod tests {
             assert_ne!(set & FOS_NODEREFERENCELINKS.0, 0);
             assert_ne!(set & FOS_DONTADDTORECENT.0, 0);
             assert_ne!(set & FOS_ALLOWMULTISELECT.0, 0);
+            assert_ne!(set & FOS_FORCEFILESYSTEM.0, 0);
             assert_eq!(set & FOS_PICKFOLDERS.0 != 0, folders);
         }
     }

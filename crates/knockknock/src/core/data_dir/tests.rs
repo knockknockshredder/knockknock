@@ -19,7 +19,13 @@ fn a_second_copy_is_refused_until_the_first_closes() {
     assert!(matches!(second.lock(), Err(LockError::InUse)));
 
     drop(first);
-    second.lock_within(RESTART_WAIT).unwrap();
+    // Only on Unix can a child process of another test still hold the lock.
+    let wait = if cfg!(unix) {
+        RESTART_WAIT
+    } else {
+        Duration::ZERO
+    };
+    second.lock_within(wait).unwrap();
 }
 
 #[test]
