@@ -75,17 +75,17 @@ pub fn reason_text(reason: FailureReason) -> &'static str {
         FailureReason::ProtectedMountRoot => "A whole drive",
         FailureReason::ProtectedHome => "Your home folder",
         FailureReason::AppFolder => "KnockKnock's own folder",
-        FailureReason::OtherMount => "Holds another drive",
+        FailureReason::OtherMount => "Inside another mounted drive",
         FailureReason::SpecialFile => "Special file",
-        FailureReason::TooDeep => "Too deep",
-        FailureReason::Changed => "Changed",
+        FailureReason::TooDeep => "Nested too deeply",
+        FailureReason::Changed => "Changed during deletion",
         FailureReason::KindMismatch => "Not what was added",
         FailureReason::DuplicateTarget => "Listed twice",
         FailureReason::InvalidPath => "Not a usable path",
         FailureReason::UnsupportedMethod => "Method not supported",
         FailureReason::BrowserNotClosed => "Browser not closed",
         FailureReason::FolderNotEmpty => "Folder not empty",
-        FailureReason::Io => "Can't be read",
+        FailureReason::Io => "Read or write error",
     }
 }
 

@@ -6,7 +6,7 @@ use crate::core::run::{
     WriteCheckOutcome,
 };
 use crate::core::scan::{EntryName, FailureReason};
-use crate::core::vault::{Item, PathKind};
+use crate::core::vault::{Item, PathKind, SaveOutcome};
 
 pub(in crate::ui) fn item_result() -> RootResultDto {
     RootResultDto {
@@ -81,7 +81,7 @@ fn all_overwritten() {
     assert!(!report.alarm);
     assert_eq!(
         report.sub,
-        "50 files overwritten. Old file names can stay in disk records."
+        "50 files overwritten. Write check not run. Old file names can stay in disk records."
     );
     assert_eq!(report.log_line, "Finished: 50 files overwritten");
     assert_eq!(report.files(Group::Overwritten), 50);
@@ -465,6 +465,106 @@ fn notes_include_left_out_cleanup_and_unsaved_list() {
         report.notes[2].as_ref(),
         "The saved list was not updated. Deleted items may still be listed"
     );
+
+    f.list = ListUpdate::Saved(SaveOutcome::Saved { old_erased: false });
+    assert_eq!(Report::new(&f).notes[2].as_ref(), MAY_REMAIN);
+    f.list = ListUpdate::Saved(SaveOutcome::Saved { old_erased: true });
+    assert_eq!(Report::new(&f).notes.len(), 2);
+}
+
+/// "Cleaned" would claim more than the engine knows.
+#[test]
+fn free_space_cleanup_claims_only_what_was_confirmed() {
+    let note = |status| {
+        let mut f = reported(vec![item_result()]);
+        f.cleanup = Cleanup::Steps(vec![CleanupStepDto {
+            volume: "C".into(),
+            status,
+            detail: String::new(),
+        }]);
+        Report::new(&f).notes[0].to_string()
+    };
+    assert_eq!(note(CleanupStatus::Done), "Free space on C: trimmed");
+    assert_eq!(
+        note(CleanupStatus::NotChecked),
+        if cfg!(windows) {
+            "Free space on C: Windows does not confirm whether it worked"
+        } else {
+            "Free space on C: could not confirm whether it was trimmed"
+        }
+    );
+}
+
+#[test]
+fn the_summary_says_how_the_write_check_went() {
+    use WriteCheckOutcome::{Failed, NotRun, Passed, PassedCached};
+    let sub = |outcomes: &[WriteCheckOutcome]| {
+        let items = outcomes.iter().map(|&write_check| RootResultDto {
+            write_check,
+            ..item_result()
+        });
+        Report::new(&reported(items.collect())).sub
+    };
+    let cached = "Write check passed from the system cache, not read from the drive.";
+    for (outcomes, text) in [
+        (&[Passed, Passed][..], "Write check passed."),
+        (&[Passed, PassedCached], cached),
+        (&[NotRun, NotRun], "Write check not run."),
+        (&[PassedCached, NotRun], "Write check not run for some."),
+        (&[Passed, NotRun, Failed], "Write check failed for some."),
+    ] {
+        let sub = sub(outcomes);
+        assert!(sub.contains(text), "{sub}");
+    }
+
+    let mut failed = item_result();
+    failed.status = RootStatus::Failed;
+    failed.files_overwritten = 0;
+    failed.files_failed = 1;
+    let sub = Report::new(&reported(vec![failed])).sub;
+    assert!(
+        !sub.contains("Write check"),
+        "nothing was overwritten: {sub}"
+    );
+}
+
+#[test]
+fn older_copies_on_an_ssd_are_named_only_for_an_overwritten_file() {
+    let mut item = item_result();
+    item.on_ssd = true;
+    let sub = Report::new(&reported(vec![item.clone()])).sub;
+    assert!(
+        sub.ends_with("disk records, older copies on the SSD."),
+        "{sub}"
+    );
+    item.files_overwritten = 0;
+    item.files_may_be_recoverable = 1;
+    item.status = RootStatus::MayBeRecoverable;
+    let sub = Report::new(&reported(vec![item])).sub;
+    assert!(!sub.contains("SSD"), "{sub}");
+}
+
+#[test]
+fn every_reason_why_data_may_be_recoverable_is_named() {
+    let reasons = [
+        (RecoverableReason::Sparse, 2),
+        (RecoverableReason::Compressed, 1),
+    ];
+    let notes = |mut item: RootResultDto| {
+        item.status = RootStatus::MayBeRecoverable;
+        item.files_overwritten = 0;
+        item.files_may_be_recoverable = 2;
+        item.recoverable_reasons
+            .extend(reasons.map(|(reason, count)| ReasonCountDto { reason, count }));
+        let report = Report::new(&reported(vec![item]));
+        let notes = report.lines.iter().map(|line| line.note.to_string());
+        notes.collect::<Vec<_>>()
+    };
+    assert_eq!(
+        notes(folder_result()),
+        ["Sparse, 2 items", "Compressed, 1 item"]
+    );
+    assert_eq!(notes(item_result()), ["Sparse, compressed"]);
 }
 
 #[test]
@@ -520,4 +620,24 @@ fn failed_folder_and_trash_rows_keep_their_icons() {
         .find(|l| l.group == Group::NotDeleted)
         .unwrap();
     assert_eq!(line.icon, "icons/trash.svg");
+}
+
+#[test]
+fn a_folder_that_stayed_counts_beside_the_files_that_stayed() {
+    let mut folder = folder_result();
+    folder.status = RootStatus::Failed;
+    folder.root_removed = false;
+    folder.files_failed = 1;
+    for path in ["C:/tmp/a.txt", "C:/tmp/sealed"] {
+        folder.failures.push(FileFailureDto {
+            path: path.into(),
+            reason: FailureReason::InUse,
+            content_overwritten: false,
+            detail: String::new(),
+        });
+    }
+    let report = Report::new(&reported(vec![folder]));
+    assert_eq!(report.heading, "2 items are still here");
+    assert!(report.log_line.ends_with("2 items not deleted"));
+    assert_eq!(report.stayed(), 2);
 }

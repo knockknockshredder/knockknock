@@ -7,11 +7,12 @@ use gpui_kit::TestAppContext;
 
 use super::super::app::Page;
 use super::super::confirm::Stage;
-use super::super::edit::tests::{empty_computer, file, open, path_item, preset};
+use super::super::edit::tests::{empty_computer, file, open, path_item, preset, session};
 use super::super::session::Session;
+use crate::core::computer::{Browser, Computer, Profile, Running};
 use crate::core::pin::Pin;
 use crate::core::test_dir::temp_dir;
-use crate::core::vault::PathKind;
+use crate::core::vault::{Item, PathKind};
 use crate::core::DataDir;
 
 const PIN: &str = "135790";
@@ -85,4 +86,43 @@ async fn enter_and_space_press_a_title_bar_button_once(cx: &mut TestAppContext) 
     );
     app.act(cx, |window, cx| window.press("space", cx));
     assert!(!settings(cx));
+}
+
+#[gpui_kit::test]
+async fn the_confirmation_says_which_browsers_close_and_how_far(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let profile = dir.path().join("profile");
+    file(&profile, "places.sqlite");
+    let browser = Browser {
+        id: "firefox".to_owned(),
+        profiles: vec![Profile {
+            path: profile.clone(),
+            running: Running::Open,
+        }],
+    };
+    let computer = Computer::standing_in(dir.path(), vec![browser], Vec::new()).unwrap();
+    let session = session(dir.path(), computer);
+    let item = Item::BrowserProfile {
+        browser_id: "firefox".to_owned(),
+        profile_path: profile.to_string_lossy().into_owned(),
+    };
+    preset(&session, "Sources", vec![item]);
+    let app = open(session, cx).await;
+    app.wait(cx, |view| view.selection.files > 0);
+    app.click(cx, "main-button");
+    app.wait(cx, |view| {
+        view.confirm()
+            .is_some_and(|confirm| !matches!(confirm.stage, Stage::Checking))
+    });
+
+    app.read(cx, |view| {
+        let Stage::Ready(shown) = &view.confirm().unwrap().stage else {
+            panic!("nothing to confirm");
+        };
+        let texts: Vec<&str> = shown.lines.iter().map(|line| line.text.as_str()).collect();
+        let closing = "open browser will close completely: Mozilla Firefox (all editions)";
+        assert!(texts.contains(&closing), "{texts:?}");
+    });
+    app.click(cx, "confirm-cancel");
+    assert!(profile.join("places.sqlite").exists());
 }

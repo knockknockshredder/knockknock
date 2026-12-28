@@ -19,7 +19,7 @@ pub fn notify_end_if_background(finished: &Finished, window: &Window, cx: &mut C
     };
     let counts = EndCounts {
         overwritten: report.files(Group::Overwritten),
-        not_deleted: report.files(Group::NotDeleted),
+        not_deleted: report.stayed().saturating_sub(unknown),
         not_started: report.files(Group::NotStarted),
         may_be_recoverable: report.files(Group::MayBeRecoverable),
         unknown,

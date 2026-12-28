@@ -4,13 +4,14 @@ use gpui_kit::SharedString;
 
 use crate::core::review::LeftOutReason;
 use crate::core::run::{
-    Cleanup, CleanupStatus, End, Finished, ListUpdate, RootResultDto, RootStatus, TargetKind,
-    TrashEntry, TrashLeft,
+    Cleanup, CleanupStatus, End, Finished, ListUpdate, ReasonCountDto, RootResultDto, RootStatus,
+    TargetKind, TrashEntry, TrashLeft, WriteCheckOutcome,
 };
 use crate::core::scan::EntryName;
-use crate::core::vault::Item;
+use crate::core::vault::{Item, SaveOutcome};
 
 use super::format;
+use super::gate::submit::MAY_REMAIN;
 use super::model::{reason_text, recoverable_text, trash_name};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -185,17 +186,16 @@ impl Report {
         for line in &lines {
             held[line.group.index()] += 1;
         }
-        let has_not_deleted = held[Group::NotDeleted.index()] > 0;
         let has_not_started = held[Group::NotStarted.index()] > 0;
         let (heading, alarm) = heading(
             stopped,
             &counts,
-            has_not_deleted,
+            held[Group::NotDeleted.index()] as u64,
             has_not_started,
             saw_broke,
             lines.is_empty(),
         );
-        let sub = build_sub(&counts, stopped);
+        let sub = build_sub(&counts, stopped, items);
         let log_line = build_log_line(&counts, &held, stopped);
 
         Self {
@@ -215,6 +215,12 @@ impl Report {
         self.counts[group.index()]
     }
 
+    /// Everything not deleted: a folder that stayed is a line, but not a file.
+    pub fn stayed(&self) -> u64 {
+        let held = self.held[Group::NotDeleted.index()] as u64;
+        held.max(self.files(Group::NotDeleted))
+    }
+
     pub fn has(&self, group: Group) -> bool {
         self.held[group.index()] > 0
     }
@@ -223,11 +229,10 @@ impl Report {
         let mut out = Vec::new();
         for group in GROUPS {
             if self.has(group) {
-                let mut count = self.counts[group.index()];
-                if group == Group::NotDeleted {
-                    // A folder that stayed is a line here, but not a file.
-                    count = count.max(self.held[group.index()] as u64);
-                }
+                let count = match group {
+                    Group::NotDeleted => self.stayed(),
+                    _ => self.files(group),
+                };
                 let label = if count == 0 {
                     group.label().to_owned()
                 } else {
@@ -256,7 +261,7 @@ impl Report {
 fn heading(
     stopped: bool,
     counts: &[u64; 4],
-    has_not_deleted: bool,
+    held: u64,
     has_not_started: bool,
     saw_broke: bool,
     no_lines: bool,
@@ -265,11 +270,18 @@ fn heading(
         return ("Stopped".to_owned(), true);
     }
     let failed = counts[Group::NotDeleted.index()];
+    // A folder that stayed is no file, and what it holds may be unknown.
+    if failed > 0 && held > failed && !saw_broke {
+        return (
+            format!("{} items are still here", format::count(held)),
+            true,
+        );
+    }
     if failed > 0 {
         let word = if failed == 1 { "file is" } else { "files are" };
         return (format!("{} {word} still here", format::count(failed)), true);
     }
-    if has_not_deleted || saw_broke {
+    if held > 0 || saw_broke {
         return ("Not everything was deleted".to_owned(), true);
     }
     if has_not_started {
@@ -281,7 +293,31 @@ fn heading(
     ("Deleted".to_owned(), false)
 }
 
-fn build_sub(counts: &[u64; 4], stopped: bool) -> String {
+/// How the write check went for what counts as overwritten. The engine gives one
+/// outcome for each item, the worst of its files.
+fn check_text(items: &[RootResultDto]) -> Option<&'static str> {
+    let outcomes = || {
+        let overwritten = items.iter().filter(|item| item.files_overwritten > 0);
+        overwritten.map(|item| item.write_check)
+    };
+    let any = |outcome| outcomes().any(|found| found == outcome);
+    if any(WriteCheckOutcome::Failed) {
+        Some("Write check failed for some")
+    } else if any(WriteCheckOutcome::NotRun) {
+        let none = outcomes().all(|found| found == WriteCheckOutcome::NotRun);
+        Some(if none {
+            "Write check not run"
+        } else {
+            "Write check not run for some"
+        })
+    } else if any(WriteCheckOutcome::PassedCached) {
+        Some("Write check passed from the system cache, not read from the drive")
+    } else {
+        any(WriteCheckOutcome::Passed).then_some("Write check passed")
+    }
+}
+
+fn build_sub(counts: &[u64; 4], stopped: bool, items: &[RootResultDto]) -> String {
     let overwritten = counts[Group::Overwritten.index()];
     let recoverable = counts[Group::MayBeRecoverable.index()];
     let not_deleted = counts[Group::NotDeleted.index()];
@@ -299,7 +335,16 @@ fn build_sub(counts: &[u64; 4], stopped: bool) -> String {
     if not_started > 0 {
         out.push_str(&format!(", {} not started", format::count(not_started)));
     }
-    out.push_str(". Old file names can stay in disk records.");
+    if let Some(check) = check_text(items) {
+        out.push_str(". ");
+        out.push_str(check);
+    }
+    out.push_str(". Old file names can stay in disk records");
+    let on_ssd = |item: &RootResultDto| item.on_ssd && item.files_overwritten > 0;
+    if items.iter().any(on_ssd) {
+        out.push_str(", older copies on the SSD");
+    }
+    out.push('.');
     out
 }
 
@@ -313,16 +358,12 @@ fn build_log_line(counts: &[u64; 4], held: &[usize; 4], stopped: bool) -> String
     if recoverable > 0 {
         parts.push(format!("{} may be recoverable", format::count(recoverable)));
     }
-    if not_deleted > 0 {
+    let held_not_deleted = held[Group::NotDeleted.index()] as u64;
+    if held_not_deleted > not_deleted {
+        let items = format::plural(held_not_deleted, "item");
+        parts.push(format!("{items} not deleted"));
+    } else if not_deleted > 0 {
         parts.push(format!("{} not deleted", format::count(not_deleted)));
-    } else {
-        let held_not_deleted = held[Group::NotDeleted.index()];
-        if held_not_deleted > 0 {
-            parts.push(format!(
-                "{} not deleted",
-                format::plural(held_not_deleted as u64, "item")
-            ));
-        }
     }
     if not_started > 0 {
         parts.push(format!("{} not started", format::count(not_started)));
@@ -406,27 +447,40 @@ fn push_result_lines(
 
     // May be recoverable.
     if result.files_may_be_recoverable > 0 || result.status == RootStatus::MayBeRecoverable {
-        let reason = result
-            .recoverable_reasons
-            .first()
-            .map(|r| capitalized(recoverable_text(r.reason)))
-            .unwrap_or_else(|| "May be recoverable".to_owned());
-        let note = if is_single_file || result.files_may_be_recoverable == 0 {
-            reason
+        let reasons = &result.recoverable_reasons;
+        let notes: Vec<String> = if is_single_file || reasons.len() < 2 {
+            let all: Vec<&str> = reasons.iter().map(|r| recoverable_text(r.reason)).collect();
+            let reason = if all.is_empty() {
+                "May be recoverable".to_owned()
+            } else {
+                capitalized(&all.join(", "))
+            };
+            vec![if is_single_file || result.files_may_be_recoverable == 0 {
+                reason
+            } else {
+                format!(
+                    "{reason}, {}",
+                    format::files(result.files_may_be_recoverable)
+                )
+            }]
         } else {
-            format!(
-                "{reason}, {}",
-                format::files(result.files_may_be_recoverable)
-            )
+            // These also count folders and links.
+            let line = |r: &ReasonCountDto| {
+                let reason = capitalized(recoverable_text(r.reason));
+                format!("{reason}, {}", format::plural(r.count, "item"))
+            };
+            reasons.iter().map(line).collect()
         };
-        lines.push(Line {
-            group: Group::MayBeRecoverable,
-            icon,
-            name: name_s.clone(),
-            folder: folder_s.clone(),
-            note: note.into(),
-            search: search.clone(),
-        });
+        for note in notes {
+            lines.push(Line {
+                group: Group::MayBeRecoverable,
+                icon,
+                name: name_s.clone(),
+                folder: folder_s.clone(),
+                note: note.into(),
+                search: search.clone(),
+            });
+        }
     }
 
     // Overwritten.
@@ -523,8 +577,11 @@ fn build_notes(finished: &Finished) -> Vec<SharedString> {
         Cleanup::Steps(steps) => {
             notes.extend(steps.iter().map(|step| {
                 let status = match step.status {
-                    CleanupStatus::Done => "cleaned",
-                    CleanupStatus::NotChecked => "not checked",
+                    CleanupStatus::Done => "trimmed",
+                    CleanupStatus::NotChecked if cfg!(windows) => {
+                        "Windows does not confirm whether it worked"
+                    }
+                    CleanupStatus::NotChecked => "could not confirm whether it was trimmed",
                     CleanupStatus::Declined => "declined",
                     CleanupStatus::Unsupported => "not supported",
                     CleanupStatus::Failed => "failed",
@@ -536,6 +593,9 @@ fn build_notes(finished: &Finished) -> Vec<SharedString> {
     }
     if matches!(finished.list, ListUpdate::NotSaved(_) | ListUpdate::Broke) {
         notes.push("The saved list was not updated. Deleted items may still be listed".into());
+    }
+    if let ListUpdate::Saved(SaveOutcome::Saved { old_erased: false }) = finished.list {
+        notes.push(MAY_REMAIN.into());
     }
     notes
 }

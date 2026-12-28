@@ -15,7 +15,8 @@ use crate::core::vault::{
 /// The presets are open; these go to the log.
 pub type Notes = Vec<&'static str>;
 
-const MAY_REMAIN: &str = "Parts of an older list or PIN file may remain on this drive";
+pub(in crate::ui) const MAY_REMAIN: &str =
+    "Parts of an older list or PIN file may remain on this drive";
 const NOT_SAVED: &str = "Couldn't save the presets";
 const NOT_DURABLE: &str = "The PIN may not survive a power cut";
 const ALREADY_RUNNING: &str = "KnockKnock is already running";

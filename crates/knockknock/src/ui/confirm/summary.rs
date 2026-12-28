@@ -313,14 +313,17 @@ fn browser_lines(
         let n = closing.len() as u64;
         let all: Vec<&str> = closing
             .iter()
-            .map(|browser| browser_name(&browser.browser_id))
+            .map(|browser| match browser.browser_id.as_str() {
+                "firefox" => "Mozilla Firefox (all editions)",
+                id => browser_name(id),
+            })
             .collect();
         let text = format!(
-            "{} will close: {}",
+            "{} will close completely: {}",
             word(n, "open browser", "open browsers"),
             all.join(", ")
         );
-        let mut details = vec!["They close completely, including other profiles".to_owned()];
+        let mut details = vec!["Their other profiles close too".to_owned()];
         details.extend(needs);
         lines.push(line(n, text, Details::Text(details)));
     } else if !needs.is_empty() {

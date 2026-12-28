@@ -6,11 +6,14 @@ use gpui_kit::{prelude::*, Context, PathPromptOptions, SharedString};
 
 use super::app::{Page, Shredder};
 use super::format;
+use super::gate::submit::MAY_REMAIN;
 use super::modal::Modal;
 use super::model::{key, reason_text};
 use super::session::Gate;
 use crate::core::scan::{check_paths, protection, Refusal};
-use crate::core::vault::{EditError, Item, Mode as Stored, PresetId, PresetStore, Unsaved};
+use crate::core::vault::{
+    EditError, Item, Mode as Stored, PresetId, PresetStore, SaveError, SaveOutcome, Unsaved,
+};
 
 /// The name of the preset that items get when there is none to put them in.
 pub const UNNAMED: &str = "Untitled";
@@ -320,7 +323,7 @@ impl Shredder {
     pub(super) fn save(&mut self, unsaved: Unsaved, cx: &mut Context<Self>) {
         let saving = cx.background_spawn(async move { unsaved.save() });
         cx.spawn(async move |this, cx| {
-            let saved = saving.await.is_ok();
+            let saved = saving.await;
             this.update(cx, |this, cx| this.saved(saved, cx))
         })
         .detach();
@@ -334,14 +337,18 @@ impl Shredder {
         let store = session.presets.clone();
         let saving = cx.background_spawn(async move { store.flush() });
         cx.spawn(async move |this, cx| {
-            let saved = saving.await.is_ok();
+            let saved = saving.await;
             this.update(cx, |this, cx| this.saved(saved, cx))
         })
         .detach();
     }
 
     /// Saves end in any order, so what still waits decides what is shown.
-    fn saved(&mut self, saved: bool, cx: &mut Context<Self>) {
+    fn saved(&mut self, saved: Result<SaveOutcome, SaveError>, cx: &mut Context<Self>) {
+        if let Ok(SaveOutcome::Saved { old_erased: false }) = saved {
+            self.tell(MAY_REMAIN, cx);
+        }
+        let saved = saved.is_ok();
         let waits = self
             .session
             .as_ref()
