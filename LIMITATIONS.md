@@ -101,6 +101,8 @@ It does not remove:
 
 It also provides much less protection when an attacker already controls an unlocked system and has access to active keys.
 
+On macOS, when deleted data may be recoverable, the report says whether FileVault is on. This covers only the Mac's own drive, and it does not change the result: FileVault protects a lost or stolen Mac that is switched off, not data that someone with the password looks for.
+
 ## Filesystem Journals
 
 Filesystems may record metadata or transactional information outside the contents of the selected file.
@@ -267,7 +269,7 @@ On Windows, only drives on a locally attached bus count as overwritten in place;
 
 On Linux, iSCSI, Fibre Channel, FCoE and USB/IP disks and network block devices that the kernel lists as virtual devices do not count as overwritten in place. InfiniBand SRP disks are not recognized and can be reported as overwritten.
 
-On Linux, NVMe drives that use native multipath appear as virtual devices and are reported as may be recoverable, even when they are local.
+On Linux, NVMe drives that use native multipath appear as virtual devices. They count as overwritten in place only if the kernel lists every path to the drive as PCIe. Network storage that a cloud provider presents as a PCIe drive cannot be told apart.
 
 Media-type detection describes what KnockKnock can determine from the operating system; it is not a hardware attestation.
 

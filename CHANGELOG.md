@@ -14,6 +14,7 @@ The interface is now native Rust, built with GPUI, and presets replace the singl
 ### Added
 
 - **Presets** — Named presets hold files, folders, browser profiles, and the Recycle Bin or Trash. Several can be deleted together; an item in more than one is deleted once. Removing a preset never touches the files in it.
+- **FileVault in the report** — On macOS, when deleted data may be recoverable, the report says whether FileVault protects the Mac's own drive.
 - **Work without a PIN** — The first start no longer requires a PIN. Without one, presets last until the app closes.
 
 ### Changed
@@ -32,6 +33,7 @@ The interface is now native Rust, built with GPUI, and presets replace the singl
 
 - **PIN switch** — A PIN created at the first start is shown as on in Settings ([#11](https://github.com/knockknockshredder/knockknock/issues/11)).
 - **Delete button** — Its text stays on one line whatever is selected ([#10](https://github.com/knockknockshredder/knockknock/issues/10)).
+- **NVMe drives on Linux** — A local drive that Linux lists as a multipath device is no longer reported as "may be recoverable" for that reason alone.
 - **Trash on Linux** — A single mounted file is no longer listed as a drive that could not be read ([#9](https://github.com/knockknockshredder/knockknock/issues/9)).
 
 ## [0.7.1] — 2026-12-26
