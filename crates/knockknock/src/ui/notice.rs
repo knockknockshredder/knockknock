@@ -1,15 +1,24 @@
 //! The short lines above the footer: what was not done, and what could not be
 //! saved.
 
+use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::Icon;
 use gpui_kit::{div, prelude::*, px, Context, FontWeight, IntoElement, Role, SharedString};
 
 use super::app::Shredder;
 use super::button::{framed, ghost};
 use super::theme;
+use crate::core::run::{Unfinished, UnfinishedReason, UnfinishedRecord};
 
-fn line(id: &'static str, text: SharedString, color: gpui_kit::Rgba) -> gpui_kit::Div {
+fn line(
+    id: &'static str,
+    text: SharedString,
+    color: gpui_kit::Rgba,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
     div()
+        .id(id)
+        .role(Role::Alert)
+        .aria_label(text.clone())
         .flex_none()
         .flex()
         .items_center()
@@ -20,9 +29,6 @@ fn line(id: &'static str, text: SharedString, color: gpui_kit::Rgba) -> gpui_kit
         .border_color(theme::HAIRLINE)
         .child(
             div()
-                .id(id)
-                .role(Role::Alert)
-                .aria_label(text.clone())
                 .flex_1()
                 .min_w_0()
                 .truncate()
@@ -33,10 +39,160 @@ fn line(id: &'static str, text: SharedString, color: gpui_kit::Rgba) -> gpui_kit
         )
 }
 
+fn reason_text(reason: &UnfinishedReason) -> String {
+    match reason {
+        UnfinishedReason::Unavailable => "The recorded location could not be confirmed".into(),
+        UnfinishedReason::DifferentItem => "A different item is there now".into(),
+        UnfinishedReason::OldRecord => "Record from an older version cannot be checked".into(),
+        UnfinishedReason::DamagedJournal => "Recovery journal is damaged".into(),
+        UnfinishedReason::Failure(reason) => super::model::reason_text(*reason).to_owned(),
+    }
+}
+
+fn record_line(record: &UnfinishedRecord) -> String {
+    let path = record
+        .path
+        .clone()
+        .unwrap_or_else(|| "Recovery journal".to_owned());
+    format!("{path} — {}", reason_text(&record.reason))
+}
+
+fn records_tooltip(unfinished: &Unfinished) -> String {
+    let mut lines: Vec<String> = Vec::new();
+    if unfinished.removed > 0 {
+        lines.push(format!(
+            "An interrupted deletion was finished: {} removed. They may be recoverable.",
+            super::format::files(unfinished.removed)
+        ));
+    }
+    let records = &unfinished.records;
+    lines.extend(records.iter().take(10).map(record_line));
+    let rest = records.len().saturating_sub(10);
+    if rest > 0 {
+        lines.push(format!("and {rest} more"));
+    }
+    lines.join("\n")
+}
+
+struct UnfinishedNotice {
+    text: SharedString,
+    tooltip: Option<SharedString>,
+    has_records: bool,
+}
+
+fn unfinished_notice(
+    result: &Result<Unfinished, crate::core::run::UnfinishedError>,
+) -> Option<UnfinishedNotice> {
+    match result {
+        Err(_) => Some(UnfinishedNotice {
+            text: "Couldn't check for unfinished deletions".into(),
+            tooltip: None,
+            has_records: false,
+        }),
+        Ok(unfinished) if !unfinished.records.is_empty() => Some(UnfinishedNotice {
+            text: format!(
+                "An earlier deletion was not finished: {}",
+                super::format::files(unfinished.records.len() as u64)
+            )
+            .into(),
+            tooltip: Some(records_tooltip(unfinished).into()),
+            has_records: true,
+        }),
+        Ok(unfinished) if unfinished.removed > 0 => Some(UnfinishedNotice {
+            text: format!(
+                "An interrupted deletion was finished: {} removed. They may be recoverable.",
+                super::format::files(unfinished.removed)
+            )
+            .into(),
+            tooltip: None,
+            has_records: false,
+        }),
+        Ok(_) => None,
+    }
+}
+
 impl Shredder {
+    pub(super) fn dismiss_unfinished(&mut self, cx: &mut Context<Self>) {
+        if let Some(session) = &mut self.session {
+            session.unfinished = None;
+        }
+        cx.notify();
+    }
+
+    pub(super) fn discard_unfinished(&mut self, cx: &mut Context<Self>) {
+        let Some(session) = &self.session else {
+            return;
+        };
+        let Some(Ok(unfinished)) = session.unfinished.as_ref() else {
+            return;
+        };
+        let Some(record) = unfinished.records.first() else {
+            return;
+        };
+        let id = record.id.clone();
+        let runner = session.runner.clone();
+        let task = cx.background_spawn(async move { runner.discard_unfinished(&id) });
+        cx.spawn(async move |this, cx| {
+            let result = task.await;
+            this.update(cx, |this, cx| {
+                let Some(session) = &mut this.session else {
+                    return;
+                };
+                if let Ok(records) = result {
+                    let removed = match session.unfinished.as_ref() {
+                        Some(Ok(unfinished)) => unfinished.removed,
+                        _ => 0,
+                    };
+                    session.unfinished = Some(Ok(Unfinished { removed, records }));
+                }
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
+    }
+
     pub(super) fn render_notices(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let unfinished = self
+            .session
+            .as_ref()
+            .and_then(|session| session.unfinished.as_ref())
+            .and_then(unfinished_notice);
         div()
             .flex_none()
+            .when_some(unfinished, |this, notice| {
+                let tooltip = notice.tooltip.clone();
+                this.child(
+                    line("unfinished-notice", notice.text.clone(), theme::SOFT)
+                        .when_some(tooltip, |this, tooltip| {
+                            this.tooltip(move |window, cx| {
+                                Tooltip::new(tooltip.clone()).build(window, cx)
+                            })
+                        })
+                        .when(notice.has_records, |this| {
+                            this.child(
+                                framed("discard-unfinished", cx)
+                                    .h(px(36.))
+                                    .px(px(14.))
+                                    .accessibility_label("Discard record")
+                                    .tooltip("Discarding does not delete any file")
+                                    .child("Discard record")
+                                    .on_click(
+                                        cx.listener(|this, _, _, cx| this.discard_unfinished(cx)),
+                                    ),
+                            )
+                        })
+                        .child(
+                            ghost("dismiss-unfinished", cx)
+                                .size(px(36.))
+                                .accessibility_label("Dismiss")
+                                .child(Icon::empty().path("icons/x.svg").size(px(15.)))
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.dismiss_unfinished(cx);
+                                })),
+                        ),
+                )
+            })
             .when(self.save_failed, |this| {
                 this.child(
                     line(
@@ -68,5 +224,76 @@ impl Shredder {
                     ),
                 )
             })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::core::run::{Unfinished, UnfinishedError, UnfinishedReason, UnfinishedRecord};
+
+    #[test]
+    fn no_notice_when_nothing_unfinished() {
+        let notice = unfinished_notice(&Ok(Unfinished {
+            removed: 0,
+            records: vec![],
+        }));
+        assert!(notice.is_none());
+    }
+
+    #[test]
+    fn removed_only_notice() {
+        let notice = unfinished_notice(&Ok(Unfinished {
+            removed: 3,
+            records: vec![],
+        }))
+        .unwrap();
+        assert_eq!(
+            notice.text.as_ref(),
+            "An interrupted deletion was finished: 3 files removed. They may be recoverable."
+        );
+        assert!(!notice.has_records);
+        assert!(notice.tooltip.is_none());
+    }
+
+    #[test]
+    fn records_notice_with_tooltip() {
+        let records = vec![
+            UnfinishedRecord {
+                id: "1".into(),
+                path: Some("C:/a.txt".into()),
+                reason: UnfinishedReason::Unavailable,
+            },
+            UnfinishedRecord {
+                id: "2".into(),
+                path: Some("C:/b.txt".into()),
+                reason: UnfinishedReason::DifferentItem,
+            },
+        ];
+        let notice = unfinished_notice(&Ok(Unfinished {
+            removed: 0,
+            records,
+        }))
+        .unwrap();
+        assert_eq!(
+            notice.text.as_ref(),
+            "An earlier deletion was not finished: 2 files"
+        );
+        assert!(notice.has_records);
+        let tip = notice.tooltip.unwrap().to_string();
+        assert!(tip.contains("C:/a.txt — The recorded location could not be confirmed"));
+        assert!(tip.contains("C:/b.txt — A different item is there now"));
+        assert!(!tip.contains("and 0 more"));
+    }
+
+    #[test]
+    fn error_notice() {
+        let notice = unfinished_notice(&Err(UnfinishedError::RunActive)).unwrap();
+        assert_eq!(
+            notice.text.as_ref(),
+            "Couldn't check for unfinished deletions"
+        );
+        assert!(!notice.has_records);
+        assert!(notice.tooltip.is_none());
     }
 }

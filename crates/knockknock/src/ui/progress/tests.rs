@@ -150,7 +150,10 @@ fn retry_progress_counts_only_review_items() {
         1,
         0,
     ))));
-    old.apply(&RunEvent::Finished(Box::new(finished_reported(vec![], false))));
+    old.apply(&RunEvent::Finished(Box::new(finished_reported(
+        vec![],
+        false,
+    ))));
 
     let a_view = old.item(0).unwrap();
     let b_before = old.item(1).unwrap();
@@ -192,7 +195,10 @@ fn retry_progress_counts_only_review_items() {
         0,
         0,
     ))));
-    retry.apply(&RunEvent::Finished(Box::new(finished_reported(vec![], false))));
+    retry.apply(&RunEvent::Finished(Box::new(finished_reported(
+        vec![],
+        false,
+    ))));
 
     assert_eq!(retry.total(), 1);
     assert_eq!(retry.gone_over(), 1);

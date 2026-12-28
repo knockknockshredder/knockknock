@@ -33,11 +33,13 @@ impl Shredder {
         let recovery = cx.background_spawn(async move { runner.unfinished() });
         cx.spawn(async move |this, cx| {
             let result = recovery.await;
-            this.update(cx, |this, _| {
+            this.update(cx, |this, cx| {
                 if let Some(session) = &mut this.session {
                     session.unfinished = Some(result);
                 }
+                cx.notify();
             })
+            .ok();
         })
         .detach();
     }
