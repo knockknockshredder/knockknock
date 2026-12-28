@@ -5,6 +5,42 @@ All notable changes to KnockKnock will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] — Unreleased
+
+### "Native interface and presets"
+
+The desktop interface is now a native Rust application built with GPUI. Presets replace the single target list.
+
+### Added
+
+- **Presets** - Named presets can hold files, folders, browser profiles, and the Recycle Bin or Trash.
+- **PIN controls in Settings** - Turn the PIN on, change it, or turn it off from Settings.
+- **System tray menu** - Show the window, delete selected items, clear the clipboard, open Settings, or quit from the tray.
+- **System notifications** - A system notification reports when a deletion finishes, stops, or finishes with problems.
+- **Unfinished deletion recovery** - If a deletion was interrupted, the app can show what was left unfinished on the next start.
+- **Retry** - Items that were not deleted can be tried again. On Windows, the app can offer to retry refused items as administrator.
+
+### Changed
+
+- **Native interface** - The Tauri/React interface was replaced with a native Rust interface built with GPUI.
+- **Presets instead of one list** - Files, folders, browser profiles, and the Recycle Bin or Trash are kept in named presets. A saved list from an older version becomes the preset "Saved list".
+- **PIN behavior** - When a PIN is on, it is needed to open the app, to start deletion, to stop a deletion, and to turn the PIN off. Without a PIN, presets last until the app closes.
+- **Settings** - Overwrite method and write check are set in Settings.
+- **Windows release file** - The Windows package is KnockKnock-Shredder-windows-x64.exe.
+- **macOS release file** - The macOS package is KnockKnock-Shredder-macos-arm64.dmg.
+- **Linux release file** - The Linux package is KnockKnock-Shredder-linux-x64.AppImage.
+
+### Fixed
+
+- **Folder result counts** - Folder results count folders that stayed, and deletion results are shown more clearly.
+- **Deletion report** - The result view shows clearer status, including stopped and not-started items, and keeps result text readable in a narrow window.
+- **Settings during deletion** - Settings stay open during a deletion, but settings that affect deletion cannot be changed while a deletion runs.
+- **Tray actions during deletion** - Tray actions that would conflict with a running deletion are limited.
+- **PIN during Stop** - Stopping a deletion asks for the PIN in a dialog when a PIN is on.
+
+### Removed
+
+- **Tauri/React interface** - The old Tauri, React, and TypeScript interface and its Node/pnpm build were removed.
 ## [0.7.1] — 2026-12-26
 
 ### Fixed
@@ -391,3 +427,4 @@ This release makes the shredding pipeline robust against locked files, permissio
 - System path protection (Windows, macOS, Linux)
 - Progress reporting via Tauri IPC
 - Cross-platform support (Windows, macOS, Linux)
+
