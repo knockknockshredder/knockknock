@@ -40,7 +40,7 @@ impl Shredder {
             .top(theme::TITLE_HEIGHT)
             .left_0()
             .right_0()
-            .bottom(theme::FOOTER_HEIGHT)
+            .bottom_0()
             .occlude()
             .flex()
             .justify_center()
