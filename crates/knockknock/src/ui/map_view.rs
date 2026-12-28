@@ -48,6 +48,35 @@ impl Shredder {
                 size.unwrap_or_default()
             );
         }
+        if let Some(report) = self.shown_deletion().and_then(|d| d.report.as_ref()) {
+            let mut parts = Vec::new();
+            if report
+                .lines
+                .iter()
+                .any(|l| l.group == super::report::Group::NotDeleted)
+            {
+                parts.push("Bright red: still here");
+            }
+            if report
+                .lines
+                .iter()
+                .any(|l| l.group == super::report::Group::MayBeRecoverable)
+            {
+                parts.push("Dark red: may be recoverable");
+            }
+            if report
+                .lines
+                .iter()
+                .any(|l| l.group == super::report::Group::NotStarted)
+            {
+                parts.push("Grey: not started");
+            }
+            return if parts.is_empty() {
+                "Nothing left".into()
+            } else {
+                parts.join(". ")
+            };
+        }
         match self.map.borrow().as_ref().map(|c| c.layout.files_per_cell) {
             Some(n) if n > 1 => format!("Each square is {}", format::files(n)),
             _ => "Each square is a file".into(),
@@ -173,7 +202,9 @@ impl Shredder {
                     }))
                     .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
                         if let Some(i) = this.map_item_at(event.position()) {
-                            if !this.running() {
+                            let report_shown =
+                                this.shown_deletion().is_some_and(|d| d.report.is_some());
+                            if !this.running() && !report_shown {
                                 this.jump(i, window, cx);
                             }
                         }

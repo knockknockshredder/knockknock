@@ -112,6 +112,12 @@ impl Shredder {
                     this.filter.query = find.read(cx).value().trim().to_lowercase();
                     this.list_scroll.scroll_to_item(0, ScrollStrategy::Top);
                     this.follow_deletion = false;
+                    if let Some(deletion) = &mut this.deletion {
+                        if deletion.report.is_some() {
+                            deletion.report_query = this.filter.query.clone();
+                            crate::ui::report::view::refresh_rows(deletion);
+                        }
+                    }
                     this.rebuild_rows(cx);
                 }
             }),
@@ -235,7 +241,8 @@ impl Shredder {
     }
 
     fn render_files(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let empty = self.selection.entries.is_empty();
+        let report_shown = self.shown_deletion().is_some_and(|d| d.report.is_some());
+        let empty = self.selection.entries.is_empty() && !report_shown;
         let stop_line = self
             .shown_deletion()
             .filter(|d| d.running())
@@ -247,9 +254,14 @@ impl Shredder {
             .flex_col()
             .child(self.render_head(short, cx))
             .children(stop_line)
+            .children(self.render_report_notes())
             .map(|this| {
                 if empty {
                     this.child(self.render_empty(cx))
+                } else if report_shown {
+                    this.child(self.render_map(short, cx))
+                        .child(self.render_filter_bar(cx))
+                        .child(self.render_report_list(cx))
                 } else {
                     this.child(self.render_map(short, cx))
                         .child(self.render_filter_bar(cx))
@@ -287,22 +299,13 @@ impl Render for Shredder {
             .flex()
             .flex_col()
             .map(|this| match self.page {
-                // A finished run keeps its result list until closed.
-                _ if self.shown_deletion().is_some_and(|d| d.running()) => this
+                // A real run and its result stay on the files page until closed.
+                _ if self.shown_deletion().is_some() => this
                     .child(self.render_files(short, cx))
                     .when(self.log_open, |this| {
                         this.child(self.render_terminal(if short { 170. } else { 250. }, cx))
                     })
                     .child(self.render_notices(cx))
-                    .child(self.render_footer(cx)),
-                _ if self.shown_deletion().is_some() => this
-                    .children(
-                        self.shown_deletion()
-                            .map(|deletion| self.render_deletion(deletion, cx)),
-                    )
-                    .when(self.log_open, |this| {
-                        this.child(self.render_terminal(if short { 170. } else { 250. }, cx))
-                    })
                     .child(self.render_footer(cx)),
                 Page::Files => this
                     .child(self.render_files(short, cx))

@@ -275,17 +275,21 @@ mod tests {
             }
         }
 
-        let report = app.read(cx, |view| {
-            view.deletion
+        let (heading, lines, notes) = app.read(cx, |view| {
+            let report = view
+                .deletion
                 .as_ref()
-                .and_then(|deletion| deletion.report.clone())
-                .expect("report")
+                .and_then(|deletion| deletion.report.as_ref())
+                .expect("report");
+            let lines: Vec<String> = report
+                .lines
+                .iter()
+                .map(|line| format!("{} {:?} {}", line.name, line.group, line.note))
+                .collect();
+            let notes: Vec<String> = report.notes.iter().map(|n| n.to_string()).collect();
+            (report.heading.clone(), lines, notes)
         });
-        let text = report
-            .iter()
-            .map(|line| line.to_string())
-            .collect::<Vec<_>>()
-            .join("\n");
+        let text = format!("{heading}\n{}\n{}", lines.join("\n"), notes.join("\n"));
         assert!(text.contains("Overwritten"), "{text}");
         assert!(!text.contains("Not deleted"), "{text}");
         assert_eq!(std::fs::read(&a).unwrap(), a_before);

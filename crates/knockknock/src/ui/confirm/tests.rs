@@ -102,15 +102,42 @@ fn on_screen(app: &App_, cx: &mut TestAppContext, id: &'static str) -> bool {
     found
 }
 
-fn wait_for_report(app: &App_, cx: &mut TestAppContext) -> Vec<String> {
+fn wait_for_report(app: &App_, cx: &mut TestAppContext) {
     app.wait(cx, |view| {
         view.deletion
             .as_ref()
             .is_some_and(|deletion| !deletion.running())
     });
+}
+
+fn report_lines(app: &App_, cx: &mut TestAppContext) -> Vec<String> {
     app.read(cx, |view| {
         let report = view.deletion.as_ref().unwrap().report.as_ref().unwrap();
-        report.iter().map(|line| line.to_string()).collect()
+        report
+            .lines
+            .iter()
+            .map(|line| format!("{}|{:?}|{}", line.name, line.group, line.note))
+            .collect()
+    })
+}
+
+fn report_notes(app: &App_, cx: &mut TestAppContext) -> Vec<String> {
+    app.read(cx, |view| {
+        let report = view.deletion.as_ref().unwrap().report.as_ref().unwrap();
+        report.notes.iter().map(|n| n.to_string()).collect()
+    })
+}
+
+fn report_heading(app: &App_, cx: &mut TestAppContext) -> String {
+    app.read(cx, |view| {
+        view.deletion
+            .as_ref()
+            .unwrap()
+            .report
+            .as_ref()
+            .unwrap()
+            .heading
+            .clone()
     })
 }
 
@@ -133,18 +160,28 @@ async fn confirming_deletes_the_reviewed_files_and_leaves_the_neighbours(cx: &mu
     app.click(cx, "confirm-delete");
     // Until the core has taken the start, the page does not claim a run.
     assert!(!on_screen(&app, cx, "run-heading"));
-    let report = wait_for_report(&app, cx);
+    wait_for_report(&app, cx);
     assert!(on_screen(&app, cx, "run-heading"));
+    assert!(on_screen(&app, cx, "close-report"));
+    assert!(!on_screen(&app, cx, "main-button"));
 
     assert!(fixture.chosen.iter().all(|path| !path.exists()));
     assert!(fixture.neighbour.exists());
-    assert_eq!(report.len(), 2, "{report:?}");
-    assert!(report.iter().all(|line| line.contains(": ")), "{report:?}");
+    let lines = report_lines(&app, cx);
+    let notes = report_notes(&app, cx);
+    assert_eq!(lines.len(), 2, "{lines:?}");
     assert!(
-        !report.iter().any(|line| line.contains("Free space")),
-        "not asked for: {report:?}"
+        lines.iter().all(|line| {
+            let parts: Vec<&str> = line.split('|').collect();
+            parts.len() == 3 && !parts[0].is_empty() && !parts[2].is_empty()
+        }),
+        "{lines:?}"
     );
-    app.click(cx, "main-button");
+    assert!(
+        !notes.iter().any(|line| line.contains("Free space")),
+        "not asked for: {notes:?}"
+    );
+    app.click(cx, "close-report");
     app.read(cx, |view| {
         assert!(view.deletion.is_none() && view.modal.is_none())
     });
@@ -248,13 +285,14 @@ async fn the_consent_to_clean_free_space_is_off_until_ticked(cx: &mut TestAppCon
     app.click(cx, "confirm-cleanup");
     app.read(cx, |view| assert!(view.confirm().unwrap().cleanup));
     app.click(cx, "confirm-delete");
-    let report = wait_for_report(&app, cx);
+    wait_for_report(&app, cx);
+    let notes = report_notes(&app, cx);
 
     assert!(
-        report
+        notes
             .iter()
             .any(|line| line.starts_with("Free space on Demo")),
-        "{report:?}"
+        "{notes:?}"
     );
 }
 
@@ -317,19 +355,42 @@ async fn a_running_deletion_shows_progress_then_the_plain_result(cx: &mut TestAp
     // Finish the run by hand: the plain result page appears.
     app.update(cx, |view, _, cx| {
         let deletion = view.deletion.as_mut().unwrap();
-        deletion.report = Some(vec![
-            "Overwritten: a.txt".into(),
-            "Overwritten: b.txt".into(),
-        ]);
+        deletion.report = Some(super::super::report::Report {
+            heading: "Deleted".to_owned(),
+            alarm: false,
+            sub: "2 files overwritten.".to_owned(),
+            log_line: "Finished: 2 files overwritten".to_owned(),
+            notes: Vec::new(),
+            lines: vec![
+                super::super::report::Line {
+                    group: super::super::report::Group::Overwritten,
+                    name: "a.txt".into(),
+                    folder: String::new().into(),
+                    note: "Overwritten".into(),
+                    search: "a.txt".into(),
+                },
+                super::super::report::Line {
+                    group: super::super::report::Group::Overwritten,
+                    name: "b.txt".into(),
+                    folder: String::new().into(),
+                    note: "Overwritten".into(),
+                    search: "b.txt".into(),
+                },
+            ],
+            counts: [0, 0, 0, 2],
+            stopped: false,
+        });
         cx.notify();
     });
     assert!(on_screen(&app, cx, "run-heading"));
     app.read(cx, |view| {
         let deletion = view.deletion.as_ref().unwrap();
         assert!(!deletion.running());
-        assert!(deletion.report.is_some());
+        let report = deletion.report.as_ref().unwrap();
+        assert_eq!(report.heading, "Deleted");
+        assert_eq!(report.lines.len(), 2);
     });
-    // The finished run shows the plain result page, not the normal files view.
+    // The finished run shows the result on the files page.
     assert!(app.read(cx, |view| view.deletion.is_some()));
 }
 
@@ -381,10 +442,15 @@ async fn stop_asks_for_pin_wrong_pin_keeps_running_right_pin_stops(cx: &mut Test
     let running = app.read(cx, |view| view.deleting());
     if !running {
         // The engine finished before the stop landed; the run still ended cleanly.
-        let report = app.read(cx, |view| {
-            view.deletion.as_ref().unwrap().report.clone().unwrap()
+        let (heading, line_count) = app.read(cx, |view| {
+            let report = view.deletion.as_ref().unwrap().report.as_ref().unwrap();
+            (
+                report.heading.clone(),
+                report.lines.len() + report.notes.len(),
+            )
         });
-        assert!(!report.is_empty());
+        assert!(!heading.is_empty());
+        assert!(line_count > 0 || heading == "Nothing was deleted" || heading == "Deleted");
         assert!(neighbour.exists());
         return;
     }
@@ -453,12 +519,13 @@ async fn a_run_locks_the_presets_and_stops_through_the_core(cx: &mut TestAppCont
         view.deletion.as_ref().is_some_and(|d| d.stopping)
     });
     drop(held);
-    let report = wait_for_report(&app, cx);
+    wait_for_report(&app, cx);
+    let lines = report_lines(&app, cx);
 
-    assert!(fixture.untouched(), "{report:?}");
+    assert!(fixture.untouched(), "{lines:?}");
     assert!(
-        report.iter().all(|line| line.starts_with("Not started")),
-        "{report:?}"
+        lines.iter().all(|line| line.contains("|NotStarted|")),
+        "{lines:?}"
     );
 }
 
@@ -488,8 +555,11 @@ async fn a_run_that_breaks_off_before_its_start_closes_the_confirmation(cx: &mut
         let (_, returned) = std::sync::mpsc::channel();
         view.watch_run(events, returned, window, cx);
     });
-    let report = wait_for_report(&app, cx);
-    assert!(report[0].contains("broke off"), "{report:?}");
+    wait_for_report(&app, cx);
+    let notes = report_notes(&app, cx);
+    let heading = report_heading(&app, cx);
+    assert_eq!(heading, "Not everything was deleted");
+    assert!(notes.iter().any(|n| n.contains("broke off")), "{notes:?}");
     assert!(app.read(cx, |view| view.modal.is_none()));
     assert!(fixture.untouched());
 }
@@ -511,8 +581,8 @@ async fn stop_without_pin_does_not_ask(cx: &mut TestAppContext) {
         !matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
     }));
     drop(held);
-    let report = wait_for_report(&app, cx);
-    assert!(fixture.untouched(), "{report:?}");
+    wait_for_report(&app, cx);
+    assert!(fixture.untouched());
 }
 
 #[gpui_kit::test]
@@ -572,10 +642,15 @@ async fn stop_dialog_esc_cancel_reopen_and_run_end(cx: &mut TestAppContext) {
         !matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
             && view.deletion.as_ref().is_some_and(|d| !d.running())
     });
-    let report = app.read(cx, |view| {
-        view.deletion.as_ref().unwrap().report.clone().unwrap()
+    let (heading, line_count) = app.read(cx, |view| {
+        let report = view.deletion.as_ref().unwrap().report.as_ref().unwrap();
+        (
+            report.heading.clone(),
+            report.lines.len() + report.notes.len(),
+        )
     });
-    assert!(!report.is_empty());
+    assert!(!heading.is_empty());
+    assert!(line_count > 0 || heading == "Nothing was deleted" || heading == "Deleted");
 }
 
 /// Where the element with this id is on screen.
@@ -628,7 +703,7 @@ async fn selection_stays_the_same_object_during_a_real_run(cx: &mut TestAppConte
     let before = app.read(cx, |view| view.selection.clone());
     ask(&app, cx);
     app.click(cx, "confirm-delete");
-    let _report = wait_for_report(&app, cx);
+    wait_for_report(&app, cx);
     let after = app.read(cx, |view| view.selection.clone());
     assert!(std::sync::Arc::ptr_eq(&before, &after));
 }
@@ -907,10 +982,25 @@ async fn no_remove_button_during_run_and_back_after_report_closed(cx: &mut TestA
     // Finish -> report shown (no list). Close report -> remove button returns.
     app.update(cx, |view, _, cx| {
         let d = view.deletion.as_mut().unwrap();
-        d.report = Some(vec!["Overwritten: a.txt".into()]);
+        d.report = Some(super::super::report::Report {
+            heading: "Deleted".to_owned(),
+            alarm: false,
+            sub: "1 file overwritten.".to_owned(),
+            log_line: "Finished: 1 file overwritten".to_owned(),
+            notes: Vec::new(),
+            lines: vec![super::super::report::Line {
+                group: super::super::report::Group::Overwritten,
+                name: "a.txt".into(),
+                folder: String::new().into(),
+                note: "Overwritten".into(),
+                search: "a.txt".into(),
+            }],
+            counts: [0, 0, 0, 1],
+            stopped: false,
+        });
         cx.notify();
     });
-    app.click(cx, "main-button");
+    app.click(cx, "close-report");
     app.wait(cx, |view| view.deletion.is_none());
     cx.executor().run_until_parked();
     app.wait(cx, |view| !view.rows.is_empty());
@@ -1028,5 +1118,5 @@ async fn starting_a_deletion_clears_hover(cx: &mut TestAppContext) {
         assert_eq!(view.hovered, None);
         assert_eq!(view.hovered_panel, None);
     });
-    let _ = wait_for_report(&app, cx);
+    wait_for_report(&app, cx);
 }

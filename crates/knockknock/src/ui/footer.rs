@@ -10,8 +10,11 @@ use super::theme;
 
 impl Shredder {
     pub(super) fn render_footer(&self, cx: &mut Context<Self>) -> impl IntoElement {
+        let report = self.shown_deletion().and_then(|d| d.report.as_ref());
         let toggle_text: SharedString = if self.log_open {
             "Hide log".into()
+        } else if let Some(report) = report {
+            report.log_line.clone().into()
         } else {
             self.log.last_text(self.path_display).into()
         };
@@ -38,9 +41,7 @@ impl Shredder {
                 });
                 Some(button.disabled(deletion.stopping))
             }
-            Some(_) => Some(ShimmerButton::new("Done", self.light, move |_, _, cx| {
-                view.update(cx, |this, cx| this.close_report(cx));
-            })),
+            Some(_) => None,
             None if self.selection.files > 0 => {
                 let label = match self.selected.len() {
                     1 => format!("Delete {}", self.selected_names()),

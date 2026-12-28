@@ -1,6 +1,3 @@
-// The results screen uses it next.
-#![allow(dead_code)]
-
 use std::path::Path;
 
 use gpui_kit::SharedString;
@@ -59,6 +56,8 @@ pub struct Line {
     pub search: String,
 }
 
+pub(super) mod view;
+
 pub struct Report {
     pub heading: String,
     pub alarm: bool,
@@ -66,11 +65,24 @@ pub struct Report {
     pub log_line: String,
     pub notes: Vec<SharedString>,
     pub lines: Vec<Line>,
-    counts: [u64; 4],
+    pub(super) counts: [u64; 4],
     pub stopped: bool,
 }
 
 impl Report {
+    pub fn broke_off() -> Self {
+        Self {
+            heading: "Not everything was deleted".to_owned(),
+            alarm: true,
+            sub: String::new(),
+            log_line: "Not everything was deleted".to_owned(),
+            notes: vec!["The run broke off. What happened to the items is unknown".into()],
+            lines: Vec::new(),
+            counts: [0; 4],
+            stopped: false,
+        }
+    }
+
     pub fn new(finished: &Finished) -> Self {
         let mut lines = Vec::new();
         let mut counts = [0u64; 4];
@@ -174,6 +186,7 @@ impl Report {
         }
     }
 
+    #[cfg(test)]
     pub fn files(&self, group: Group) -> u64 {
         self.counts[group.index()]
     }

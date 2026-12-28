@@ -23,41 +23,50 @@ fn run_heading(phase: Phase, stopping: bool, percent: u8) -> String {
 
 impl Shredder {
     pub(super) fn render_head(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
-        let deletion = self.shown_deletion().filter(|d| d.running());
-        let (heading, sub, red, run_heading) = if let Some(deletion) = deletion {
-            let heading = run_heading(
-                deletion.progress.phase(),
-                deletion.stopping,
-                deletion.progress.percent(),
-            );
-            let sub = format!(
-                "{} of {}",
-                format::count(deletion.progress.gone_over()),
-                format::files(deletion.progress.total())
-            );
-            (heading, sub, false, true)
-        } else {
-            let selection = &self.selection;
-            let sub = if self.presets.is_empty() {
-                "Choose what to delete".into()
-            } else if selection.entries.is_empty() {
-                "This preset is empty".into()
-            } else {
-                format!(
-                    "{}, {}, {}{}",
-                    format::plural(selection.entries.len() as u64, "item"),
-                    format::files(selection.files),
-                    format::size(selection.bytes),
-                    // Numbers that still grow say so.
-                    if self.counting.is_some() {
-                        ", counting"
-                    } else {
-                        ""
-                    }
+        let deletion = self.shown_deletion();
+        let (heading, sub, red, run_heading, show_report_close) =
+            if let Some(deletion) = deletion.filter(|d| d.running()) {
+                let heading = run_heading(
+                    deletion.progress.phase(),
+                    deletion.stopping,
+                    deletion.progress.percent(),
+                );
+                let sub = format!(
+                    "{} of {}",
+                    format::count(deletion.progress.gone_over()),
+                    format::files(deletion.progress.total())
+                );
+                (heading, sub, false, true, false)
+            } else if let Some(report) = deletion.and_then(|d| d.report.as_ref()) {
+                (
+                    report.heading.clone(),
+                    report.sub.clone(),
+                    report.alarm,
+                    true,
+                    true,
                 )
+            } else {
+                let selection = &self.selection;
+                let sub = if self.presets.is_empty() {
+                    "Choose what to delete".into()
+                } else if selection.entries.is_empty() {
+                    "This preset is empty".into()
+                } else {
+                    format!(
+                        "{}, {}, {}{}",
+                        format::plural(selection.entries.len() as u64, "item"),
+                        format::files(selection.files),
+                        format::size(selection.bytes),
+                        // Numbers that still grow say so.
+                        if self.counting.is_some() {
+                            ", counting"
+                        } else {
+                            ""
+                        }
+                    )
+                };
+                (self.selected_names(), sub, false, false, false)
             };
-            (self.selected_names(), sub, false, false)
-        };
         let tabular = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
 
         div()
@@ -95,6 +104,20 @@ impl Shredder {
                     .child(div().mt(px(6.)).text_color(theme::MUTED).child(sub)),
             )
             .map(|this| {
+                if show_report_close {
+                    return this.child(
+                        framed("close-report", cx)
+                            .px(px(18.))
+                            .accessibility_label("Close report")
+                            .child(
+                                div()
+                                    .text_size(px(15.))
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .child("Close report"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| this.close_report(cx))),
+                    );
+                }
                 if run_heading {
                     return this;
                 }
