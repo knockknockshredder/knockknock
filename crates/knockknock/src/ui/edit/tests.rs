@@ -13,14 +13,16 @@ use gpui_kit::{
 
 use super::super::app::Shredder;
 use super::super::content::Content;
+use super::super::deleting::Deletion;
 use super::super::list::Row;
 use super::super::modal::Modal;
-use super::super::run::{Mode, Run};
+use super::super::progress::{ProgressItem, RunProgress};
 use super::super::session::Session;
 use super::super::theme;
 use super::{Dest, Refused};
 use crate::core::computer::{Browser, Computer, Profile, Running};
 use crate::core::pin::{NoPinConfirmed, Pin};
+use crate::core::run::RunEvent;
 use crate::core::scan::{ListedBin, ListedEntry};
 use crate::core::settings::PathDisplay;
 use crate::core::test_dir::temp_dir;
@@ -63,6 +65,39 @@ pub(in crate::ui) fn path_item(path: &Path, kind: PathKind) -> Item {
 pub(in crate::ui) fn preset(session: &Session, name: &str, items: Vec<Item>) {
     let (id, _) = session.presets.create(name).unwrap();
     let _ = session.presets.add(&id, items).unwrap();
+}
+
+/// A real deletion in the running state, for tests that must refuse changes.
+pub(in crate::ui) fn running_deletion(view: &Shredder) -> Deletion {
+    let mut progress = RunProgress::new(view.selection.entries.iter().map(|entry| {
+        let item = &view.presets[entry.preset].items[entry.item];
+        ProgressItem {
+            path: match item {
+                Item::Path { path, .. } => Some(PathBuf::from(path)),
+                Item::BrowserProfile { profile_path, .. } => Some(PathBuf::from(profile_path)),
+                Item::RecycleBin => None,
+            },
+            kind: entry.kind,
+            files: entry.files,
+            covered: matches!(entry.note, Some(super::super::model::Note::Inside(_))),
+        }
+    }));
+    progress.apply(&RunEvent::Started {
+        files: view.selection.files as usize,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    let total = crate::core::review::Counts {
+        files: view.selection.files as usize,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    };
+    let runner = view.session.as_ref().unwrap().runner.clone();
+    let mut deletion = Deletion::new(runner, total, progress);
+    deletion.started = true;
+    deletion
 }
 
 pub(in crate::ui) async fn open(session: Session, cx: &mut TestAppContext) -> App_ {
@@ -372,6 +407,29 @@ async fn a_failed_save_keeps_the_change_and_can_be_repeated(cx: &mut TestAppCont
 }
 
 #[gpui_kit::test]
+async fn remove_item_changes_nothing_while_a_deletion_exists(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let kept = file(dir.path(), "court.txt");
+    let session = session(dir.path(), empty_computer(dir.path()));
+    preset(&session, "Sources", vec![path_item(&kept, PathKind::File)]);
+    let app = open(session, cx).await;
+    app.wait(cx, |view| !view.selection.entries.is_empty());
+
+    app.update(cx, |view, _, _| {
+        let deletion = running_deletion(view);
+        view.deletion = Some(deletion);
+    });
+    app.update(cx, |view, _, cx| view.remove_item(0, cx));
+
+    app.read(cx, |view| {
+        assert!(view.deletion.is_some());
+        assert_eq!(view.presets[0].items.len(), 1);
+        assert_eq!(view.selection.entries.len(), 1);
+    });
+    assert_eq!(fs::read_to_string(&kept).unwrap(), "x");
+}
+
+#[gpui_kit::test]
 async fn presets_are_locked_during_a_run(cx: &mut TestAppContext) {
     let dir = temp_dir();
     let paths = [file(dir.path(), "court.txt")];
@@ -379,10 +437,8 @@ async fn presets_are_locked_during_a_run(cx: &mut TestAppContext) {
     preset(&session, "Sources", Vec::new());
     let app = open(session, cx).await;
     app.update(cx, |view, _, _| {
-        view.mode = Mode::Running(Run {
-            progress: 0.,
-            stopped: false,
-        });
+        let deletion = running_deletion(view);
+        view.deletion = Some(deletion);
     });
 
     let refused = app.update(cx, |view, _, cx| {

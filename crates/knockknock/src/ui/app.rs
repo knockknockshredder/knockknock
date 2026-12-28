@@ -28,8 +28,6 @@ use crate::core::computer::Browser;
 use crate::core::settings::PathDisplay;
 use crate::system;
 
-pub use super::run::Mode;
-
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub enum Page {
     Files,
@@ -78,8 +76,6 @@ pub struct Shredder {
     pub(super) rows: Vec<Row>,
     pub(super) hovered: Option<usize>,
     pub(super) hovered_panel: Option<usize>,
-    /// The simulated run of the frame measurements.
-    pub(super) mode: Mode,
     /// A real run, and its result until it is closed.
     pub(super) deletion: Option<Deletion>,
     /// The list follows the item being worked on until the user moves it.
@@ -169,7 +165,6 @@ impl Shredder {
             rows: Vec::new(),
             hovered: None,
             hovered_panel: None,
-            mode: Mode::Ready,
             deletion: None,
             follow_deletion: false,
             followed_item: None,
@@ -221,17 +216,7 @@ impl Shredder {
     }
 
     pub(super) fn running(&self) -> bool {
-        matches!(self.mode, Mode::Running(_)) || self.deleting()
-    }
-
-    /// Files processed so far, while a run goes on or after it.
-    pub(super) fn front(&self) -> Option<f64> {
-        match self.mode {
-            Mode::Ready => None,
-            Mode::Running(run) | Mode::Done(run) => {
-                Some(run.progress * self.selection.files as f64)
-            }
-        }
+        self.deleting()
     }
 
     pub(super) fn preset_name(&self, preset: usize) -> SharedString {

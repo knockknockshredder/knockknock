@@ -10,12 +10,12 @@ use gpui_kit::{
     SharedString,
 };
 
-use super::app::{Mode, Shredder};
+use super::app::Shredder;
 use super::button::ghost;
 use super::content::Listings;
 use super::deleting::{done_label, step_label};
 use super::format;
-use super::model::{Browser, Kind, Note, Outcome, Selection};
+use super::model::{Browser, Kind, Note, Selection};
 use super::progress::ItemState;
 use super::theme;
 use crate::core::computer::Running;
@@ -150,57 +150,35 @@ pub fn column(width: f32, text: impl Into<SharedString>) -> gpui_kit::Div {
 
 impl Shredder {
     fn status(&self, i: usize) -> Status {
-        if let Some(deletion) = self.shown_deletion() {
-            if deletion.running() {
-                if let Some(view) = deletion.progress.item(i) {
-                    return match view.state {
-                        ItemState::Waiting => Status::Waiting,
-                        ItemState::Working => {
-                            let label = deletion
-                                .progress
-                                .current_step_for(i)
-                                .map(step_label)
-                                .unwrap_or("Deleting");
-                            Status::Working(label.into())
-                        }
-                        ItemState::Done(done) => Status::Done {
-                            text: done_label(done, view.counts).into(),
-                            outcome: match done {
-                                super::progress::DoneState::Overwritten => DoneOutcome::Overwritten,
-                                super::progress::DoneState::MayBeRecoverable => {
-                                    DoneOutcome::MayBeRecoverable
-                                }
-                                super::progress::DoneState::NotDeleted => DoneOutcome::NotDeleted,
-                                super::progress::DoneState::NotStarted => DoneOutcome::NotStarted,
-                                super::progress::DoneState::Unknown => DoneOutcome::Unknown,
-                            },
-                        },
-                    };
-                }
-            }
-        }
-
-        let Some(front) = self.front() else {
+        let Some(deletion) = self.shown_deletion() else {
             return Status::Idle;
         };
-        let before = self.selection.files_before(i) as f64;
-        let item = self.selection.entry(i);
-        if front < before + item.files as f64 - 0.001 {
-            if front > before && matches!(self.mode, Mode::Running(_)) {
-                Status::Working("Overwriting".into())
-            } else {
-                Status::Waiting
+        if !deletion.running() {
+            return Status::Idle;
+        }
+        let Some(view) = deletion.progress.item(i) else {
+            return Status::Idle;
+        };
+        match view.state {
+            ItemState::Waiting => Status::Waiting,
+            ItemState::Working => {
+                let label = deletion
+                    .progress
+                    .current_step_for(i)
+                    .map(step_label)
+                    .unwrap_or("Deleting");
+                Status::Working(label.into())
             }
-        } else {
-            let (text, outcome) = match item.outcome {
-                Outcome::Overwritten => ("Overwritten", DoneOutcome::Overwritten),
-                Outcome::NotDeleted => ("Not deleted", DoneOutcome::NotDeleted),
-                Outcome::MayBeRecoverable => ("May be recoverable", DoneOutcome::MayBeRecoverable),
-            };
-            Status::Done {
-                text: text.into(),
-                outcome,
-            }
+            ItemState::Done(done) => Status::Done {
+                text: done_label(done, view.counts).into(),
+                outcome: match done {
+                    super::progress::DoneState::Overwritten => DoneOutcome::Overwritten,
+                    super::progress::DoneState::MayBeRecoverable => DoneOutcome::MayBeRecoverable,
+                    super::progress::DoneState::NotDeleted => DoneOutcome::NotDeleted,
+                    super::progress::DoneState::NotStarted => DoneOutcome::NotStarted,
+                    super::progress::DoneState::Unknown => DoneOutcome::Unknown,
+                },
+            },
         }
     }
 
@@ -341,9 +319,6 @@ impl Shredder {
                 note = text.clone();
                 note_color = theme::TEXT;
             }
-            Status::Waiting if matches!(self.mode, Mode::Done(_)) => {
-                (note, note_color) = ("Not started".into(), theme::SOFT);
-            }
             Status::Idle | Status::Waiting => {}
         }
 
@@ -362,7 +337,7 @@ impl Shredder {
             icon = icon.opacity(0.35);
         }
 
-        let calm = matches!(self.mode, Mode::Ready) && self.shown_deletion().is_none();
+        let calm = self.deletion.is_none();
         let bytes = item.size_text();
         let count = item.count_text();
         let expands = item.expands();
@@ -430,21 +405,18 @@ impl Shredder {
             )
             .child(column(88., count))
             .child(column(70., bytes))
-            .child(div().flex_none().w(px(21.)).when(
-                calm && self.shown_deletion().is_none(),
-                |slot| {
-                    slot.child(
-                        ghost(("remove", i), cx)
-                            .w(px(40.))
-                            .h(px(44.))
-                            .ml(px(-6.))
-                            .accessibility_label(format!("Remove {} from preset", item.name))
-                            .tooltip("Remove from preset")
-                            .on_click(cx.listener(move |this, _, _, cx| this.remove_item(i, cx)))
-                            .child(Icon::empty().path("icons/x.svg").size(px(15.))),
-                    )
-                },
-            ))
+            .child(div().flex_none().w(px(21.)).when(calm, |slot| {
+                slot.child(
+                    ghost(("remove", i), cx)
+                        .w(px(40.))
+                        .h(px(44.))
+                        .ml(px(-6.))
+                        .accessibility_label(format!("Remove {} from preset", item.name))
+                        .tooltip("Remove from preset")
+                        .on_click(cx.listener(move |this, _, _, cx| this.remove_item(i, cx)))
+                        .child(Icon::empty().path("icons/x.svg").size(px(15.))),
+                )
+            }))
     }
 
     #[cfg(test)]

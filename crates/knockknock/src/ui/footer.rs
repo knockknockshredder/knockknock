@@ -6,7 +6,6 @@ use gpui_kit::{div, prelude::*, px, Context, IntoElement, SharedString};
 use super::app::Shredder;
 use super::button::{ghost, ShimmerButton};
 use super::format;
-use super::run::Mode;
 use super::theme;
 
 impl Shredder {
@@ -16,10 +15,8 @@ impl Shredder {
         } else {
             self.log.last_text(self.path_display).into()
         };
-        // The small log belongs to the simulated run and to a real deletion run.
-        let run_mini = (matches!(self.mode, Mode::Running(_))
-            || self.shown_deletion().is_some_and(|d| d.running()))
-            && !self.log_open;
+        // The small log belongs to a real deletion run.
+        let run_mini = self.shown_deletion().is_some_and(|d| d.running()) && !self.log_open;
         let mini = run_mini && !self.log.last_file_indexes().is_empty();
         let chevron = if self.log_open {
             "icons/chevron-down.svg"
@@ -29,8 +26,8 @@ impl Shredder {
         let view = cx.entity();
         // How much the button would delete, said beside it.
         let mut counts = None;
-        let button = match (self.shown_deletion(), self.mode) {
-            (Some(deletion), _) if deletion.running() => {
+        let button = match self.shown_deletion() {
+            Some(deletion) if deletion.running() => {
                 let label = if deletion.stopping {
                     "Stopping"
                 } else {
@@ -41,10 +38,10 @@ impl Shredder {
                 });
                 Some(button.disabled(deletion.stopping))
             }
-            (Some(_), _) => Some(ShimmerButton::new("Done", self.light, move |_, _, cx| {
+            Some(_) => Some(ShimmerButton::new("Done", self.light, move |_, _, cx| {
                 view.update(cx, |this, cx| this.close_report(cx));
             })),
-            (None, Mode::Ready) if self.selection.files > 0 => {
+            None if self.selection.files > 0 => {
                 let label = match self.selected.len() {
                     1 => format!("Delete {}", self.selected_names()),
                     n => format!("Delete {}", format::plural(n as u64, "preset")),
@@ -56,12 +53,7 @@ impl Shredder {
                 });
                 Some(button.described(count))
             }
-            (None, Mode::Running(_)) => {
-                Some(ShimmerButton::new("Stop", self.light, move |_, _, cx| {
-                    view.update(cx, |this, cx| this.stop_run(cx));
-                }))
-            }
-            _ => None,
+            None => None,
         };
 
         div()

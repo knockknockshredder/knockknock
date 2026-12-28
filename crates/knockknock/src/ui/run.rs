@@ -1,72 +1,11 @@
-//! What the screen shows of a run: its state and its counts. Nothing in the app
-//! starts one yet; the self-check of a `driver` build moves a made-up one.
+//! Frame scheduling and following the real run's working item in the list.
 
 use gpui_kit::{Context, ScrollStrategy, Window};
 
 use super::app::Shredder;
-use super::format;
 use super::list::Row;
-use super::model::Outcome;
-
-#[derive(Clone, Copy)]
-#[cfg_attr(not(feature = "driver"), allow(dead_code))]
-pub struct Run {
-    /// From 0 to 1.
-    pub(super) progress: f64,
-    pub(super) stopped: bool,
-}
-
-#[derive(Clone, Copy)]
-#[allow(dead_code)]
-pub enum Mode {
-    Ready,
-    Running(Run),
-    Done(Run),
-}
 
 impl Shredder {
-    pub(super) fn finish_run(&mut self, mut run: Run, stopped: bool, cx: &mut Context<Self>) {
-        run.stopped = stopped;
-        self.mode = Mode::Done(run);
-        let (done, failed, waiting) = self.tally();
-        let mut text = format!(
-            "{}: {} overwritten",
-            if stopped { "Stopped" } else { "Finished" },
-            format::files(done)
-        );
-        if failed > 0 {
-            text += &format!(", {} not deleted", format::count(failed));
-        }
-        if waiting > 0 {
-            text += &format!(", {} not started", format::count(waiting));
-        }
-        self.log.say(text);
-        cx.notify();
-    }
-
-    pub(super) fn stop_run(&mut self, cx: &mut Context<Self>) {
-        if let Mode::Running(run) = self.mode {
-            self.finish_run(run, true, cx);
-        }
-    }
-
-    /// Files overwritten, not deleted and not reached by the run.
-    pub(super) fn tally(&self) -> (u64, u64, u64) {
-        let front = self.front().unwrap_or(0.) + 0.001;
-        let (mut done, mut failed, mut waiting) = (0, 0, 0);
-        for i in 0..self.selection.entries.len() {
-            let item = self.selection.entry(i);
-            if front < (self.selection.files_before(i) + item.files) as f64 {
-                waiting += item.files;
-            } else if item.outcome == Outcome::NotDeleted {
-                failed += item.files;
-            } else {
-                done += item.files;
-            }
-        }
-        (done, failed, waiting)
-    }
-
     // Frames. Nothing asks for one while the pointer rests and no run goes on.
 
     pub(super) fn request_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -109,20 +48,5 @@ impl Shredder {
         if let Some(n) = self.rows.iter().position(|row| *row == Row::Item(item)) {
             self.list_scroll.scroll_to_item(n, ScrollStrategy::Center);
         }
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::{Mode, Run};
-
-    #[test]
-    fn mode_variants_remain_constructible_until_removed() {
-        let run = Run {
-            progress: 0.0,
-            stopped: false,
-        };
-        assert!(matches!(Mode::Running(run), Mode::Running(_)));
-        assert!(matches!(Mode::Done(run), Mode::Done(_)));
     }
 }

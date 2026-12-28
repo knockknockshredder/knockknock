@@ -4,7 +4,6 @@ use gpui_kit::{Context, ScrollStrategy, Window};
 
 use super::app::{Page, Shredder};
 use super::list::{Row, Tab};
-use super::run::Mode;
 
 impl Shredder {
     pub(super) fn select_only(&mut self, preset: usize, cx: &mut Context<Self>) {
@@ -12,7 +11,6 @@ impl Shredder {
             return;
         }
         self.page = Page::Files;
-        self.mode = Mode::Ready;
         self.selected = vec![preset];
         self.reselect(cx);
         self.count(cx);
@@ -29,7 +27,6 @@ impl Shredder {
             Ok(_) => return,
             Err(at) => self.selected.insert(at, preset),
         }
-        self.mode = Mode::Ready;
         self.reselect(cx);
         self.count(cx);
     }
@@ -37,7 +34,7 @@ impl Shredder {
     /// Scrolls the list to item `i` and highlights it.
     pub(super) fn jump(&mut self, i: usize, window: &mut Window, cx: &mut Context<Self>) {
         self.page = Page::Files;
-        if !matches!(self.mode, Mode::Done(_)) {
+        if self.deletion.is_none() {
             self.filter.tab = Tab::All;
         }
         if let Some(part) = self.selection.parts.iter().find(|p| p.items.contains(&i)) {

@@ -38,14 +38,6 @@ impl Shredder {
         cache.layout.item_at(inside.x.into(), inside.y.into())
     }
     fn hint(&self) -> String {
-        if let super::run::Mode::Done(_) = self.mode {
-            let (_, failed, waiting) = self.tally();
-            return if failed + waiting > 0 {
-                "Bright red: still here. Dark red: may be recoverable. Grey: not started".into()
-            } else {
-                "Nothing left".into()
-            };
-        }
         if let Some(i) = self.hovered {
             let entry = self.selection.entry(i);
             let size = entry.bytes.map(|b| format!(", {}", format::size(b)));
@@ -79,43 +71,23 @@ impl Shredder {
         let (light, pointer) = (self.light, self.pointer);
         let (hovered, hovered_panel) = (self.hovered, self.hovered_panel);
         let running = self.running();
-        let run_fates: Option<Vec<map::Fate>> = if let Some(deletion) = self.shown_deletion() {
-            Some(
-                (0..selection.entries.len())
-                    .map(|i| {
-                        deletion
-                            .progress
-                            .item(i)
-                            .map(|v| map::Fate::from(&v))
-                            .unwrap_or(map::Fate {
-                                overwritten: 0,
-                                may_be_recoverable: 0,
-                                not_deleted: 0,
-                                awaiting: 0,
-                                working: false,
-                            })
-                    })
-                    .collect(),
-            )
-        } else {
-            // Temporary adapter: sim-run drives a single front; real run will supply fates.
-            self.front().map(|front| {
-                (0..selection.entries.len())
-                    .map(|i| {
-                        let before = selection.files_before(i) as f64;
-                        let files = selection.entry(i).files as f64;
-                        let done = (front - before).clamp(0., files);
-                        map::Fate {
-                            overwritten: done as u64,
+        let run_fates: Option<Vec<map::Fate>> = self.shown_deletion().map(|deletion| {
+            (0..selection.entries.len())
+                .map(|i| {
+                    deletion
+                        .progress
+                        .item(i)
+                        .map(|v| map::Fate::from(&v))
+                        .unwrap_or(map::Fate {
+                            overwritten: 0,
                             may_be_recoverable: 0,
                             not_deleted: 0,
                             awaiting: 0,
-                            working: running && front >= before && front < before + files,
-                        }
-                    })
-                    .collect()
-            })
-        };
+                            working: false,
+                        })
+                })
+                .collect()
+        });
         let view = cx.entity().entity_id();
 
         let squares = canvas(

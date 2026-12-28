@@ -917,7 +917,7 @@ async fn no_remove_button_during_run_and_back_after_report_closed(cx: &mut TestA
     // The × is back after closing the report.
     app.wait(cx, |view| view.selection.files > 0);
     app.read(cx, |view| {
-        assert!(matches!(view.mode, super::super::run::Mode::Ready));
+        assert!(view.deletion.is_none());
         assert!(view.shown_deletion().is_none());
         assert!(!view.running());
         assert!(!view.rows.is_empty());

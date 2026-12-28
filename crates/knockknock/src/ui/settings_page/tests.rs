@@ -175,10 +175,8 @@ async fn protection_off_refuses_while_deletion_runs(cx: &mut TestAppContext) {
     app.update(cx, |view, _, cx| view.show(Page::Settings, cx));
     app.update(cx, |view, _, cx| {
         view.modal = Some(Modal::ProtectionOff(super::ProtectionOffDialog::new(cx)));
-        view.mode = crate::ui::run::Mode::Running(crate::ui::run::Run {
-            progress: 0.0,
-            stopped: false,
-        });
+        let deletion = super::super::edit::tests::running_deletion(view);
+        view.deletion = Some(deletion);
     });
     app.update(cx, |view, window, cx| {
         view.confirm_protection_off(window, cx)
@@ -196,13 +194,18 @@ async fn deletion_group_is_disabled_during_deletion(cx: &mut TestAppContext) {
     preset(&session, "Sources", Vec::new());
     let app = open(session, cx).await;
     app.update(cx, |view, _, cx| {
-        view.mode = crate::ui::run::Mode::Running(crate::ui::run::Run {
-            progress: 0.0,
-            stopped: false,
-        });
+        let deletion = super::super::edit::tests::running_deletion(view);
+        view.deletion = Some(deletion);
         view.show(Page::Settings, cx);
     });
-    app.click(cx, "setting-overwrite-1");
+    // A running deletion forces the files view; the guard itself must still hold.
+    app.read(cx, |view| {
+        assert!(view.running());
+        assert!(view.deleting());
+    });
+    app.update(cx, |view, _, cx| {
+        view.apply_setting(super::Op::Overwrite(DeletionMethod::LegacyThreePass), cx);
+    });
     app.read(cx, |view| {
         assert_eq!(
             view.settings_page.current().overwrite_method,

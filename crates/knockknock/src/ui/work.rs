@@ -7,7 +7,7 @@ use std::time::Duration;
 
 use gpui_kit::{prelude::*, Context};
 
-use super::app::{Mode, Shredder};
+use super::app::Shredder;
 use super::format;
 use super::model::{browser_name, keep_selected, Key, Selection, Shown};
 use super::session::Session;
@@ -68,7 +68,6 @@ impl Shredder {
         self.unfolded = (0..self.presets.len())
             .filter(|&p| unfolded.contains(&self.presets[p].id))
             .collect();
-        self.mode = Mode::Ready;
         self.reselect(cx);
         self.count(cx);
         if self.browsers.is_none() {

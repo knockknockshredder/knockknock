@@ -111,7 +111,8 @@ impl Shredder {
     }
 
     pub(super) fn remove_item(&mut self, i: usize, cx: &mut Context<Self>) {
-        if !matches!(self.mode, super::run::Mode::Ready) {
+        // A deletion exists (running, or its report still shown).
+        if self.deletion.is_some() {
             return;
         }
         let entry = self.selection.entry(i);

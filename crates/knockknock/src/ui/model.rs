@@ -35,16 +35,6 @@ pub enum Kind {
     File,
 }
 
-/// How a run ends for an item. Stage 3e fills in all of them.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-#[cfg_attr(not(test), allow(dead_code))]
-pub enum Outcome {
-    Overwritten,
-    NotDeleted,
-    #[allow(dead_code)]
-    MayBeRecoverable,
-}
-
 /// What the row says about an item before anything runs.
 #[derive(Clone, PartialEq, Eq, Debug)]
 pub enum Note {
@@ -311,7 +301,6 @@ pub struct Entry {
     /// `None` until something measured it.
     pub bytes: Option<u64>,
     pub note: Option<Note>,
-    pub outcome: Outcome,
     /// What showing the content of a counted folder needs.
     pub folders: Option<Arc<Folders>>,
     pub bins: Option<Arc<Vec<ListedBin>>>,
@@ -366,7 +355,6 @@ impl Entry {
             files: 0,
             bytes: None,
             note: inside.clone().map(Note::Inside),
-            outcome: Outcome::Overwritten,
             folders: None,
             bins: None,
             inside,
@@ -542,10 +530,6 @@ impl Selection {
 
     pub fn entry(&self, i: usize) -> &Entry {
         &self.entries[i]
-    }
-
-    pub fn files_before(&self, i: usize) -> u64 {
-        self.before[i]
     }
 
     pub fn offsets(&self) -> &[u64] {
