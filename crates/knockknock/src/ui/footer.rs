@@ -36,7 +36,7 @@ impl Shredder {
                 } else {
                     "Stop"
                 };
-                let button = ShimmerButton::new(label, self.light, move |window, cx| {
+                let button = ShimmerButton::new(label, self.light, move |_, window, cx| {
                     view.update(cx, |this, cx| this.press_stop(window, cx));
                 });
                 Some(button.disabled(deletion.stopping))
@@ -49,7 +49,7 @@ impl Shredder {
                 };
                 let count = format::files(self.selection.files);
                 counts = Some(SharedString::from(count.clone()));
-                let button = ShimmerButton::new(label, self.light, move |window, cx| {
+                let button = ShimmerButton::new(label, self.light, move |_, window, cx| {
                     view.update(cx, |this, cx| this.ask_to_delete(window, cx));
                 });
                 Some(button.described(count))

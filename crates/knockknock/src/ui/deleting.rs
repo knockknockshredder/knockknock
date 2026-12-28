@@ -1,6 +1,9 @@
 //! A real run on screen until the full progress and report: that it goes on,
 //! how to stop it, and the end result of each item in words.
 
+#[cfg(test)]
+mod window_tests;
+
 use std::sync::mpsc::{Receiver, TryRecvError};
 
 use gpui_kit::{div, prelude::*, px, Context, Entity, IntoElement, SharedString, Window};
@@ -16,7 +19,9 @@ use super::theme;
 use super::work::POLL;
 use crate::core::pin::{CheckError, Pin};
 use crate::core::review::Retry;
-use crate::core::run::{End, Finished, RootStatus, RunEvent, Runner, StartError, Step, Stopped};
+use crate::core::run::{
+    End, Finished, ListUpdate, RootStatus, RunEvent, Runner, StartError, Step, Stopped,
+};
 
 pub struct Deletion {
     pub(super) runner: Runner,
@@ -276,8 +281,11 @@ impl Shredder {
                     && t.files.not_started == 0
             });
         let retry = finished.retry.clone();
-        if matches!(finished.list, crate::core::run::ListUpdate::NotSaved(_)) {
-            self.save_failed = true;
+        match finished.list {
+            ListUpdate::NotSaved(_) => self.save_failed = true,
+            // It wrote all presets, so also what an earlier save left.
+            ListUpdate::Saved(_) => self.save_failed = false,
+            ListUpdate::Unchanged | ListUpdate::Broke => {}
         }
         self.show_report(Report::new(&finished), window, cx);
         if let Some(deletion) = &mut self.deletion {

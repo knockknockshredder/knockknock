@@ -93,12 +93,6 @@ fn window_button(
                 action.run(window);
             }
         })
-        .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
-            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                cx.stop_propagation();
-                action.run(window);
-            }
-        })
 }
 
 fn close_button(
@@ -120,16 +114,6 @@ fn close_button(
                 }
             }
         }))
-        .on_key_down(
-            cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
-                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
-                    cx.stop_propagation();
-                    if super::shell::closing::may_close(this, cx) {
-                        window.remove_window();
-                    }
-                }
-            }),
-        )
 }
 
 impl Shredder {
@@ -190,21 +174,7 @@ impl Shredder {
                                         Page::Settings
                                     };
                                     this.show(page, cx);
-                                }))
-                                .on_key_down(cx.listener(
-                                    move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
-                                        if event.keystroke.key == "enter"
-                                            || event.keystroke.key == "space"
-                                        {
-                                            let page = if settings {
-                                                Page::Files
-                                            } else {
-                                                Page::Settings
-                                            };
-                                            this.show(page, cx);
-                                        }
-                                    },
-                                )),
+                                })),
                         )
                     })
                     .when(!cfg!(target_os = "macos"), |this| {

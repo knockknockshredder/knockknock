@@ -393,7 +393,7 @@ impl Shredder {
 
     fn main_button(&self, label: &'static str, cx: &mut Context<Self>) -> ShimmerButton {
         let this = cx.weak_entity();
-        ShimmerButton::new(label, self.light, move |window, cx| {
+        ShimmerButton::new(label, self.light, move |_, window, cx| {
             this.update(cx, |this, cx| this.submit(window, cx)).ok();
         })
         .wide()
