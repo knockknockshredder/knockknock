@@ -19,6 +19,8 @@ mod data_dir;
 pub mod elevation;
 #[cfg(test)]
 pub(crate) mod faults;
+#[cfg(windows)]
+pub mod picker;
 pub mod pin;
 pub mod review;
 pub mod run;

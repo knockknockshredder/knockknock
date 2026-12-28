@@ -4245,6 +4245,7 @@ dependencies = [
  "tempfile",
  "thiserror 1.0.69",
  "tray-icon",
+ "windows 0.59.0",
  "windows-sys 0.61.2",
  "winresource",
  "zeroize",

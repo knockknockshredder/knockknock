@@ -2,7 +2,9 @@
 
 use std::path::PathBuf;
 
-use gpui_kit::{prelude::*, Context, PathPromptOptions, SharedString};
+#[cfg(not(windows))]
+use gpui_kit::PathPromptOptions;
+use gpui_kit::{prelude::*, Context, SharedString};
 
 use super::app::{Page, Shredder};
 use super::format;
@@ -283,6 +285,19 @@ impl Shredder {
         if self.gate != Gate::Open || self.running() {
             return;
         }
+        // GPUI's Windows dialog follows shortcuts to their targets.
+        #[cfg(windows)]
+        cx.spawn(async move |this, cx| {
+            let answer = crate::core::picker::pick(folders);
+            this.update(cx, |this, cx| this.picked(answer, dest, cx))
+        })
+        .detach();
+        #[cfg(not(windows))]
+        self.pick_with_gpui(folders, dest, cx);
+    }
+
+    #[cfg(not(windows))]
+    fn pick_with_gpui(&mut self, folders: bool, dest: Dest, cx: &mut Context<Self>) {
         let picked = cx.prompt_for_paths(PathPromptOptions {
             files: !folders,
             directories: folders,

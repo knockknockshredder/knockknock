@@ -41,6 +41,13 @@ tempfile = "3"
 gpui-kit = { version = "=1.1.0", default-features = false, features = ["test-support"] }
 
 [target.'cfg(target_os = "windows")'.dependencies]
+# The file dialog; the same release as the engine's.
+windows = { version = "0.59", features = [
+  "Win32_Foundation",
+  "Win32_System_Com",
+  "Win32_UI_Input_KeyboardAndMouse",
+  "Win32_UI_Shell",
+] }
 windows-sys = { version = "0.61", features = [
   "Win32_Security",
   "Win32_Storage_FileSystem",
