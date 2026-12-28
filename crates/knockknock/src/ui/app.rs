@@ -291,7 +291,7 @@ impl Render for Shredder {
                 .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
                     this.pointer_moved(event.position, window, cx);
                 }))
-                .child(self.render_title_bar(cx))
+                .child(self.render_title_bar(window, cx))
                 .child(self.render_gate(window, cx));
         }
         let short = window.viewport_size().height < theme::SHORT_WINDOW;
@@ -319,7 +319,7 @@ impl Render for Shredder {
         .on_drop(cx.listener(|this, paths: &ExternalPaths, _, cx| {
             this.dropped(paths.paths(), cx);
         }))
-        .child(self.render_title_bar(cx))
+        .child(self.render_title_bar(window, cx))
         .child(
             div()
                 .flex_1()

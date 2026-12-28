@@ -356,23 +356,27 @@ impl Shredder {
             .h(px(ROW))
             .flex()
             .items_center()
-            .gap(px(14.))
+            .gap(px(24.))
             .border_b_1()
             .border_color(theme::HAIRLINE)
+            // The box is 10 px inside its clickable area; it lines up with the
+            // numbers above.
             .child(
-                ShimmerCheck::new(
-                    "confirm-cleanup",
-                    label,
-                    confirm.cleanup,
-                    self.light,
-                    cx.listener(|this, _, _, cx| {
-                        if let Some(confirm) = this.confirm_mut() {
-                            confirm.cleanup = !confirm.cleanup && !confirm.starting;
-                        }
-                        cx.notify();
-                    }),
-                )
-                .height(px(ROW - 4.)),
+                div().ml(px(-10.)).child(
+                    ShimmerCheck::new(
+                        "confirm-cleanup",
+                        label,
+                        confirm.cleanup,
+                        self.light,
+                        cx.listener(|this, _, _, cx| {
+                            if let Some(confirm) = this.confirm_mut() {
+                                confirm.cleanup = !confirm.cleanup && !confirm.starting;
+                            }
+                            cx.notify();
+                        }),
+                    )
+                    .height(px(ROW - 4.)),
+                ),
             )
             .child(label)
     }

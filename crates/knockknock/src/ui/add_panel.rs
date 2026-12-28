@@ -561,17 +561,22 @@ impl Shredder {
                     .gap(px(14.))
                     .border_t_1()
                     .border_color(theme::HAIRLINE)
+                    // The box is 10 px inside its clickable area.
                     .child(
-                        ShimmerCheck::new(
-                            ("choice", n),
-                            label,
-                            ticked,
-                            self.light,
-                            move |_, _, cx| {
-                                view.update(cx, |this, cx| this.choose(item.clone(), &called, cx))
-                            },
-                        )
-                        .height(px(CHOICE_HEIGHT - 1.)),
+                        div().flex_none().mx(px(-10.)).child(
+                            ShimmerCheck::new(
+                                ("choice", n),
+                                label,
+                                ticked,
+                                self.light,
+                                move |_, _, cx| {
+                                    view.update(cx, |this, cx| {
+                                        this.choose(item.clone(), &called, cx)
+                                    })
+                                },
+                            )
+                            .height(px(CHOICE_HEIGHT - 1.)),
+                        ),
                     )
                     .child(
                         svg()

@@ -35,6 +35,7 @@ impl Shredder {
             .children(presets)
             .child(
                 ghost("new-preset", cx)
+                    .accessibility_label("New preset")
                     .flex_none()
                     .h(px(44.))
                     .w_full()

@@ -8,6 +8,7 @@ use gpui_kit::{
 };
 
 use super::app::{Page, Shredder};
+use super::button::focus_of;
 use super::session::Gate;
 use super::theme;
 
@@ -117,7 +118,11 @@ fn close_button(
 }
 
 impl Shredder {
-    pub(super) fn render_title_bar(&self, cx: &mut Context<Self>) -> impl IntoElement {
+    pub(super) fn render_title_bar(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
         let settings = self.page == Page::Settings;
         // Before the presets are open there is nothing to switch to.
         let open = self.gate == Gate::Open;
@@ -126,6 +131,14 @@ impl Shredder {
         } else {
             ("Settings", "icons/settings.svg")
         };
+        // An id for each page, or the tooltip keeps the name of the last one.
+        // The focus stays where it was.
+        let flip_id = if settings {
+            "flip-to-files"
+        } else {
+            "flip-to-settings"
+        };
+        let flip_focus = focus_of("flip-focus", window, cx);
 
         TitleBar::new()
             .window_controls(false)
@@ -141,6 +154,7 @@ impl Shredder {
                 div()
                     .id("home")
                     .role(Role::Button)
+                    .aria_label("KnockKnock, show files")
                     // Before the presets are open it leads nowhere.
                     .tab_stop(open)
                     .focusable()
@@ -165,7 +179,8 @@ impl Shredder {
                     .flex()
                     .when(open, |this| {
                         this.child(
-                            bar_button("flip-page", flip_label, flip_icon, 18.)
+                            bar_button(flip_id, flip_label, flip_icon, 18.)
+                                .track_focus(&flip_focus)
                                 .mr(px(8.))
                                 .on_click(cx.listener(move |this, _, _, cx| {
                                     let page = if settings {
