@@ -161,7 +161,10 @@ impl DataDir {
         })
     }
 
-    fn lock_within(&self, wait: Duration) -> Result<(), LockError> {
+    /// Try again for `wait` while another holds it. A child process of the other
+    /// copy can hold it for a moment longer: on Unix it has a copy of the open
+    /// file until its own program starts.
+    pub(in crate::core) fn lock_within(&self, wait: Duration) -> Result<(), LockError> {
         let started = Instant::now();
         loop {
             match self.lock() {

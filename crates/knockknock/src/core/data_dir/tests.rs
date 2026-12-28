@@ -19,7 +19,7 @@ fn a_second_copy_is_refused_until_the_first_closes() {
     assert!(matches!(second.lock(), Err(LockError::InUse)));
 
     drop(first);
-    second.lock().unwrap();
+    second.lock_within(RESTART_WAIT).unwrap();
 }
 
 #[test]

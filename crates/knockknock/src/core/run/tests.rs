@@ -508,6 +508,8 @@ fn a_second_copy_of_the_app_starts_nothing() {
 
     assert!(matches!(second, StartError::Lock(LockError::InUse)));
     drop(other);
+    // Not free at once: see `lock_within`.
+    fixture.dir.lock_within(Duration::from_secs(20)).unwrap();
     fixture.run(&review, None);
     assert!(!file.exists());
 }
