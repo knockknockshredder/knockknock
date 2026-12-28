@@ -121,9 +121,20 @@ impl Demo {
 
         let computer = computer(&folder).map_err(io)?;
         let session = Session::on(DataDir::new(&folder), computer);
-        open(&session)?;
-        if session.presets.mode() == Mode::MemoryOnly {
-            fill(&session.presets, &files).map_err(|error| error.to_string())?;
+        // `--with-pin` protects a new folder, to try deleting and Stop with it.
+        let protect = std::env::args_os().any(|arg| arg == "--with-pin")
+            && matches!(session.pins.protection(), Ok(Protection::NeverChosen));
+        if protect {
+            let pin = Pin::new(PIN.to_owned()).map_err(|error| error.to_string())?;
+            session
+                .presets
+                .turn_on(pin)
+                .map_err(|error| error.to_string())?;
+        } else {
+            open(&session)?;
+        }
+        if protect || session.presets.mode() == Mode::MemoryOnly {
+            fill(&session.presets, &files)?;
         }
         let large = (0..LARGE)
             .map(|i| {
@@ -312,7 +323,7 @@ fn computer(folder: &Path) -> io::Result<Computer> {
 }
 
 /// The presets of the design, without what the demo cannot make.
-fn fill(store: &PresetStore, files: &Path) -> Result<(), crate::core::vault::EditError> {
+fn fill(store: &PresetStore, files: &Path) -> Result<(), String> {
     let folder = |path: &str| item(&files.join(path), PathKind::Directory);
     let mut sources = vec![
         folder("Documents/Interviews"),
@@ -345,9 +356,10 @@ fn fill(store: &PresetStore, files: &Path) -> Result<(), crate::core::vault::Edi
         if store.presets().iter().any(|preset| preset.name == name) {
             continue;
         }
-        let (id, _) = store.create(name)?;
-        // Without a PIN there is nothing to write.
-        let _ = store.add(&id, items)?;
+        let (id, unsaved) = store.create(name).map_err(|error| error.to_string())?;
+        let _ = store.add(&id, items).map_err(|error| error.to_string())?;
+        // Writes the list as it is now. Without a PIN there is nothing to write.
+        unsaved.save().map_err(|error| error.to_string())?;
     }
     Ok(())
 }
