@@ -281,8 +281,9 @@ def upgrade_from_0_7_1(exe, folder):
     app = App(exe, folder)
     try:
         app.unlock("Saved list", OLD_PIN)
-        names = [label for label in app.labels("button") if label.startswith("Expand ")]
-        expect(names == ["Expand Saved list"], f"the presets are {names}")
+        # A small window has no unfold buttons, but always the checkboxes.
+        names = [label for label in app.labels("checkbox") if label.startswith("Include ")]
+        expect(names == ["Include Saved list"], f"the presets are {names}")
         return "the old PIN opens the old list as the preset Saved list, also after a restart"
     finally:
         app.stop()
