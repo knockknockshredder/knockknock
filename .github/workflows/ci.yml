@@ -66,7 +66,7 @@ jobs:
           # feature enabled. Update the matching OS count when tests are added
           # or removed; do not lower it to hide missing tests.
           case "${{ matrix.platform }}" in
-            ubuntu-22.04) minimum=451 ;;
+            ubuntu-22.04) minimum=452 ;;
             windows-latest) minimum=444 ;;
             macos-15) minimum=411 ;;
             *) echo "::error::no recorded test count for ${{ matrix.platform }}"; exit 1 ;;

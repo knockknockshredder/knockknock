@@ -91,9 +91,9 @@ jobs:
           # Minimum number of passed tests. Update it when tests are added or
           # removed; do not lower it to hide missing tests.
           case "${{ matrix.system }}" in
-            windows) minimum=542 ;;
-            macos) minimum=536 ;;
-            x11 | wayland) minimum=535 ;;
+            windows) minimum=544 ;;
+            macos) minimum=540 ;;
+            x11 | wayland) minimum=538 ;;
             *) echo "::error::no recorded test count for ${{ matrix.system }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/app-tests.log"
@@ -155,6 +155,7 @@ jobs:
           findmnt -T . -o TARGET,SOURCE,FSTYPE,OPTIONS
           lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS || lsblk
           readlink -f "/sys/class/block/$(basename "$(findmnt -nT . -o SOURCE)")"
+          grep . /sys/class/nvme/nvme*/transport || true
 
       - name: Delete the demo files through the app
         if: ${{ !cancelled() }}
