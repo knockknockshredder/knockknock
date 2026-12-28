@@ -600,7 +600,7 @@ For the Legacy 3-pass method, backend checks are authoritative: a target on a vo
 
 ## Progress and Errors
 
-The backend emits progress information to the frontend during destructive operations.
+The engine emits progress information to the interface during destructive operations.
 
 Besides the byte counts, the engine reports each step as it starts: overwrite, write check (in full or sampled), rename and removal. A step that does not happen is not reported, and only the file's result says whether it worked. A file that is refused before it is opened, or removed without being written to, has no start event. The files of one folder are overwritten first and renamed and removed together, so their events interleave; the path tells them apart. Folders and links report their removal only. The named streams of a file report their steps under the file's path; the streams of a folder report none. The app's own files and the bin's records report nothing.
 
@@ -608,7 +608,7 @@ Errors are intended to remain typed internally and actionable to the user.
 
 A destructive operation must not be reported as successful merely because part of the pipeline completed.
 
-Per-item results record counts and reasons for each item, and failed or unresolved items remain visible with their reason rather than disappearing from the target list as though deletion had succeeded. A folder's result is not better than its worst item. Optional cleanup results are reported separately and never change a deletion result.
+Per-item results record counts and reasons for each item, and failed or unresolved items remain visible with their reason rather than disappearing from the preset as though deletion had succeeded. A folder's result is not better than its worst item. Optional cleanup results are reported separately and never change a deletion result.
 
 ## Privilege Elevation
 
@@ -650,7 +650,7 @@ Any future network feature must be reviewed against:
 
 The architecture should preserve these invariants:
 
-1. The backend, not the frontend alone, validates destructive targets.
+1. The core and engine, not the interface alone, validate destructive targets.
 2. Link handling must not redirect deletion outside the selected target.
 3. Failed destructive operations remain visible as failures.
 4. Cancellation is never treated as Undo.
@@ -667,34 +667,30 @@ The architecture should preserve these invariants:
 
 ## Build and Test Architecture
 
-Frontend tooling is driven by `package.json`.
-
-Primary commands include:
+Primary commands are driven by Cargo (see `README.md`, section Development):
 
 ```bash
-pnpm build
-pnpm test
-pnpm lint
-pnpm tauri build
+cargo run -p knockknock
+cargo test -p knockknock
+cargo test -p knockknock-engine
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 ```
 
 The test suite currently includes:
 
-* Rust tests in the engine and Tauri crates;
-* raw-disk residue tests that use disposable disk images and are ignored by default;
-* Vitest frontend/component tests.
+* Rust tests in the `knockknock` and `knockknock-engine` crates;
+* raw-disk residue tests that use disposable disk images and are ignored by default.
 
 Destructive tests should use disposable temporary data. See [CONTRIBUTING.md](CONTRIBUTING.md) for the disposable-test feature, raw-disk test setup, and safe test instructions.
 
 ## Release Architecture
 
-GitHub Actions builds release artifacts for supported platforms and produces SHA-256 checksums.
+Release packaging is produced by the scripts in `scripts/`:
 
-Current release packaging includes platform-specific artifacts for:
-
-* Windows x64;
-* macOS Apple Silicon;
-* Linux x64 AppImage.
+* `scripts/package-windows.ps1` - builds `dist/KnockKnock-Shredder-windows-x64.exe`
+* `scripts/package-macos.sh` - builds `dist/KnockKnock-Shredder-macos-arm64.dmg`
+* `scripts/package-linux.sh` - builds `dist/KnockKnock-Shredder-linux-x64.AppImage`
 
 Code-signing and notarization status should be documented separately from source-level security and must never be implied when not present.
 
