@@ -194,7 +194,6 @@ impl Report {
         }
     }
 
-    #[cfg(test)]
     pub fn files(&self, group: Group) -> u64 {
         self.counts[group.index()]
     }

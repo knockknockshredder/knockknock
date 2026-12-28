@@ -301,14 +301,7 @@ impl Render for Shredder {
             .flex()
             .flex_col()
             .map(|this| match self.page {
-                // A real run and its result stay on the files page until closed.
-                _ if self.shown_deletion().is_some() => this
-                    .child(self.render_files(short, cx))
-                    .when(self.log_open, |this| {
-                        this.child(self.render_terminal(if short { 170. } else { 250. }, cx))
-                    })
-                    .child(self.render_notices(cx))
-                    .child(self.render_footer(cx)),
+                // Also a run and its result, which wait here while Settings are open.
                 Page::Files => this
                     .child(self.render_files(short, cx))
                     .when(self.log_open, |this| {
@@ -316,7 +309,6 @@ impl Render for Shredder {
                     })
                     .child(self.render_notices(cx))
                     .child(self.render_footer(cx)),
-                // The settings themselves come in a later stage.
                 Page::Settings => this.child(self.render_settings(cx)),
             });
 

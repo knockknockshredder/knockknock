@@ -357,6 +357,10 @@ impl Shredder {
     }
 
     fn apply_setting(&mut self, op: Op, cx: &mut Context<Self>) {
+        // The run keeps the choices it began with, so the page must not claim others.
+        if self.running() && !matches!(op, Op::PathDisplay(_) | Op::AutoClearLog(_)) {
+            return;
+        }
         let Some(store) = self.settings_page.store.clone() else {
             return;
         };

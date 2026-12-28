@@ -198,7 +198,6 @@ async fn deletion_group_is_disabled_during_deletion(cx: &mut TestAppContext) {
         view.deletion = Some(deletion);
         view.show(Page::Settings, cx);
     });
-    // A running deletion forces the files view; the guard itself must still hold.
     app.read(cx, |view| {
         assert!(view.running());
         assert!(view.deleting());
@@ -207,6 +206,7 @@ async fn deletion_group_is_disabled_during_deletion(cx: &mut TestAppContext) {
         view.apply_setting(super::Op::Overwrite(DeletionMethod::LegacyThreePass), cx);
     });
     app.read(cx, |view| {
+        assert!(!view.settings_page.saving, "nothing may be on its way");
         assert_eq!(
             view.settings_page.current().overwrite_method,
             DeletionMethod::Automatic
