@@ -162,28 +162,6 @@ paths
 shredder
 ```
 
-The Tauri backend root registers these modules:
-
-```text
-commands
-native_ui_copy
-notifications
-pin
-progress
-tray
-vault
-```
-
-### `commands`
-
-Defines the Tauri-facing command layer.
-
-Its role is to:
-
-* accept typed IPC requests;
-* invoke the appropriate backend subsystem;
-* convert internal results/errors into frontend-facing results.
-
 ### `shredder`
 
 Contains the core destructive filesystem engine.
@@ -232,7 +210,7 @@ Contains browser detection, profile discovery, browser closing, and browser-data
 
 Handles storage/media information used by storage-aware behavior.
 
-### `pin`
+### `pin` (`crates/knockknock/src/core/pin/`)
 
 Handles:
 
@@ -241,9 +219,9 @@ Handles:
 * interactive lockout;
 * persisted lockout state.
 
-### `vault`
+### `vault` (`crates/knockknock/src/core/vault/`)
 
-Handles encrypted persistence of selected target information.
+Handles encrypted persistence of presets and their items.
 
 The vault contains target metadata.
 
@@ -252,27 +230,19 @@ It does not contain or encrypt the contents of the target files themselves.
 Content the vault no longer holds is overwritten with one pass of the deletion engine, not only unlinked (`knockknock-engine`'s `erase` module):
 
 * before the vault is removed, every temporary file is renamed to an erase name and the rename is synced, so none can be restored; if that fails, the vault is kept and the save or clear reports an error;
-* a save that replaced the vault but could not sync the replacement leaves the old content unerased, and the next successful save in the same run returns `saved_list_erase_failed`;
+* a save that replaced the vault but could not sync the replacement leaves the old content unerased, and the next successful save in the same run reports that old content was not erased;
 * an empty list is saved by renaming the vault to `.vault.json.erase-*.tmp`, syncing the rename, overwriting it and removing it; a missing vault loads as an empty list;
 * a non-empty list is replaced atomically, and the old content is then overwritten through a handle opened before the replacement;
 * nothing is overwritten until the rename or replacement was synced;
 * at the next unlock, a complete temporary file is restored if the vault is missing, and every other temporary or erase file is erased.
 
-PIN change, PIN removal, app reset and clearing the vault use the same code. A failed erase is returned as `saved_list_erase_failed` and never changes a deletion result.
+PIN change, PIN removal, app reset and clearing the vault use the same code. A failed erase is reported and never changes a deletion result.
 
-The list is saved when it changes. Targets whose root was removed leave the saved list; failed and not-started targets stay. An empty list removes the saved-list file. Removing the saved list does not remove the PIN or settings. See [LIMITATIONS.md](LIMITATIONS.md#encrypted-target-list) for what can remain.
+The saved preset list is saved when it changes. Items whose root was removed leave the saved preset list; failed and not-started items stay. An empty preset list removes the saved-list file. Removing the saved-list file does not remove the PIN or settings. See [LIMITATIONS.md](LIMITATIONS.md#encrypted-target-list) for what can remain.
 
 ### `paths`
 
 Defines where KnockKnock-managed persistent application data is stored.
-
-### `tray`
-
-Provides system-tray integration and tray actions.
-
-### `notifications`
-
-Provides local application notifications.
 
 ## Target Persistence
 
@@ -291,10 +261,9 @@ The path resolver creates this directory and treats an unwritable application lo
 The directory is used for application-managed persistent state including:
 
 * PIN-related state;
-* encrypted target persistence;
+* encrypted preset persistence (`vault.json`);
 * cleanup journal;
-* settings;
-* WebView data.
+* settings.
 
 This storage model does not imply that the operating system keeps no external records of KnockKnock's execution.
 
@@ -302,47 +271,45 @@ See [LIMITATIONS.md](LIMITATIONS.md).
 
 ## Application Startup
 
-At startup, the Rust application:
+At startup, the application:
 
-1. resolves the portable application-data directory;
-2. treats failure to obtain a writable data location as fatal;
-3. restores persisted PIN lockout state;
-4. prepares WebView data storage;
-5. initializes the Tauri application;
-6. registers tray integration;
-7. registers IPC commands;
-8. creates or configures the main window according to the platform.
+1. resolves the portable application-data directory (`DataDir::portable()`) and locks it; a second copy or an unwritable location is a startup error;
+2. builds the core `Session` (`PinStore`, `PresetStore`, `Reviews`, `Runner`, `Scanner`, `Computer`) for that data folder;
+3. initializes the GPUI application, assets, and theme;
+4. creates the main window with the `Shredder` view;
+5. installs tray integration unless the driver/self-check path disables it;
+6. determines the initial gate off the interface thread (`Session::gate`): first start, locked, list without PIN, open, or a failure.
 
-Tray initialization is treated as non-essential and does not prevent startup if it fails.
+Lockout state is persisted in the data folder and is read by the PIN store when attempts are checked; it is not kept only in memory.
 
 ## PIN and Unlock Flow
 
-When a PIN is configured, the application gates access through PIN verification.
+When a PIN is configured, the interface gates access through the gate screen and the core `PinStore`.
 
 The PIN design includes:
 
 * local PIN verification;
 * persistent failed-attempt lockout state;
-* use of the PIN in persisted-target encryption/key-derivation workflows;
+* use of the PIN in persisted-preset encryption/key-derivation workflows;
 * explicit rekey behavior when the PIN changes.
 
-A PIN change spans two files, so it has a recorded middle state. The new hash is written first; while a saved list exists, `pin.json` keeps the previous hash and the salt of the list beside it until the re-encrypted list is durably in place. If the change is interrupted, the next PIN check or list save settles it from the disk alone: a list with the recorded salt is still under the previous PIN, so the previous hash is restored; otherwise the new hash stays. Only one PIN is accepted at any time. A list that cannot be read leaves the change unsettled and no PIN is accepted. Settling and saving the list share one lock with the change. The PIN files are written to a temporary file, synced, renamed and the rename synced; the replaced content of `pin.json` is then overwritten, and reset and PIN removal erase `pin.json` and its leftover copies, all best effort.
+A PIN change spans two files, so it has a recorded middle state. The new hash is written first; while a saved preset list exists, `pin.json` keeps the previous hash and the salt of the list beside it until the re-encrypted list is durably in place. If the change is interrupted, the next PIN check or list save settles it from the disk alone: a list with the recorded salt is still under the previous PIN, so the previous hash is restored; otherwise the new hash stays. Only one PIN is accepted at any time. A list that cannot be read leaves the change unsettled and no PIN is accepted. Settling and saving the list share one lock with the change. The PIN files are written to a temporary file, synced, renamed and the rename synced; the replaced content of `pin.json` is then overwritten, and reset and PIN removal erase `pin.json` and its leftover copies, all best effort.
 
-Frontend PIN dialogs are user-interface gates.
+The gate and other PIN dialogs are user-interface gates.
 
-The Rust backend remains responsible for actual PIN validation.
+The `PinStore` in `src/core/` remains responsible for actual PIN validation and for issuing the `Authorized` proof that preset and run operations require.
 
-## Persisted Target Writer
+## Persisted Preset List
 
-The frontend maintains an encrypted target-persistence workflow coordinated with the backend.
+The `PresetStore` maintains the presets in memory and, when a PIN is on, their encrypted saved copy in `vault.json`.
 
-The persistence layer tracks revisions so that target changes can be written in a controlled order.
+The persistence layer tracks revisions so that preset changes can be written in a controlled order.
 
 Important design goals include:
 
-* avoiding interleaved target-list writes;
+* avoiding interleaved preset-list writes;
 * avoiding stale writes after PIN changes;
-* ensuring a pending target list is durably saved before destructive execution when persistence is active;
+* ensuring a pending preset list is durably saved before destructive execution when persistence is active (`Runner` flushes the presets before taking a review);
 * failing the destructive operation if the required final persistence checkpoint fails.
 
 ## Destructive Root Execution
