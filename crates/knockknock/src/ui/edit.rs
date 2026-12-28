@@ -287,8 +287,12 @@ impl Shredder {
         }
         // GPUI's Windows dialog follows shortcuts to their targets.
         #[cfg(windows)]
+        let picked = crate::core::picker::pick(folders);
+        #[cfg(windows)]
         cx.spawn(async move |this, cx| {
-            let answer = crate::core::picker::pick(folders);
+            let answer = picked
+                .await
+                .unwrap_or_else(|_| Err("the dialog ended without an answer".to_owned()));
             this.update(cx, |this, cx| this.picked(answer, dest, cx))
         })
         .detach();

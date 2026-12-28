@@ -14,8 +14,8 @@ TITLE = "KnockKnock"
 APP_ID = "org.knockknockapp.shredder"
 
 
-def run(*command):
-    result = subprocess.run(command, capture_output=True, text=True, timeout=60)
+def run(*command, env=None):
+    result = subprocess.run(command, capture_output=True, text=True, timeout=60, env=env)
     if result.returncode:
         raise RuntimeError(f"{command[0]} failed ({result.returncode}): {result.stderr.strip()[-500:]}")
     return result.stdout
@@ -295,6 +295,21 @@ class Windows(System):
 
     def cancel(self, dialog):
         self.user32.PostMessageW(dialog, 0x10, 0, 0)  # WM_CLOSE
+
+    def choose(self, dialog, path):
+        """Puts the path into the dialog's name box and presses its main button."""
+        box = self.user32.GetDlgItem(dialog, 1148)  # cmb13, the file name
+        text = self.ctypes.c_wchar_p(str(path.resolve()))
+        self.user32.SendMessageW(box, 0x0C, 0, text)  # WM_SETTEXT
+        self.user32.PostMessageW(dialog, 0x111, 1, 0)  # WM_COMMAND, IDOK
+
+    def shortcut(self, link, target):
+        run(
+            "pwsh", "-NoProfile", "-Command",
+            "$s = (New-Object -ComObject WScript.Shell).CreateShortcut($env:LINK);"
+            "$s.TargetPath = $env:TARGET; $s.Save()",
+            env=dict(os.environ, LINK=str(link.resolve()), TARGET=str(target.resolve())),
+        )  # fmt: skip
 
 
 def current(name, pid):

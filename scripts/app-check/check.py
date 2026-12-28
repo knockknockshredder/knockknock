@@ -127,16 +127,38 @@ def find_box(session, real):
     return how
 
 
+def open_file_dialog(session):
+    session.driver.send("click label:Add")
+    session.driver.send("click label:Files")
+    until(lambda: session.system.dialogs(), "the file dialog")
+    time.sleep(2)  # let it take the keyboard
+    return session.system.dialogs()[0]
+
+
 def file_dialog(session):
     driver, system = session.driver, session.system
-    driver.send("click label:Add")
-    driver.send("click label:Files")
-    until(lambda: system.dialogs(), "the file dialog")
-    time.sleep(2)  # let it take the keyboard
-    system.cancel(system.dialogs()[0])
+    system.cancel(open_file_dialog(session))
     until(lambda: not system.dialogs(), "the file dialog to close")
     driver.send("find id:find")
     return "opened and cancelled, the app still answers"
+
+
+def shortcut_pick(session, out):
+    """Windows: picking a shortcut adds the shortcut, not the file it points to."""
+    driver, system = session.driver, session.system
+    folder = Path(demo_folder(out)) / "shortcut"
+    folder.mkdir(exist_ok=True)
+    # "court" passes the filter an earlier check typed.
+    target, link = folder / "court-target.txt", folder / "court-link.lnk"
+    target.write_text("target")
+    system.shortcut(link, target)
+    system.choose(open_file_dialog(session), link)
+    until(lambda: not system.dialogs(), "the file dialog to close")
+    rows = lambda: " | ".join(driver.labels("role:button within=list"))
+    until(lambda: "court-" in rows(), f"the picked file in the list: {rows()}")
+    if link.name not in rows() or target.name in rows():
+        raise RuntimeError(f"the wrong file was added: {rows()}")
+    return "the list shows the shortcut itself"
 
 
 def mac_file_dialog(session):
@@ -296,6 +318,8 @@ def main():
             mac_buttons(session, checks)
         else:
             checks.run("file_dialog", lambda: file_dialog(session))
+            if args.system == "windows":
+                checks.run("shortcut_pick", lambda: shortcut_pick(session, args.out))
             if args.system == "wayland":
                 wayland_buttons(session, checks)
             elif args.input:
