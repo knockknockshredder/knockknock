@@ -37,7 +37,7 @@ The `knockknock` crate is split in two: `src/core/` holds every rule (PIN, prese
                     core API
                         │
 ┌───────────────────────▼─────────────────────┐
-│            Core (crates/knockknock)        │
+│            Core (crates/knockknock)         │
 │                    src/core/                │
 │                                             │
 │  review / run / scan                        │
@@ -104,8 +104,7 @@ crates/
         ├── erase/
         ├── shredder/
         ├── trash/
-        ├── paths.rs
-        └── validation.rs
+        └── paths.rs
 
 scripts/
 ├── package-linux.sh
@@ -150,7 +149,7 @@ Security-sensitive checks must also exist in `src/core/` and the deletion engine
 * `steps` - shared write and erase steps for PIN files and the saved preset list.
 * `vault` - the presets in memory and their encrypted saved copy, opened and saved under the PIN proof.
 
-## Rust Backend Modules
+## Engine, PIN and Vault Modules
 
 The engine crate registers these modules:
 
@@ -158,8 +157,10 @@ The engine crate registers these modules:
 browser
 cleanup
 drive
+erase
 paths
 shredder
+trash
 ```
 
 ### `shredder`
@@ -329,7 +330,7 @@ The execution layer is responsible for:
 
 Selected roots may be on any local drive and do not have to be inside the home folder. On Windows, fixed, removable and RAM drives are accepted; network, CD-ROM and unrecognised drives are refused. A network location is refused, including a `subst` letter that points to a share, and a volume mounted inside a selected folder is refused whatever the protection setting. A drive or filesystem root is a mount root: it can be selected only with [Protect System Files](#protect-system-files) off.
 
-The frontend sends only the targets and browser profiles captured when the confirmation opened. Targets added later stay in the list and are not sent.
+A run takes only the items and browser profiles captured in the review when the confirmation opened. Items added later stay in the preset and are not part of the run.
 
 Platform-specific filesystem adapters provide the native operations required to enforce the execution model.
 
@@ -337,9 +338,9 @@ Platform-specific filesystem adapters provide the native operations required to 
 
 `trash` lists the current user's bin on each local drive or volume: `$Recycle.Bin/<SID>` on Windows, the XDG home trash and `.Trash/<uid>` / `.Trash-<uid>` on Linux, `~/.Trash` and `.Trashes/<uid>` on macOS. Network filesystems are left out. An unreadable bin is reported as unreadable, never as empty, and does not stop the others.
 
-The frontend sends only drive and item ids. `shred_trash` lists the bins again and deletes an id only if it still names an item directly inside the user's own bin. On Linux and macOS an id includes the file's inode and change time, so a new item under an old name does not match.
+A review holds only drive and item ids. The run lists the bins again and deletes an id only if it still names an item directly inside the user's own bin. On Linux and macOS an id includes the file's inode and change time, so a new item under an old name does not match.
 
-Each item runs through the same root execution as a selected file. A link that is itself a bin item is removed, never followed; this target kind cannot be sent over IPC. An item's record (`$I…`, `info/*.trashinfo`) is deleted in a second run only after its content is gone, so a failed or stopped item keeps its record. Stop does not apply to that second run. Result paths follow the log masking setting; free-space cleanup takes the real paths first. The bin folders and `desktop.ini` stay. `directorysizes` on Linux is deleted when anything was; `.DS_Store` on macOS only once nothing else is left in that folder.
+Each item runs through the same root execution as a selected file. A link that is itself a bin item is removed, never followed; this target kind cannot come from a preset. An item's record (`$I…`, `info/*.trashinfo`) is deleted in a second run only after its content is gone, so a failed or stopped item keeps its record. Stop does not apply to that second run. Result paths follow the log masking setting; free-space cleanup takes the real paths first. The bin folders and `desktop.ini` stay. `directorysizes` on Linux is deleted when anything was; `.DS_Store` on macOS only once nothing else is left in that folder.
 
 ## Single-File Deletion Pipeline
 
@@ -541,7 +542,7 @@ The journal is a destructive-workflow recovery mechanism.
 
 It is not a deleted-file recovery system.
 
-The journal records the trusted parent path in plaintext — metadata required to locate and recover a renamed entry. It contains target metadata, not target file contents. On Unix, journal files are created with owner-only permissions (0600); on Windows, access control relies on the configured KnockKnock data directory ACLs. Replaced journal content is overwritten, best effort, like the saved target list.
+The journal records the trusted parent path in plaintext — metadata required to locate and recover a renamed entry. It contains target metadata, not target file contents. On Unix, journal files are created with owner-only permissions (0600); on Windows, access control relies on the configured KnockKnock data directory ACLs. Replaced journal content is overwritten, best effort, like the saved preset list.
 
 ### Recovery
 
@@ -565,12 +566,12 @@ profile discovery / selection
       ↓
 explicit destructive confirmation
       ↓
-backend browser-data processing
+browser-data processing in the engine
 ```
 
-Before deleting browser data, the backend closes the selected browser and confirms it has exited. Closing the browser also closes its other profiles.
+Before deleting browser data, KnockKnock closes the selected browser and confirms it has exited. Closing the browser also closes its other profiles.
 
-The backend:
+The engine:
 
 * asks the browser to quit, waits for it to exit, and ends it if it does not;
 * ends only processes whose executable lies in a recognised installation of that browser and whose owner is the current user, matching by executable path rather than name;
@@ -596,7 +597,7 @@ Storage classification is advisory and platform-dependent.
 
 It does not provide proof about the physical storage device behind every virtual or layered filesystem.
 
-For the Legacy 3-pass method, backend checks are authoritative: a target on a volume not confirmed as a magnetic HDD fails before that target is changed, while other targets continue. A classifier error fails closed.
+For the Legacy 3-pass method, the engine's checks are authoritative: a target on a volume not confirmed as a magnetic HDD fails before that target is changed, while other targets continue. A classifier error fails closed.
 
 ## Progress and Errors
 
