@@ -2,9 +2,8 @@
 
 KnockKnock is an open-source local data deletion utility for Windows, macOS, and Linux.
 
-**Stack:** Tauri 2 / Rust backend + React 19 / TypeScript frontend  
-**Package manager:** pnpm 10  
-**Rust:** edition 2021, minimum version 1.86
+**Stack:** Rust; interface with GPUI through `gpui-kit`  
+**Rust:** edition 2021, minimum version 1.100 (engine crate: 1.86)
 
 This repository contains destructive filesystem code. Treat changes that affect deletion, path validation, browser cleanup, persistence, authentication, recovery, or privilege boundaries as security-critical.
 
@@ -26,9 +25,8 @@ Use:
 - `LIMITATIONS.md` — storage/filesystem limitations and non-guarantees
 - `SECURITY.md` — vulnerability reporting and security design principles
 - `CONTRIBUTING.md` — development workflow and contribution requirements
-- `package.json` — frontend commands and JavaScript dependencies
-- `src-tauri/Cargo.toml` — Rust version, crate metadata, and Rust dependencies
-- `src-tauri/tauri.conf.json` — application/bundle configuration
+- `crates/*/Cargo.toml` — Rust version, crate metadata, and dependencies
+- `scripts/package-*` — application packages
 
 If documentation and implementation disagree, do not silently choose one. Determine which is stale and update the appropriate source in the same change.
 
@@ -46,7 +44,7 @@ If documentation and implementation disagree, do not silently choose one. Determ
 - Prefer explicit typed state over stringly typed control flow.
 - Do not weaken validation, error handling, confirmation, or fail-closed behavior for convenience.
 - Read every file before editing it.
-- Inspect related manifests/configuration when a change affects dependencies, packaging, Tauri plugins, permissions, IPC, or build behavior.
+- Inspect related manifests/configuration when a change affects dependencies, packaging, permissions, or build behavior.
 
 ## Public repository rules
 
@@ -69,9 +67,9 @@ Repository-level `AGENTS.md` files are public engineering documentation. Local o
 
 ## Architecture boundaries
 
-### Rust backend
+### Engine and core
 
-Rust owns security-sensitive and destructive behavior, including:
+`crates/knockknock-engine` deletes and has no interface dependency. `crates/knockknock/src/core` holds every rule of the app, has no GPUI in it, and is the only part that names the engine. Together they own security-sensitive and destructive behavior, including:
 
 - target validation
 - filesystem traversal and no-follow handling
@@ -79,20 +77,21 @@ Rust owns security-sensitive and destructive behavior, including:
 - drive/media detection
 - browser-profile filesystem operations
 - PIN verification and lockout behavior
-- encrypted target persistence
+- presets and their encrypted saved copy
+- what a confirmed review covers
 - cleanup journal and recovery
 - privilege elevation
 - platform-specific filesystem operations
 
-Do not implement destructive filesystem logic in React.
+Do not implement destructive filesystem logic or safety rules in `ui/`. When a PIN is on, the core checks it where a deletion starts and stops, not only in a dialog.
 
 Use stable Rust and avoid `unsafe` unless platform integration genuinely requires it. Every `unsafe` block must document its safety assumptions.
 
-### React frontend
+### Interface
 
-React owns normal human-facing application copy and presentation.
+`crates/knockknock/src/ui` owns normal human-facing application copy and presentation.
 
-The frontend is responsible for:
+It is responsible for:
 
 - target review UI
 - destructive confirmation
@@ -101,25 +100,18 @@ The frontend is responsible for:
 - user-facing error and warning copy
 - progress presentation
 - PIN dialogs
-- local notifications initiated through the normal frontend flow
+- tray, menu, and notifications
 
-Rust IPC should return structured data, stable IDs/codes, and optional technical diagnostics rather than complete UI prose.
+Long work runs off the interface thread, and long lists are virtualized. The log shows only steps the engine reported.
 
-Native startup/tray UI is an intentional exception because it exists outside the normal React surface.
+### Between core and interface
 
-### IPC
-
-For data crossing Tauri IPC:
-
-- prefer serializable enums/DTOs over display strings
-- use stable error/warning/reason codes
-- preserve structured context needed by the frontend
-- do not expose Rust `Display` output as the primary user-facing error message
+- the core returns structured data, enums, and stable codes, not complete interface prose
+- preserve the structured context the interface needs
+- do not show Rust `Display` output as the primary user-facing error message
 - keep technical details separate from presentation copy
-- every `#[tauri::command]` must be registered in the application's handler
-- async commands should use owned request data
 
-Internal identifiers such as command names, event IDs, or legacy internal field names do not need cosmetic renaming unless the task explicitly targets them.
+Legacy internal names do not need cosmetic renaming unless the task explicitly targets them.
 
 ## Destructive-operation invariants
 
@@ -135,7 +127,7 @@ Before modifying destructive execution, read:
 The following invariants must hold:
 
 - Destructive execution operates only on explicitly selected targets.
-- Backend validation is authoritative; frontend validation alone is insufficient.
+- Validation in the core and engine is authoritative; validation in the interface alone is insufficient.
 - Path protection and identity checks run in the execution path itself, immediately before deletion, not only when a target is added.
 - System locations are protected by default. Only the user's stored setting can lift that protection.
 - Links/reparse points must not redirect destructive execution to unintended targets.
@@ -191,7 +183,7 @@ Browser cleanup must remain scoped to user-selected local profiles/data.
 - Do not silently expand the selected data categories.
 - Do not imply that local cleanup removes cloud-synchronized or remote account data.
 - Do not touch OS-managed credential/keychain stores unless explicitly supported and reviewed.
-- Browser product names, profile names, and paths are data; explanatory prose belongs in the frontend.
+- Browser product names, profile names, and paths are data; explanatory prose belongs in the interface.
 
 ## PIN and persisted target data
 
@@ -210,47 +202,37 @@ Browser cleanup must remain scoped to user-selected local profiles/data.
 
 ## Native UI exceptions
 
-Some human-facing strings must remain outside React:
+Some human-facing strings are shown outside the window:
 
-- system tray labels
-- tray tooltip
-- tray-generated notifications
-- fatal startup dialog shown before the WebView is usable
+- system tray labels and tooltip
+- notifications
+- fatal startup dialog shown when no window can be opened
 - package/application metadata
 
-Keep this copy centralized where practical. Do not scatter normal application prose through backend business logic.
+Keep this copy centralized where practical. Do not scatter normal application prose through the core.
 
 ## Development commands
 
-`package.json` is the source of truth.
-
 ```bash
-pnpm install
-pnpm dev          # Vite frontend development server
-pnpm tauri dev    # Desktop application in development mode
-pnpm build        # TypeScript compile + Vite production build
-pnpm test         # Rust tests + Vitest
-pnpm lint         # TypeScript type checking
-pnpm tauri build  # Native production build
+cargo run -p knockknock
+cargo test -p knockknock
+cargo test -p knockknock-engine
+cargo fmt --all --check
 ```
 
-Rust-specific checks. The engine belongs to the workspace in the repository
-root, the Tauri app to the one in `src-tauri/`:
+Try the app with made-up data, without touching real files:
 
 ```bash
-cargo test -p knockknock-engine -- --test-threads=1
-cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
-cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
+cargo run -p knockknock --features driver -- --demo <empty folder>
 ```
+
+The `driver` feature is for development and must never be in a release build.
 
 Clippy must pass without warnings:
 
 ```bash
-cargo clippy -p knockknock-engine --all-targets -- -D warnings
-cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets -- -D warnings
+cargo clippy --workspace --all-targets -- -D warnings
 ```
-
-Do not claim that `pnpm lint` runs ESLint or Clippy unless `package.json` actually does so.
 
 ## Testing
 
@@ -327,7 +309,7 @@ Changes to any of the following require checking whether documentation must also
 - crash recovery
 - cancellation
 - privilege elevation
-- IPC architecture
+- boundary between core and interface
 - platform support
 
 Do not duplicate detailed architecture in this file. Update the authoritative document instead.
@@ -336,11 +318,9 @@ Do not duplicate detailed architecture in this file. Update the authoritative do
 
 Do not assume a dependency or plugin is installed.
 
-Verify `package.json` or `Cargo.toml` first.
+Verify `Cargo.toml` first.
 
 Adding a new dependency requires a concrete benefit. Prefer existing platform/library capabilities when they are sufficient.
-
-For Tauri plugins, verify all required integration points for the installed plugin version rather than relying on remembered setup steps.
 
 ## Recommended tools
 
@@ -349,7 +329,7 @@ Optional. They help agents work faster and catch common mistakes.
 | Tool | Use it for |
 |---|---|
 | [CodeGraph](https://github.com/colbymchenry/codegraph) | Finding callers and the impact of a change |
-| [jscpd](https://github.com/kucherenko/jscpd) | Finding copied code: `npx jscpd src-tauri/src` |
+| [jscpd](https://github.com/kucherenko/jscpd) | Finding copied code: `npx jscpd crates` |
 | [cargo-deny](https://github.com/EmbarkStudios/cargo-deny) | Known vulnerabilities and licenses in Rust dependencies |
 | [stop-slop](https://github.com/hardikpandya/stop-slop) | Editing the README, changelog, docs, and release notes |
 
@@ -357,15 +337,12 @@ Read the findings before acting on them. Some repetition in tests and platform c
 
 When editing text, never remove words that limit a claim, such as "may", "most", or "cannot confirm".
 
-## Tauri-specific checks
+## Interface checks
 
-- `src-tauri/src/main.rs` should remain a thin entry point; application setup belongs in the library.
-- Every Tauri command must be registered.
-- Managed state types must match the type registered with `.manage()`.
-- Use interior mutability only when shared state actually needs mutation.
-- Errors crossing IPC must be serializable structured data.
-- Do not add Tauri filesystem/shell permissions or plugins that the current architecture does not need.
-- Preserve the configured production WebView origin behavior and CSP unless the task explicitly requires changing them.
+- `crates/knockknock/src/main.rs` should remain a thin entry point.
+- Use only `gpui-kit` for the interface.
+- Nothing animates at rest, and reduced motion is respected.
+- Every control has a keyboard path, a visible focus, and a name for screen readers.
 
 ## Completion standard
 
