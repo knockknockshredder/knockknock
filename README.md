@@ -53,33 +53,33 @@ This distinction matters:
 - **Free-space cleanup does not guarantee physical erasure.** It is off by default and asks the operating system to trim free space on an affected volume after deletion. The drive controller and the operating system still manage the underlying flash.
 - **KnockKnock has no Undo.** Once processing begins, already processed targets are not restored by cancelling the operation.
 
-> **Recommended:** for sensitive data stored on modern SSDs, full-disk encryption such as BitLocker, FileVault, or LUKS provides substantially stronger protection than relying on file-level overwrite alone - particularly when encryption was enabled before the sensitive data was written.
+> **Recommended:** for sensitive data stored on modern SSDs, full-disk encryption such as BitLocker, FileVault, or LUKS provides substantially stronger protection than relying on file-level overwrite alone — particularly when encryption was enabled before the sensitive data was written.
 
 ---
 
 ## Features
 
-- **Presets** - keep named presets containing files, folders, browser profiles, and the Recycle Bin or Trash.
-- **Files and folders** - add individual files or directory targets to a preset for deletion.
-- **Deletion methods** - Automatic (one logical overwrite pass) and Legacy 3-pass (HDD-only compatibility), selected in Settings.
-- **Write checks** - off, spot, or full final-state read-back after the overwrite, selected in Settings.
-- **Recycle Bin / Trash** - add the current user's Recycle Bin or Trash to a preset. See [LIMITATIONS.md](LIMITATIONS.md#recycle-bin-and-trash).
-- **Browser cleanup** - detects supported browser profiles and can add selected local browser profile data to a preset.
-- **Per-item results** - each item is processed on its own; one failure does not stop the rest, and failures stay listed with a path and reason.
-- **Review before deletion** - the confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
-- **Protect system files** - on by default; covers the running system and other accounts on it, the home folder, and mount roots. A second system on another drive is not covered. KnockKnock's own program and data folder are always refused. See [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) for the exact protected and unprotected places.
-- **Optional free-space cleanup** - off by default; asks the operating system to trim free space on affected volumes after deletion, without changing deletion results.
-- **Cross-platform** - Windows, macOS, and Linux.
-- **Storage-aware behavior** - media detection gates the Legacy 3-pass method to confirmed magnetic HDD storage.
-- **Saved presets** - without a PIN, presets last until the app closes. With a PIN on, presets are saved encrypted in the data folder.
-- **PIN protection** - optional local PIN. When a PIN is on, it is needed to open the app, to start deletion, to stop a deletion, and to turn the PIN off.
-- **System tray** - quick access to actions such as showing the window, deleting selected items, clearing the clipboard, opening Settings, and quitting.
-- **Cancellation handling** - stops further overwrite work while preserving destructive cleanup semantics for already processed targets.
-- **Crash recovery** - interrupted deletions are detected on the next start and unfinished items can be shown.
-- **Hard-link blocking** - targets with multiple hard links are refused.
-- **Log path display** - optional numbered or partially hidden file paths in operation logs.
-- **Real-time progress** - per-file progress and status during deletion.
-- **Administrator retry** - on Windows, items that fail because of permissions can be offered for retry as administrator.
+- **Presets** — keep named presets containing files, folders, browser profiles, and the Recycle Bin or Trash; an item in several presets is deleted once.
+- **Files and folders** — add individual files or directory targets to a preset for deletion.
+- **Deletion methods** — Automatic (one logical overwrite pass) and Legacy 3-pass (HDD-only compatibility), selected in Settings.
+- **Write checks** — off, spot, or full final-state read-back after the overwrite, selected in Settings.
+- **Recycle Bin / Trash** — a preset can include the current user's bin on local drives, deleted the same way as selected files. No system "empty bin" call is used. See [LIMITATIONS.md](LIMITATIONS.md#recycle-bin-and-trash).
+- **Browser cleanup** — detects supported browser profiles, closes the selected browser and its other profiles, then deletes the local browser data.
+- **Per-item results** — each item is processed on its own; one failure does not stop the rest, and failures stay listed with a path and reason.
+- **Review before deletion** — the confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
+- **Protect system files** — on by default; covers the running system and other accounts on it, the home folder, and mount roots. A second system on another drive is not covered. KnockKnock's own program and data folder are always refused. See [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) for the exact protected and unprotected places.
+- **Optional free-space cleanup** — off by default; asks the operating system to trim free space on affected volumes after deletion, without changing deletion results.
+- **Cross-platform** — Windows, macOS, and Linux.
+- **Storage-aware behavior** — media detection gates the Legacy 3-pass method to confirmed magnetic HDD storage.
+- **Saved presets** — without a PIN, presets last until the app closes. With a PIN on, presets are saved encrypted with AES-256-GCM in the data folder.
+- **PIN protection** — optional local PIN. When a PIN is on, it is needed to open the app, to start deletion, to stop a deletion, and to change it or turn it off. Wrong tries lead to growing waits that survive a restart.
+- **System tray** — quick access to actions such as showing the window, deleting selected items, clearing the clipboard, opening Settings, and quitting.
+- **Cancellation handling** — stops further overwrite work while preserving destructive cleanup semantics for already processed targets.
+- **Crash recovery** — journal-based: a deletion interrupted after a file was renamed is finished at the next start; what cannot be finished is listed with a reason.
+- **Hard-link blocking** — targets with multiple hard links are refused.
+- **Log path display** — optional numbered or partially hidden file paths in operation logs.
+- **Real-time progress** — per-file progress and status during deletion.
+- **Administrator retry** — on Windows, items that fail because of permissions can be offered for retry as administrator.
 
 ---
 
@@ -87,12 +87,16 @@ This distinction matters:
 
 KnockKnock can detect supported installations and profiles for:
 
-- Chrome
+- Chrome, including Beta and Canary
 - Firefox
-- Edge
-- Brave
+- Edge, including Beta
+- Brave, including Beta
+- Opera, including Next
+- Vivaldi
+- Tor Browser
+- Chromium
 
-Browser cleanup can target selected local browser profile data.
+A browser profile in a preset covers its cache, cookies, history, and saved passwords. Extensions and the rest of the profile are not deleted.
 
 Safari browser cleanup is not currently exposed because KnockKnock does not yet have a reliable running-state policy for Safari.
 
@@ -107,10 +111,10 @@ KnockKnock offers two deletion methods. Both overwrite the file's data and then 
 | Method            | Passes | Behavior                                                                       |
 | ----------------- | -----: | ------------------------------------------------------------------------------ |
 | **Automatic**     |      1 | One pseudorandom logical overwrite pass before removal. Works on any local storage. |
-| **Legacy 3-pass** |      3 | Fixed zeros, ones, random sequence. Available only for confirmed magnetic HDD storage. |
+| **Legacy 3-pass** |      3 | Fixed zeros → ones → random sequence. Available only for confirmed magnetic HDD storage. |
 
 - **Automatic** is the default and recommended method. It performs one pseudorandom logical overwrite pass before removal and requires no media classification.
-- **Legacy 3-pass** is a compatibility mode for confirmed magnetic HDD storage. It writes the fixed zeros, ones, random sequence, reflecting the historical DoD 5220.22-M three-pass practice. It is presented as a compatibility option only - not as a certification or as a claim of physical-erasure assurance. Each target's storage is validated before that target is changed; a target on a volume not confirmed as a magnetic HDD fails, while other targets continue. A volume whose media cannot be classified fails closed, and none of its targets are changed.
+- **Legacy 3-pass** is a compatibility mode for confirmed magnetic HDD storage. It writes the fixed zeros → ones → random sequence, reflecting the historical DoD 5220.22-M three-pass practice. It is presented as a compatibility option only — not as a certification or as a claim of physical-erasure assurance. Each target's storage is validated before that target is changed; a target on a volume not confirmed as a magnetic HDD fails, while other targets continue. A volume whose media cannot be classified fails closed, and none of its targets are changed.
 
 KnockKnock exposes no arbitrary pass counts, pattern selection, or pass-repeat options. The pass sequence is fixed per method.
 
@@ -120,11 +124,11 @@ KnockKnock exposes no arbitrary pass counts, pattern selection, or pass-repeat o
 
 ## Write Check
 
-The write check reads back data from the final logical file range after the last overwrite pass. It checks the write result - that the expected data can be read back through the same logical storage interface. Choose the write check in **Settings**.
+The write check reads back data from the final logical file range after the last overwrite pass. It checks the write result — that the expected data can be read back through the same logical storage interface. Choose the write check in **Settings**.
 
-- **Off** - skips read-back after the overwrite.
-- **Spot** - checks the final overwrite at distributed locations. Small files are checked in full.
-- **Full** - reads back the entire final logical file range.
+- **Off** — skips read-back after the overwrite.
+- **Spot** — checks the final overwrite at distributed locations. Small files are checked in full.
+- **Full** — reads back the entire final logical file range.
 
 > The write check runs once, after the last pass. It verifies the write result, not physical-media erasure. It does not prove that inaccessible physical blocks, filesystem metadata, or other copies of the data no longer exist.
 
@@ -136,7 +140,7 @@ The write check reads back data from the final logical file range after the last
 
 Download the latest release from the [Releases page](https://github.com/knockknockshredder/knockknock/releases/latest).
 
-| Platform                | Release file                                   | Run                                                         |
+| Platform                | Release file                          | Run                                                         |
 | ----------------------- | ---------------------------------------------- | ----------------------------------------------------------- |
 | **Windows x64**         | `KnockKnock-Shredder-windows-x64.exe`          | Place in a writable folder and run                          |
 | **macOS Apple Silicon** | `KnockKnock-Shredder-macos-arm64.dmg`          | Open the DMG and drag `KnockKnock Shredder.app` to a writable folder |
@@ -154,7 +158,7 @@ Windows SmartScreen may warn about the current unsigned build.
 
 1. Open the `.dmg`.
 2. Drag `KnockKnock Shredder.app` to a writable folder.
-3. macOS may block the first launch because the build is not notarized by Apple. If it does, open **System Settings > Privacy & Security** and choose **Open Anyway**.
+3. macOS may block the first launch because the build is not notarized by Apple. If it does, open **System Settings → Privacy & Security** and choose **Open Anyway**.
 
 #### Linux
 
@@ -171,7 +175,7 @@ chmod +x KnockKnock-Shredder-linux-x64.AppImage
 
 1. **Launch KnockKnock.**
 2. **Create or open a preset.**
-3. **Add targets** - files, folders, browser profiles, or the Recycle Bin / Trash.
+3. **Add items** — files, folders, browser profiles, or the Recycle Bin / Trash. Files and folders can also be dragged into the window.
 4. **Review the preset.**
 5. **Choose deletion method and write check in Settings if needed.**
 6. **Confirm the destructive operation.** The confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
@@ -181,7 +185,7 @@ If you used an older KnockKnock version with one saved list, that list is import
 
 > Files and folders on a local drive can be added; they do not have to be inside your home folder. On Windows, fixed, removable and RAM drives can be processed. A whole drive or filesystem root can be selected only with **Protect system files** off; its contents are deleted and the root stays. Network locations and volumes mounted inside a selected folder are refused.
 
-> The confirmation covers the targets shown when the confirmation opens. Items changed later are not part of that confirmation.
+> The confirmation covers the items shown when it opens. Items added later stay in the preset and are not deleted. Only the Recycle Bin or Trash items found by then are deleted; items added to the bin later stay.
 
 > Symlinks are rejected as a safety measure.
 
@@ -206,11 +210,11 @@ When a PIN is on:
 - the PIN is needed to open the app;
 - the PIN is needed to start deletion;
 - the PIN is needed to stop a deletion;
-- the PIN is needed to turn the PIN off.
+- the PIN is needed to change it or turn it off.
 
 When a PIN is off, presets last until the app closes.
 
-The PIN is stored locally as a hash. After failed attempts, PIN entry is locked for a wait period. The lockout state persists across application restarts.
+The PIN is stored locally as a hash. The fifth wrong try starts a wait of 30 seconds; each further wrong try doubles it, up to 5 minutes. A damaged lockout file locks PIN entry for 24 hours. The wait persists across application restarts and also applies to stopping a deletion.
 
 > The application lockout is intended to slow interactive guessing through KnockKnock. It should not be treated as a substitute for operating-system or full-disk encryption.
 
@@ -224,10 +228,11 @@ The saved copy is encrypted using:
 
 - AES-256-GCM
 - PBKDF2-SHA256 key derivation
+- 1,000,000 PBKDF2 iterations
 
 After unlocking KnockKnock with the configured PIN, saved presets can be restored.
 
-The saved copy is updated when presets change. When there are no presets to save, the saved preset file is removed; your PIN and settings stay. Successfully deleted items leave the saved presets; failed and not-started items can remain so you can retry them. Earlier copies [may remain](LIMITATIONS.md#encrypted-target-list).
+The saved copy is updated when presets change. When there are no presets to save, the saved preset file is removed; your PIN and settings stay. Successfully deleted items leave the saved presets; failed and not-started items stay so you can retry them. Earlier copies [may remain](LIMITATIONS.md#encrypted-target-list).
 
 > The encrypted saved copy protects **KnockKnock's persisted preset information**. It does not move the target files into an encrypted container or encrypt the contents of those files.
 
@@ -245,20 +250,20 @@ Tray actions include showing the window, deleting selected items, clearing the c
 
 A successful local file deletion generally follows this logical pipeline:
 
-1. **Validate** - confirm the target exists and apply path-safety and protection checks.
-2. **Block hard links** - targets with multiple hard links are refused; the check is repeated against the already-open handle before any write.
-3. **Classify storage** - for the Legacy 3-pass method only, confirm the target's volume is a magnetic HDD before that target is changed.
-4. **Open target** - open the file for destructive writes.
-5. **Overwrite** - write the method's fixed pass sequence.
-6. **Sync** - flush the overwritten data.
-7. **Write check** - optionally read back the final logical range (spot or full).
-8. **Journal** - record the pending names of a folder's files for crash recovery.
-9. **Rename** - replace the original filename with a randomized name.
-10. **Sync parent** - flush the directory change.
-11. **Delete** - remove the filesystem entry.
-12. **Sync parent** - flush the directory change again.
-13. **Clear journal** - remove the completed cleanup record.
-14. **Report** - return structured per-item results and failures.
+1. **Validate** — confirm the target exists and apply path-safety and protection checks.
+2. **Block hard links** — targets with multiple hard links are refused; the check is repeated against the already-open handle before any write.
+3. **Classify storage** — for the Legacy 3-pass method only, confirm the target's volume is a magnetic HDD before that target is changed.
+4. **Open target** — open the file for destructive writes.
+5. **Overwrite** — write the method's fixed pass sequence.
+6. **Sync** — flush the overwritten data.
+7. **Write check** — optionally read back the final logical range (spot or full).
+8. **Journal** — record the pending names of a folder's files for crash recovery.
+9. **Rename** — replace the original filename with a randomized name.
+10. **Sync parent** — flush the directory change.
+11. **Delete** — remove the filesystem entry.
+12. **Sync parent** — flush the directory change again.
+13. **Clear journal** — remove the completed cleanup record.
+14. **Report** — return structured per-item results and failures.
 
 Zero-length files skip the overwrite, sync, and write-check stages and proceed directly from journal to rename to deletion.
 
@@ -318,7 +323,7 @@ KnockKnock includes multiple safeguards around destructive filesystem operations
 - Journal-based recovery of interrupted cleanup operations.
 - Persistent PIN lockout state.
 - Authenticated AES-256-GCM encryption for saved preset data when a PIN is on.
-- Explicit user confirmation after a read-only pre-deletion review.
+- Explicit user confirmation after a read-only pre-deletion review. Only the items present when the confirmation opens are processed.
 
 > These protections reduce the risk of unintended deletion but do not replace careful review of the selected targets.
 
@@ -374,7 +379,7 @@ KnockKnock/
 
 ### Prerequisites
 
-- [Rust](https://www.rust-lang.org/tools/install) 1.86 or newer
+- [Rust](https://www.rust-lang.org/tools/install) 1.100 or newer (the engine crate alone builds with 1.86)
 
 Platform-specific build dependencies are also required.
 
@@ -417,17 +422,19 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo fmt --all --check
 ```
 
-- `cargo run -p knockknock` - run the desktop application.
-- `cargo test -p knockknock` - run app tests.
-- `cargo test -p knockknock-engine` - run deletion engine tests.
-- `cargo clippy --workspace --all-targets -- -D warnings` - run Rust lint checks.
-- `cargo fmt --all --check` - check formatting.
+- `cargo run -p knockknock` — run the desktop application.
+- `cargo test -p knockknock` — run app tests.
+- `cargo test -p knockknock-engine` — run deletion engine tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` — run Rust lint checks.
+- `cargo fmt --all --check` — check formatting.
 
 For a safe demo with made-up data (driver feature), run:
 
 ```bash
 cargo run -p knockknock --features driver -- --demo <empty folder>
 ```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the component boundaries.
 
 The demo uses that folder as its data and stands in for the computer; it does not read your browsers, Trash, or files.
 
@@ -482,9 +489,9 @@ See [SECURITY.md](SECURITY.md) for the project's vulnerability reporting policy 
 
 If KnockKnock is useful to you:
 
-- **Star the repository** - helps others discover the project.
-- **Report bugs** - through [GitHub Issues](https://github.com/knockknockshredder/knockknock/issues).
-- **Contribute** - by following [CONTRIBUTING.md](CONTRIBUTING.md).
+- **Star the repository** — helps others discover the project.
+- **Report bugs** — through [GitHub Issues](https://github.com/knockknockshredder/knockknock/issues).
+- **Contribute** — by following [CONTRIBUTING.md](CONTRIBUTING.md).
 
 ---
 

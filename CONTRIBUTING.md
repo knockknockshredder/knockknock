@@ -15,7 +15,7 @@ Before making security-sensitive changes, also read:
 
 The current project uses:
 
-* Rust 1.86 or newer
+* Rust 1.100 or newer (the engine crate alone builds with 1.86)
 
 Platform-specific build tools are also required.
 
@@ -195,7 +195,7 @@ Where applicable, test:
 ## Rust Guidelines
 
 * Rust edition 2021.
-* Minimum supported Rust version is currently 1.86.
+* Minimum supported Rust version is currently 1.100 for the app and 1.86 for the engine.
 * Stable Rust only.
 * Avoid `unsafe` unless platform integration genuinely requires it.
 * Every `unsafe` block must have a clear reason and documented safety assumptions.
