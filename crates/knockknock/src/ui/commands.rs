@@ -10,6 +10,9 @@ impl Shredder {
         if self.running() {
             return;
         }
+        if self.shown_deletion().is_some_and(|d| d.report.is_some()) {
+            self.close_report(cx);
+        }
         self.page = Page::Files;
         self.selected = vec![preset];
         self.reselect(cx);
@@ -19,6 +22,9 @@ impl Shredder {
     pub(super) fn toggle_preset(&mut self, preset: usize, cx: &mut Context<Self>) {
         if self.running() {
             return;
+        }
+        if self.shown_deletion().is_some_and(|d| d.report.is_some()) {
+            self.close_report(cx);
         }
         match self.selected.binary_search(&preset) {
             Ok(at) if self.selected.len() > 1 => {
