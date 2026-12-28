@@ -144,7 +144,16 @@ jobs:
           echo "exit code $code"; cat out.txt "$log"
           test "$code" -eq 1
           grep -q "KnockKnock couldn't start" "$log"
-          test "$(wc -l <"$log")" -ge 3
+          grep -q "No display was found" "$log"
+          grep -q "No display was found" out.txt
+
+      # Whether files can be overwritten in place depends on the disk, and
+      # GitHub's machines differ.
+      - name: Show the disk under the demo files (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          findmnt -T . -o TARGET,SOURCE,FSTYPE,OPTIONS
+          lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS || lsblk
 
       - name: Delete the demo files through the app
         if: ${{ !cancelled() }}
