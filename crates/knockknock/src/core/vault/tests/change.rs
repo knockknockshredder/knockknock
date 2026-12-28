@@ -409,6 +409,24 @@ fn the_pin_can_go_during_an_unfinished_change() {
     assert!(f.files().is_empty());
 }
 
+#[test]
+fn a_second_change_after_an_unfinished_one_takes_the_pin_that_counts() {
+    for (f, right, wrong) in [
+        (stopped_after_the_record(), PIN, NEW),
+        (stopped_after_the_list(), NEW, PIN),
+    ] {
+        assert!(f.authorize(wrong).is_err());
+        let store = f.unlocked(right);
+        let authorized = f.authorize(right).unwrap();
+
+        store
+            .change_pin(authorized, &pin(right), pin("333333"))
+            .unwrap();
+
+        f.assert_only("333333", right, &["first"]);
+    }
+}
+
 /// Whoever comes while a change runs must wait for it, not settle it half done.
 #[test]
 fn a_check_and_a_save_wait_for_a_running_change() {

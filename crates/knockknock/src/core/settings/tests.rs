@@ -119,3 +119,25 @@ fn a_failed_save_changes_nothing() {
     assert_eq!(store.settings(), before);
     assert_eq!(SettingsStore::load(dir).settings(), before);
 }
+
+#[test]
+fn settings_of_0_6_0_load_unchanged() {
+    let settings = load(
+        r#"{
+            "auto_clear_log": true,
+            "log_obfuscation": "numbered",
+            "left_sidebar_width": 21.5,
+            "right_sidebar_width": 7.25
+        }"#,
+    );
+
+    assert_eq!(
+        settings,
+        Settings {
+            path_display: PathDisplay::Numbered,
+            auto_clear_log: true,
+            ..Settings::default()
+        }
+    );
+    assert!(settings.protect_system_files);
+}

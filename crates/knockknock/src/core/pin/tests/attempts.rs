@@ -385,3 +385,33 @@ fn a_new_pin_starts_with_no_count() {
 
     assert!(f.try_pin(PIN).is_ok());
 }
+
+#[test]
+fn the_pin_files_of_0_6_0_load_unchanged() {
+    const HASH: &str =
+        r#"{"pin_hash":"$2b$12$abcdefghijklmnopqrstuuJ0m7K3xLQ5g5z7o1Z3b1G1j1j1j1j1j"}"#;
+    const LOCKOUT: &str = "{\n  \"failed_attempts\": 3,\n  \"lockout_until_unix\": 1767225600\n}";
+    let f = Fixture::protected();
+    NOW.set(1_767_225_600 - 100);
+    f.write("pin.json", HASH);
+    f.write("lockout.json", LOCKOUT);
+    f.write("pin_enabled", "1");
+
+    assert_eq!(f.protection(), Protection::On);
+    assert_eq!(f.wait(), Some(secs(100)));
+    assert_eq!(f.read("pin.json"), HASH);
+    assert_eq!(f.read("lockout.json"), LOCKOUT);
+    assert_eq!(f.read("pin_enabled"), "1");
+}
+
+#[test]
+fn the_lockout_file_is_replaced_without_overwriting_it() {
+    let f = Fixture::protected();
+    let _ = f.wrong();
+    let before = f.read("lockout.json");
+    std::fs::hard_link(f.path("lockout.json"), f.path("kept.json")).unwrap();
+
+    let _ = f.wrong();
+
+    assert_eq!(f.read("kept.json"), before);
+}

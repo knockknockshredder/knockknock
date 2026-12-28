@@ -92,6 +92,34 @@ mod tests {
     }
 
     #[test]
+    fn the_tray_says_what_it_does() {
+        assert_eq!(
+            [
+                TOOLTIP,
+                DELETE_SELECTED,
+                CLEAR_CLIPBOARD,
+                SHOW_WINDOW,
+                SETTINGS,
+                QUIT,
+                STOP_DELETION_FIRST,
+                CLIPBOARD_CLEARED,
+                CLIPBOARD_NOT_CLEARED,
+            ],
+            [
+                "KnockKnock",
+                "Delete selected",
+                "Clear clipboard",
+                "Show KnockKnock",
+                "Settings",
+                "Quit",
+                "Stop the deletion first",
+                "Clipboard cleared",
+                "Couldn't clear the clipboard",
+            ]
+        );
+    }
+
+    #[test]
     fn finished_without_problems() {
         let c = EndCounts {
             overwritten: 12_656,
