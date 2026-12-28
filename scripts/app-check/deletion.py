@@ -115,6 +115,15 @@ class App:
                 return int(label.split()[1][:-1])
         return None
 
+    def counts(self):
+        """The groups of the report, from its tabs such as "Overwritten 564"."""
+        found = {}
+        for label in self.labels("tab"):
+            name, _, count = label.rpartition(" ")
+            if count.isdigit():
+                found[name] = int(count)
+        return found
+
     def report(self, limit=FINISH):
         def over():
             if self.labels("dialog"):
@@ -183,9 +192,12 @@ def full_deletion(exe, folder):
         expect(not left, f"reported as finished but still there: {sorted(left)[:5]}")
         expect((folder / "files/Documents/Drafts/sealed").exists(), "the unreadable folder is gone")
         expect(status == ["Not everything was deleted"], f"the headline is {status}")
-        for label in ("Not deleted 1", f"Overwritten {len(before)}"):
-            expect(app.has(f'label:"{label}"'), f"the report does not say {label}")
-        return f"{len(before) - len(left)} of {len(before)} files deleted, {len(beside)} others unchanged; {status}"
+        counts = app.counts()
+        # Which of the two it is depends on the file system of this computer.
+        deleted = counts.get("Overwritten", 0) + counts.get("May be recoverable", 0)
+        expect(counts.get("Not deleted") == 1, f"the locked folder is not reported: {counts}")
+        expect(deleted == len(before), f"{len(before)} files deleted, the report says {counts}")
+        return f"{len(before) - len(left)} of {len(before)} files deleted, {len(beside)} others unchanged; {status} {counts}"
     finally:
         app.stop()
 
