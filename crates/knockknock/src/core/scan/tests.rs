@@ -901,3 +901,14 @@ fn the_folder_the_app_runs_from_is_refused() {
     assert_eq!(added, []);
     assert_eq!(refused[0].reason, FailureReason::AppFolder);
 }
+
+#[cfg(windows)]
+#[test]
+fn a_network_path_is_refused() {
+    let share = PathBuf::from(r"\\server\share\root");
+
+    let (added, refused) = check_paths(&[share], &unprotected());
+
+    assert_eq!(added, []);
+    assert_eq!(refused[0].reason, FailureReason::Network);
+}
