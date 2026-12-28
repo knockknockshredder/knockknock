@@ -56,6 +56,10 @@ pub fn run() {
         .with_assets(assets::Assets)
         .run(move |cx: &mut App| {
             gpui_kit::init(cx);
+            cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
+            // The notification system needs the app identity before any window or
+            // notification. The id matches the 0.7 app so both are one app.
+            cx.set_app_identity(APP_ID, "KnockKnock");
             if let Err(error) = assets::load_fonts(cx) {
                 eprintln!("fonts: {error:#}");
             }
@@ -75,7 +79,12 @@ pub fn run() {
                 titlebar.title = Some("KnockKnock".into());
             }
             let window = gpui_kit::open_window(options, cx, |window, cx| {
-                cx.new(|cx| ui::app::Shredder::new(start, window, cx))
+                let view = cx.new(|cx| ui::app::Shredder::new(start, window, cx));
+                let weak = view.downgrade();
+                window.on_window_should_close(cx, move |_window, cx| {
+                    weak.update(cx, ui::shell::closing::may_close).unwrap_or(true)
+                });
+                view
             });
 
             #[cfg(feature = "driver")]

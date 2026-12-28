@@ -17,7 +17,6 @@ use super::theme;
 enum WindowAction {
     Minimize,
     Maximize,
-    Close,
 }
 
 impl WindowAction {
@@ -25,7 +24,6 @@ impl WindowAction {
         match self {
             Self::Minimize => window.minimize_window(),
             Self::Maximize => window.zoom_window(),
-            Self::Close => window.remove_window(),
         }
     }
 }
@@ -78,7 +76,6 @@ fn window_button(
     let area = match action {
         WindowAction::Minimize => WindowControlArea::Min,
         WindowAction::Maximize => WindowControlArea::Max,
-        WindowAction::Close => WindowControlArea::Close,
     };
     bar_button(id, label, icon, icon_size)
         .when(cfg!(target_os = "windows"), |this| {
@@ -92,6 +89,27 @@ fn window_button(
                 action.run(window);
             }
         })
+}
+
+fn close_button(
+    cx: &mut Context<Shredder>,
+) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
+    bar_button("close", "Close window", "icons/x.svg", 17.)
+        .when(cfg!(target_os = "windows"), |this| {
+            this.window_control_area(WindowControlArea::Close)
+        })
+        .on_click(cx.listener(|this, event: &ClickEvent, window, cx| {
+            // On Windows the pointer is already handled by the control area,
+            // which acts only if the release is not stopped here. The keyboard
+            // path and non-Windows clicks go through may_close so a running
+            // deletion cannot be ended without the Stop PIN.
+            if !cfg!(target_os = "windows") || matches!(event, ClickEvent::Keyboard(_)) {
+                cx.stop_propagation();
+                if super::shell::closing::may_close(this, cx) {
+                    window.remove_window();
+                }
+            }
+        }))
 }
 
 impl Shredder {
@@ -170,13 +188,7 @@ impl Shredder {
                             13.,
                             WindowAction::Maximize,
                         ))
-                        .child(window_button(
-                            "close",
-                            "Close window",
-                            "icons/x.svg",
-                            17.,
-                            WindowAction::Close,
-                        ))
+                        .child(close_button(cx))
                     }),
             )
     }

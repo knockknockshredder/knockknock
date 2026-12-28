@@ -34,6 +34,7 @@ mod run;
 mod segmented;
 pub mod session;
 mod settings_page;
+pub(super) mod shell;
 mod shimmer;
 mod sidebar;
 mod stop_dialog;
