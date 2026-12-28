@@ -114,6 +114,100 @@ fn file_event(path: &str, outcome: FileOutcome) -> RunEvent {
 }
 
 #[test]
+fn retry_progress_counts_only_review_items() {
+    let mut old = RunProgress::new(vec![
+        item("C:/a", Kind::File, 99),
+        item("C:/b", Kind::File, 1),
+    ]);
+    old.apply(&RunEvent::Started {
+        files: 100,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    for i in 0..99 {
+        let path = format!("C:/a/f{i}");
+        old.apply(&RunEvent::Step {
+            path: Arc::from(Path::new(&path)),
+            step: Step::Overwriting { size: 1 },
+        });
+        old.apply(&file_event(&path, FileOutcome::Overwritten));
+    }
+    old.apply(&RunEvent::Item(Box::new(root(
+        "C:/a",
+        RootStatus::Overwritten,
+        99,
+        0,
+        0,
+        0,
+    ))));
+    old.apply(&file_event("C:/b", FileOutcome::Failed));
+    old.apply(&RunEvent::Item(Box::new(root(
+        "C:/b",
+        RootStatus::Failed,
+        0,
+        0,
+        1,
+        0,
+    ))));
+    old.apply(&RunEvent::Finished(Box::new(finished_reported(vec![], false))));
+
+    let a_view = old.item(0).unwrap();
+    let b_before = old.item(1).unwrap();
+    assert!(matches!(
+        b_before.state,
+        ItemState::Done(DoneState::NotDeleted)
+    ));
+
+    let mut retry = RunProgress::new_retry(vec![
+        (item("C:/a", Kind::File, 99), Some(a_view)),
+        (item("C:/b", Kind::File, 1), None),
+    ]);
+
+    assert_eq!(retry.total(), 1);
+    assert_eq!(retry.gone_over(), 0);
+    assert_eq!(retry.percent(), 0);
+    assert_eq!(retry.processed_in(0), 99);
+    assert!(matches!(
+        retry.item(0).unwrap().state,
+        ItemState::Done(DoneState::Overwritten)
+    ));
+
+    retry.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+    });
+    retry.apply(&RunEvent::Step {
+        path: Arc::from(Path::new("C:/b")),
+        step: Step::Overwriting { size: 1 },
+    });
+    retry.apply(&file_event("C:/b", FileOutcome::Overwritten));
+    retry.apply(&RunEvent::Item(Box::new(root(
+        "C:/b",
+        RootStatus::Overwritten,
+        1,
+        0,
+        0,
+        0,
+    ))));
+    retry.apply(&RunEvent::Finished(Box::new(finished_reported(vec![], false))));
+
+    assert_eq!(retry.total(), 1);
+    assert_eq!(retry.gone_over(), 1);
+    assert_eq!(retry.percent(), 100);
+    assert!(matches!(
+        retry.item(0).unwrap().state,
+        ItemState::Done(DoneState::Overwritten)
+    ));
+    assert!(matches!(
+        retry.item(1).unwrap().state,
+        ItemState::Done(DoneState::Overwritten)
+    ));
+}
+
+#[test]
 fn files_arrive_in_other_order_than_list() {
     let mut p = RunProgress::new(vec![
         item("C:/a", Kind::Folder, 2),

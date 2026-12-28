@@ -83,7 +83,7 @@ pub(in crate::core) struct Run {
 
 /// The items of a finished run that are to be reviewed again. Only the core
 /// makes it.
-#[derive(Debug)]
+#[derive(Debug, Clone)]
 pub struct Retry {
     pub(super) items: Vec<(PresetId, Item)>,
     /// Of the Trash, only these entries are reviewed again.

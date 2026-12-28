@@ -14,6 +14,7 @@ use super::stop_dialog::StopDialog;
 use super::theme;
 use super::work::POLL;
 use crate::core::pin::{CheckError, Pin};
+use crate::core::review::Retry;
 use crate::core::run::{End, Finished, RootStatus, RunEvent, Runner, StartError, Step, Stopped};
 
 pub struct Deletion {
@@ -28,6 +29,8 @@ pub struct Deletion {
     pub(super) stop_note: Option<SharedString>,
     /// The end report. None while the run goes on.
     pub report: Option<Report>,
+    /// A new review of what was not deleted, when there is any.
+    pub retry: Option<Retry>,
     /// The tab selected in the report view.
     pub tab: Option<super::report::Group>,
     /// Indexes of `report.lines` shown for the selected tab and query.
@@ -44,6 +47,7 @@ impl Deletion {
             stop_asked: false,
             stop_note: None,
             report: None,
+            retry: None,
             tab: None,
             report_rows: Vec::new(),
         }
@@ -148,10 +152,12 @@ impl Shredder {
     }
 
     /// The run to draw. While its dialog is open the core has not taken the
-    /// start yet, so the page claims nothing.
+    /// start yet, so the page claims nothing. A finished report stays visible.
     pub(super) fn shown_deletion(&self) -> Option<&Deletion> {
         let asking = matches!(self.modal, Some(Modal::Confirm(_)));
-        self.deletion.as_ref().filter(|_| !asking)
+        self.deletion
+            .as_ref()
+            .filter(|deletion| !(asking && deletion.running()))
     }
 
     /// Takes over the events of the run until the core returns.
@@ -254,7 +260,11 @@ impl Shredder {
                     && t.files.may_be_recoverable == 0
                     && t.files.not_started == 0
             });
+        let retry = finished.retry.clone();
         self.show_report(Report::new(&finished), window, cx);
+        if let Some(deletion) = &mut self.deletion {
+            deletion.retry = retry;
+        }
         if matches!(self.modal, Some(Modal::Stop(_))) {
             self.close_modal(window, cx);
         }

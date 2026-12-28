@@ -5,7 +5,7 @@ use gpui_kit::component::Icon;
 use gpui_kit::{div, prelude::*, px, Context, FontFeatures, FontWeight, IntoElement, Role};
 
 use super::app::Shredder;
-use super::button::framed;
+use super::button::{framed, solid};
 use super::format;
 use super::progress::Phase;
 use super::theme;
@@ -105,18 +105,29 @@ impl Shredder {
             )
             .map(|this| {
                 if show_report_close {
-                    return this.child(
-                        framed("close-report", cx)
-                            .px(px(18.))
-                            .accessibility_label("Close report")
-                            .child(
-                                div()
-                                    .text_size(px(15.))
-                                    .font_weight(FontWeight::SEMIBOLD)
-                                    .child("Close report"),
-                            )
-                            .on_click(cx.listener(|this, _, _, cx| this.close_report(cx))),
-                    );
+                    let retry = deletion.is_some_and(|d| {
+                        d.retry.is_some() && d.report.as_ref().is_some_and(|r| !r.stopped)
+                    });
+                    return this
+                        .when(retry, |this| {
+                            this.child(solid("try-again", "Try again", cx).on_click(
+                                cx.listener(|this, _, window, cx| {
+                                    this.ask_to_try_again(window, cx)
+                                }),
+                            ))
+                        })
+                        .child(
+                            framed("close-report", cx)
+                                .px(px(18.))
+                                .accessibility_label("Close report")
+                                .child(
+                                    div()
+                                        .text_size(px(15.))
+                                        .font_weight(FontWeight::SEMIBOLD)
+                                        .child("Close report"),
+                                )
+                                .on_click(cx.listener(|this, _, _, cx| this.close_report(cx))),
+                        );
                 }
                 if run_heading {
                     return this;

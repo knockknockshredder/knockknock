@@ -1086,6 +1086,159 @@ fn lock_file(path: &std::path::Path) -> std::fs::File {
 }
 
 #[gpui_kit::test]
+async fn try_again_deletes_what_was_locked(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let ok = file(dir.path(), "files/ok.txt");
+    let locked = file(dir.path(), "files/locked.txt");
+    let neighbour = file(dir.path(), "files/neighbour.txt");
+    let held = lock_file(&locked);
+    let computer = empty_computer(dir.path());
+    let session = session(dir.path(), computer);
+    preset(
+        &session,
+        "Sources",
+        vec![
+            path_item(&ok, PathKind::File),
+            path_item(&locked, PathKind::File),
+        ],
+    );
+    let app = opened(session, cx).await;
+    ask(&app, cx);
+    app.click(cx, "confirm-delete");
+    wait_for_report(&app, cx);
+
+    assert!(!ok.exists());
+    assert!(locked.exists());
+    assert!(neighbour.exists());
+    assert!(on_screen(&app, cx, "try-again"));
+
+    drop(held);
+    app.click(cx, "try-again");
+    app.wait(cx, |view| {
+        view.confirm()
+            .is_some_and(|confirm| !matches!(confirm.stage, Stage::Checking))
+    });
+    app.click(cx, "confirm-delete");
+    wait_for_report(&app, cx);
+
+    assert!(!locked.exists());
+    assert!(neighbour.exists());
+    assert!(!on_screen(&app, cx, "try-again"));
+    assert_eq!(report_heading(&app, cx), "Deleted");
+}
+
+#[gpui_kit::test]
+async fn cancel_try_again_keeps_the_report_and_the_button(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let ok = file(dir.path(), "files/ok.txt");
+    let locked = file(dir.path(), "files/locked.txt");
+    let _held = lock_file(&locked);
+    let computer = empty_computer(dir.path());
+    let session = session(dir.path(), computer);
+    preset(
+        &session,
+        "Sources",
+        vec![
+            path_item(&ok, PathKind::File),
+            path_item(&locked, PathKind::File),
+        ],
+    );
+    let app = opened(session, cx).await;
+    ask(&app, cx);
+    app.click(cx, "confirm-delete");
+    wait_for_report(&app, cx);
+    let heading = report_heading(&app, cx);
+
+    app.click(cx, "try-again");
+    app.wait(cx, |view| view.confirm().is_some());
+    app.act(cx, |window, cx| window.press("escape", cx));
+    app.read(cx, |view| assert!(view.modal.is_none()));
+    assert_eq!(report_heading(&app, cx), heading);
+    assert!(on_screen(&app, cx, "try-again"));
+    assert!(locked.exists());
+}
+
+#[gpui_kit::test]
+async fn wrong_pin_on_try_again_keeps_dialog_then_report(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let ok = file(dir.path(), "files/ok.txt");
+    let locked = file(dir.path(), "files/locked.txt");
+    let _held = lock_file(&locked);
+    let computer = empty_computer(dir.path());
+    let data = DataDir::new(dir.path().join("data"));
+    let session = Session::on(data, computer);
+    session.presets.turn_on(pin()).unwrap();
+    preset(
+        &session,
+        "Sources",
+        vec![
+            path_item(&ok, PathKind::File),
+            path_item(&locked, PathKind::File),
+        ],
+    );
+    let app = opened(session, cx).await;
+    ask(&app, cx);
+    enter_pin(&app, cx, PIN);
+    app.click(cx, "confirm-delete");
+    wait_for_report(&app, cx);
+    let heading = report_heading(&app, cx);
+    assert!(on_screen(&app, cx, "try-again"));
+
+    app.click(cx, "try-again");
+    app.wait(cx, |view| {
+        view.confirm()
+            .is_some_and(|confirm| !matches!(confirm.stage, Stage::Checking))
+    });
+    enter_pin(&app, cx, "000000");
+    app.click(cx, "confirm-delete");
+    app.wait(cx, |view| view.confirm().is_some_and(|c| !c.starting));
+
+    let shown = app.read(cx, |view| view.confirm().unwrap().pin.clone().unwrap());
+    let shown = cx.update(|cx| shown.read(cx).shown());
+    assert_eq!(shown.as_deref(), Some("Wrong PIN. 4 tries left"));
+    assert!(locked.exists());
+    assert_eq!(report_heading(&app, cx), heading);
+
+    app.act(cx, |window, cx| window.press("escape", cx));
+    app.read(cx, |view| assert!(view.modal.is_none()));
+    assert_eq!(report_heading(&app, cx), heading);
+    assert!(on_screen(&app, cx, "try-again"));
+}
+
+#[gpui_kit::test]
+async fn stopped_run_shows_no_try_again(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let ok = file(dir.path(), "files/ok.txt");
+    let locked = file(dir.path(), "files/locked.txt");
+    let _held = lock_file(&locked);
+    let computer = empty_computer(dir.path());
+    let session = session(dir.path(), computer);
+    preset(
+        &session,
+        "Sources",
+        vec![
+            path_item(&ok, PathKind::File),
+            path_item(&locked, PathKind::File),
+        ],
+    );
+    let app = opened(session, cx).await;
+    ask(&app, cx);
+    app.click(cx, "confirm-delete");
+    wait_for_report(&app, cx);
+    assert!(on_screen(&app, cx, "try-again"));
+
+    app.update(cx, |view, _, cx| {
+        if let Some(deletion) = &mut view.deletion {
+            if let Some(report) = &mut deletion.report {
+                report.stopped = true;
+            }
+        }
+        cx.notify();
+    });
+    assert!(!on_screen(&app, cx, "try-again"));
+}
+
+#[gpui_kit::test]
 async fn report_tabs_and_first_tab_for_a_run_with_one_locked_file(cx: &mut TestAppContext) {
     let dir = temp_dir();
     let ok = file(dir.path(), "files/ok.txt");

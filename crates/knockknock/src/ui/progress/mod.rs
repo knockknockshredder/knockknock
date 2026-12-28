@@ -106,6 +106,8 @@ struct ItemSlot {
     saw_file: bool,
     has_result: bool,
     covered: bool,
+    /// Not part of this run (kept from a previous run for display only).
+    excluded: bool,
 }
 
 impl ItemSlot {
@@ -120,6 +122,7 @@ impl ItemSlot {
             saw_file: false,
             has_result: false,
             covered: item.covered,
+            excluded: false,
         }
     }
 
@@ -164,22 +167,73 @@ impl RunProgress {
         let mut trash_index = None;
         let mut total_files = 0u64;
         for (index, item) in items.iter().enumerate() {
-            if !item.covered {
+            if !item.covered && !item.excluded {
                 total_files += item.total_files;
             }
             match &item.path {
                 Some(path) => {
-                    if !item.covered {
+                    if !item.covered && !item.excluded {
                         exact.insert(path.clone(), index);
                     }
                 }
                 None => {
-                    trash_index = Some(index);
+                    if !item.excluded {
+                        trash_index = Some(index);
+                    }
                 }
             }
         }
         Self {
             items,
+            exact,
+            trash_index,
+            phase: Phase::Starting,
+            current: None,
+            awaiting: HashSet::new(),
+            unplaced: Counts::default(),
+            unplaced_awaiting: 0,
+            total_files,
+            clean_end: false,
+        }
+    }
+
+    /// Progress for a retry: items not in the review keep their old state but
+    /// do not count toward this run's total.
+    pub fn new_retry(items: impl IntoIterator<Item = (ProgressItem, Option<ItemView>)>) -> Self {
+        let mut slots: Vec<ItemSlot> = Vec::new();
+        for (item, previous) in items {
+            let mut slot = ItemSlot::new(item);
+            if let Some(prev) = previous {
+                slot.counts = prev.counts;
+                slot.state = prev.state;
+                slot.awaiting = prev.awaiting;
+                slot.has_result = matches!(prev.state, ItemState::Done(_));
+                slot.excluded = true;
+            }
+            slots.push(slot);
+        }
+        let mut exact = HashMap::new();
+        let mut trash_index = None;
+        let mut total_files = 0u64;
+        for (index, item) in slots.iter().enumerate() {
+            if !item.covered && !item.excluded {
+                total_files += item.total_files;
+            }
+            match &item.path {
+                Some(path) => {
+                    if !item.covered && !item.excluded {
+                        exact.insert(path.clone(), index);
+                    }
+                }
+                None => {
+                    if !item.excluded {
+                        trash_index = Some(index);
+                    }
+                }
+            }
+        }
+        Self {
+            items: slots,
             exact,
             trash_index,
             phase: Phase::Starting,
@@ -243,7 +297,12 @@ impl RunProgress {
     }
 
     pub fn processed(&self) -> u64 {
-        let items: u64 = self.items.iter().map(|item| item.counts.processed()).sum();
+        let items: u64 = self
+            .items
+            .iter()
+            .filter(|item| !item.excluded)
+            .map(|item| item.counts.processed())
+            .sum();
         items + self.unplaced.processed()
     }
 
@@ -251,6 +310,7 @@ impl RunProgress {
         let items: u64 = self
             .items
             .iter()
+            .filter(|item| !item.excluded)
             .map(|item| item.counts.processed() + item.awaiting)
             .sum();
         items + self.unplaced.processed() + self.unplaced_awaiting

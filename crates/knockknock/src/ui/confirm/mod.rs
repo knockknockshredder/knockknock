@@ -22,7 +22,7 @@ use super::modal::Modal;
 use super::pin_entry::{PinEntry, Submitted};
 use super::progress::{ProgressItem, RunProgress};
 use crate::core::pin::{CheckError, Protection};
-use crate::core::review::{ReviewError, Source, TakeError};
+use crate::core::review::{Retry, ReviewError, Source, TakeError};
 use crate::core::run::{Consents, RunEvent, StartError};
 use crate::core::scan::{count, CancellationToken};
 use crate::core::vault::PresetId;
@@ -52,6 +52,10 @@ pub struct Confirm {
     pub names: HashMap<usize, SharedString>,
     /// The click was taken and the core has not yet begun or refused.
     pub starting: bool,
+    /// The report behind this dialog, put back when a try-again is refused.
+    pub previous: Option<Deletion>,
+    /// What to review again: the same try-again, or the selected presets.
+    retry: Option<Retry>,
     /// Stops the count of a review nobody waits for.
     token: CancellationToken,
     _task: Option<Task<()>>,
@@ -65,7 +69,7 @@ impl Drop for Confirm {
 }
 
 impl Confirm {
-    fn new(cx: &mut Context<Shredder>) -> Self {
+    fn new(retry: Option<Retry>, previous: Option<Deletion>, cx: &mut Context<Shredder>) -> Self {
         Self {
             stage: Stage::Checking,
             pin: None,
@@ -78,6 +82,8 @@ impl Confirm {
             list_focus: cx.focus_handle().tab_stop(true),
             names: HashMap::new(),
             starting: false,
+            previous,
+            retry,
             token: CancellationToken::new(),
             _task: None,
             _subscription: None,
@@ -133,29 +139,59 @@ impl Shredder {
         presets.collect()
     }
 
+    /// Opens the confirmation for the selected presets.
+    pub(super) fn ask_to_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let selected = self.selected_ids();
+        if selected.is_empty() {
+            return;
+        }
+        self.open_review(Source::Presets(selected), None, window, cx);
+    }
+
+    /// Opens the confirmation for what a finished run left unfinished.
+    pub(super) fn ask_to_try_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let retry = self.deletion.as_ref().and_then(|deletion| {
+            deletion
+                .report
+                .as_ref()
+                .filter(|report| !report.stopped)
+                .and_then(|_| deletion.retry.clone())
+        });
+        let Some(retry) = retry else {
+            return;
+        };
+        self.open_review(Source::Retry(retry), None, window, cx);
+    }
+
     /// Opens the confirmation and asks for its review off the interface
     /// thread. Does nothing while a dialog is open or a run goes on.
-    pub(super) fn ask_to_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+    fn open_review(
+        &mut self,
+        source: Source,
+        previous: Option<Deletion>,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         if self.modal.is_some() || self.running() {
             return;
         }
         let Some(session) = &self.session else {
             return;
         };
-        let selected = self.selected_ids();
-        if selected.is_empty() {
-            return;
-        }
         let presets: Vec<(PresetId, String)> = self
-            .selected
+            .presets
             .iter()
-            .map(|&p| (self.presets[p].id.clone(), self.presets[p].name.clone()))
+            .map(|preset| (preset.id.clone(), preset.name.clone()))
             .collect();
         // Asked here, so that reviews are numbered in the order of the clicks.
-        let pending = session.reviews.request(Source::Presets(selected));
+        let retry = match &source {
+            Source::Retry(retry) => Some(retry.clone()),
+            Source::Presets(_) => None,
+        };
+        let pending = session.reviews.request(source);
         let (computer, dir) = (session.computer.clone(), session.dir.clone());
         let pins = session.pins.clone();
-        let mut confirm = Confirm::new(cx);
+        let mut confirm = Confirm::new(retry, previous, cx);
         let token = confirm.token.clone();
         let made = cx.background_spawn(async move {
             let review = pending.run().map_err(review_error)?;
@@ -245,8 +281,29 @@ impl Shredder {
     }
 
     pub(super) fn review_again(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        let retry = match &self.modal {
+            Some(Modal::Confirm(confirm)) => confirm.retry.clone(),
+            _ => return,
+        };
+        let previous = match &mut self.modal {
+            Some(Modal::Confirm(confirm)) => confirm.previous.take(),
+            _ => None,
+        };
         self.close_modal(window, cx);
-        self.ask_to_delete(window, cx);
+        let source = match retry {
+            Some(retry) => Source::Retry(retry),
+            None => {
+                let selected = self.selected_ids();
+                if selected.is_empty() {
+                    if let Some(previous) = previous {
+                        self.deletion = Some(previous);
+                    }
+                    return;
+                }
+                Source::Presets(selected)
+            }
+        };
+        self.open_review(source, previous, window, cx);
     }
 
     /// Progress for the items the selection holds now, in the same order the
@@ -271,6 +328,48 @@ impl Shredder {
         }))
     }
 
+    /// Progress for a retry: only reviewed items count; others keep their old
+    /// final state on the page.
+    pub(super) fn progress_for_retry(
+        &self,
+        review_items: &[crate::core::vault::Item],
+        trash_files: Option<u64>,
+        old: &RunProgress,
+    ) -> RunProgress {
+        RunProgress::new_retry(
+            self.selection
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| {
+                    let item = &self.presets[entry.preset].items[entry.item];
+                    let in_review = review_items.iter().any(|review_item| review_item == item);
+                    let files = if in_review && matches!(item, crate::core::vault::Item::RecycleBin)
+                    {
+                        trash_files.unwrap_or(entry.files)
+                    } else {
+                        entry.files
+                    };
+                    let progress_item = ProgressItem {
+                        path: match item {
+                            crate::core::vault::Item::Path { path, .. } => {
+                                Some(std::path::PathBuf::from(path))
+                            }
+                            crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
+                                Some(std::path::PathBuf::from(profile_path))
+                            }
+                            crate::core::vault::Item::RecycleBin => None,
+                        },
+                        kind: entry.kind,
+                        files,
+                        covered: matches!(entry.note, Some(super::model::Note::Inside(_))),
+                    };
+                    let previous = if in_review { None } else { old.item(index) };
+                    (progress_item, previous)
+                }),
+        )
+    }
+
     /// The real click, and Enter in a complete PIN field. The only place that
     /// builds the consents and starts a run.
     pub(super) fn confirm_delete(&mut self, window: &mut Window, cx: &mut Context<Self>) {
@@ -282,41 +381,74 @@ impl Shredder {
         if self.running() {
             return;
         }
-        let Some(confirm) = self.confirm_mut() else {
-            return;
-        };
-        let Stage::Ready(shown) = &confirm.stage else {
-            return;
-        };
-        if confirm.starting || shown.button.is_none() {
-            return;
-        }
-        let id = shown.review.id();
-        let consents = Consents {
-            free_space_cleanup: confirm.cleanup && shown.review.free_space_cleanup_offered(),
-        };
-        let pin = match &confirm.pin {
-            None => None,
-            Some(field) => {
-                let field = field.clone();
-                let ready = field.read(cx).is_complete(cx) && !field.read(cx).is_waiting();
-                if !ready {
-                    return;
-                }
-                let pin = field.update(cx, |field, cx| {
-                    let pin = field.take(window, cx);
-                    field.set_checking(pin.is_some(), cx);
-                    pin
-                });
-                if pin.is_none() {
-                    return;
-                }
-                pin
+        let (id, consents, is_retry, retry_items, retry_trash_files, pin) = {
+            let Some(confirm) = self.confirm_mut() else {
+                return;
+            };
+            let Stage::Ready(shown) = &confirm.stage else {
+                return;
+            };
+            if confirm.starting || shown.button.is_none() {
+                return;
             }
+            let id = shown.review.id();
+            let consents = Consents {
+                free_space_cleanup: confirm.cleanup && shown.review.free_space_cleanup_offered(),
+            };
+            let is_retry = confirm.retry.is_some();
+            let retry_items = if is_retry {
+                Some(
+                    included(&shown.review)
+                        .map(|e| e.item().clone())
+                        .collect::<Vec<_>>(),
+                )
+            } else {
+                None
+            };
+            let retry_trash_files = if is_retry {
+                included(&shown.review)
+                    .find(|e| matches!(e.item(), crate::core::vault::Item::RecycleBin))
+                    .map(|_| shown.review.counts().trash as u64)
+            } else {
+                None
+            };
+            let pin = match &confirm.pin {
+                None => None,
+                Some(field) => {
+                    let field = field.clone();
+                    let ready = field.read(cx).is_complete(cx) && !field.read(cx).is_waiting();
+                    if !ready {
+                        return;
+                    }
+                    let pin = field.update(cx, |field, cx| {
+                        let pin = field.take(window, cx);
+                        field.set_checking(pin.is_some(), cx);
+                        pin
+                    });
+                    if pin.is_none() {
+                        return;
+                    }
+                    pin
+                }
+            };
+            confirm.starting = true;
+            (id, consents, is_retry, retry_items, retry_trash_files, pin)
         };
-        confirm.starting = true;
 
-        let progress = self.progress_from_selection();
+        let previous = self.deletion.take().filter(|d| !d.running());
+        let progress = if is_retry {
+            if let (Some(old), Some(items)) = (&previous, retry_items.as_ref()) {
+                self.progress_for_retry(items, retry_trash_files, &old.progress)
+            } else {
+                self.progress_from_selection()
+            }
+        } else {
+            self.progress_from_selection()
+        };
+        if let Some(confirm) = self.confirm_mut() {
+            confirm.previous = previous;
+        }
+
         let (events, received) = channel::<RunEvent>();
         let (answer, returned) = channel();
         let stopper = runner.clone();
@@ -342,7 +474,11 @@ impl Shredder {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        self.deletion = None;
+        let previous = match &mut self.modal {
+            Some(Modal::Confirm(confirm)) => confirm.previous.take(),
+            _ => None,
+        };
+        self.deletion = previous;
         let line = start_error(&error);
         let Some(confirm) = self.confirm_mut() else {
             self.tell(line, cx);
