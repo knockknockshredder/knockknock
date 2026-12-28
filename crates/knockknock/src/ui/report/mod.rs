@@ -207,7 +207,11 @@ impl Report {
         let mut out = Vec::new();
         for group in GROUPS {
             if self.has(group) {
-                let count = self.counts[group.index()];
+                let mut count = self.counts[group.index()];
+                if group == Group::NotDeleted {
+                    // A folder that stayed is a line here, but not a file.
+                    count = count.max(self.held[group.index()] as u64);
+                }
                 let label = if count == 0 {
                     group.label().to_owned()
                 } else {
