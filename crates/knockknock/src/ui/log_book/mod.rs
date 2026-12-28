@@ -200,6 +200,8 @@ pub struct LogBook {
     last_files: Vec<usize>,
     // The line being worked on now: the file of the latest Step or Progress.
     working: Option<usize>,
+    // Where the run said it ended, until the report says it better.
+    closing_line: Option<usize>,
 }
 
 #[derive(Debug)]
@@ -225,6 +227,7 @@ impl LogBook {
             stopped: false,
             last_files: Vec::new(),
             working: None,
+            closing_line: None,
         }
     }
 
@@ -323,6 +326,8 @@ impl LogBook {
                 self.open.clear();
                 self.working = None;
                 self.push_text(finished_text(finished, self.stopped));
+                // "The result is incomplete" is said nowhere else in the log.
+                self.closing_line = finished.totals.and(self.lines.len().checked_sub(1));
             }
         }
     }
@@ -330,6 +335,15 @@ impl LogBook {
     /// A plain line with the current time.
     pub fn say(&mut self, text: impl AsRef<str>) {
         self.push_text(text.as_ref().to_owned());
+    }
+
+    /// The result as the report words it. It takes the place of the closing
+    /// line of the run, which counts files only and misses folders.
+    pub fn say_result(&mut self, text: &str) {
+        if self.closing_line.take() == self.lines.len().checked_sub(1) {
+            self.lines.pop();
+        }
+        self.say(text);
     }
 
     /// Compatibility for the simulated run.
@@ -381,6 +395,7 @@ impl LogBook {
         self.working = None;
         self.next_file_number = 1;
         self.stopped = false;
+        self.closing_line = None;
         self.started = Instant::now();
     }
 

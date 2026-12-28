@@ -246,6 +246,39 @@ fn stop_and_finished_text() {
 }
 
 #[test]
+fn the_result_of_the_report_replaces_the_closing_line_only() {
+    let mut book = LogBook::new();
+    book.say("Counted 3 files");
+    book.apply(&RunEvent::Finished(Box::new(finished(3, 0, 0, 0, false))));
+    book.say_result("Finished: 3 files overwritten, 1 item not deleted");
+    let texts = |book: &LogBook| -> Vec<String> {
+        plain_lines(book)
+            .iter()
+            .map(|line| line.render(PathDisplay::Full))
+            .collect()
+    };
+    assert_eq!(
+        texts(&book),
+        [
+            "Counted 3 files",
+            "Finished: 3 files overwritten, 1 item not deleted"
+        ]
+    );
+
+    let mut incomplete = finished(0, 0, 0, 0, false);
+    incomplete.totals = None;
+    book.apply(&RunEvent::Finished(Box::new(incomplete)));
+    book.say_result("Finished: 0 files overwritten");
+    assert_eq!(
+        texts(&book)[2..],
+        [
+            "Finished, but the result is incomplete",
+            "Finished: 0 files overwritten"
+        ]
+    );
+}
+
+#[test]
 fn stopped_flag_resets_on_next_started() {
     let mut book = LogBook::new();
     book.apply(&RunEvent::Stopping);

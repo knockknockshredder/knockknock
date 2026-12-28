@@ -39,9 +39,7 @@ impl Shredder {
         self.filter.query.clear();
         self.find
             .update(cx, |find, cx| find.set_value("", window, cx));
-        if self.log.last_text(self.path_display) != report.log_line {
-            self.log.say(&report.log_line);
-        }
+        self.log.say_result(&report.log_line);
         if let Some(deletion) = &mut self.deletion {
             deletion.tab = report.first_tab();
             deletion.report = Some(report);
