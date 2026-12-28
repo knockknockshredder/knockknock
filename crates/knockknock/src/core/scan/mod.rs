@@ -19,6 +19,7 @@ use std::time::Duration;
 use knockknock_engine::browser::paths::{browser_by_id, find_browser_profiles};
 use knockknock_engine::browser::types::BrowserDataType;
 pub use knockknock_engine::shredder::cancel::CancellationToken;
+use knockknock_engine::shredder::errors::ShredError;
 use knockknock_engine::shredder::policy::ProtectedLocations;
 
 use super::settings::stored_protect_system_files;
@@ -43,9 +44,17 @@ const PORTION: Duration = Duration::from_millis(100);
 /// What the protection check needs, with the stored setting as it is now.
 /// Without it nothing may be added or scanned.
 pub fn protection(dir: &DataDir) -> Result<Protection, FailureReason> {
+    protection_from(ProtectedLocations::detect, stored_protect_system_files(dir))
+}
+
+/// Every [`Protection`] is made here, so a failed detection refuses everywhere.
+pub(in crate::core) fn protection_from(
+    detect: impl FnOnce() -> Result<ProtectedLocations, ShredError>,
+    protect_system_files: bool,
+) -> Result<Protection, FailureReason> {
     Ok(Protection {
-        locations: ProtectedLocations::detect().map_err(|error| error.failure_reason())?,
-        protect_system_files: stored_protect_system_files(dir),
+        locations: detect().map_err(|error| error.failure_reason())?,
+        protect_system_files,
     })
 }
 

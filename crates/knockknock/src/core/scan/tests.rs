@@ -883,3 +883,21 @@ fn many_items_chosen_one_by_one() {
 
     eprintln!("{FILES} items: checked in {checked:?}, counted in {counted:?}");
 }
+
+#[test]
+fn a_failed_detection_refuses_protection() {
+    let failed = || Err(ShredError::PermissionDenied("system".into()));
+    assert!(protection_from(failed, false).is_err());
+}
+
+#[test]
+fn the_folder_the_app_runs_from_is_refused() {
+    let temp = temp();
+    let protection = protection(&DataDir::new(&temp.root)).unwrap();
+    let app = std::env::current_exe().unwrap();
+
+    let (added, refused) = check_paths(&[app], &protection);
+
+    assert_eq!(added, []);
+    assert_eq!(refused[0].reason, FailureReason::AppFolder);
+}

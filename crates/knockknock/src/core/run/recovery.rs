@@ -12,7 +12,7 @@ use knockknock_engine::shredder::recovery::{self, Recovered};
 pub use knockknock_engine::shredder::recovery::{UnfinishedReason, UnfinishedRecord};
 
 use super::{Runner, JOURNAL};
-use crate::core::scan::{FailureReason, Protection};
+use crate::core::scan::{protection_from, FailureReason, Protection};
 use crate::core::settings::stored_protect_system_files;
 use crate::core::LockError;
 
@@ -107,9 +107,9 @@ impl Runner {
     }
 
     fn protection(&self) -> Result<Protection, FailureReason> {
-        Ok(Protection {
-            locations: ProtectedLocations::detect().map_err(|error| error.failure_reason())?,
-            protect_system_files: stored_protect_system_files(&self.0.dir),
-        })
+        protection_from(
+            ProtectedLocations::detect,
+            stored_protect_system_files(&self.0.dir),
+        )
     }
 }

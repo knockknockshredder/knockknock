@@ -14,7 +14,8 @@ use knockknock_engine::trash::{item_key, BinSelection};
 use super::{Blocker, Excluded, Frozen, ReviewError, ReviewId, ReviewItem, Shared, Source, Status};
 use crate::core::browser_data::Browsers;
 use crate::core::scan::{
-    check_root, overlap, EntryKind, FailureReason, ListedBin, Place, Protection, Share, TrashBin,
+    check_root, overlap, protection_from, EntryKind, FailureReason, ListedBin, Place, Protection,
+    Share, TrashBin,
 };
 use crate::core::settings::stored;
 use crate::core::vault::{Item, PathKind, Preset, PresetId};
@@ -26,11 +27,8 @@ pub(super) fn build(shared: &Shared, id: ReviewId, source: Source) -> Result<Fro
         .snapshot()
         .ok_or(ReviewError::PresetsNotOpen)?;
     let settings = stored(&shared.dir).map_err(|_| ReviewError::Settings)?;
-    let protection = Protection {
-        locations: ProtectedLocations::detect()
-            .map_err(|error| ReviewError::Protection(error.failure_reason()))?,
-        protect_system_files: settings.protect_system_files,
-    };
+    let protection = protection_from(ProtectedLocations::detect, settings.protect_system_files)
+        .map_err(ReviewError::Protection)?;
     let again = match &source {
         Source::Presets(_) => None,
         Source::Retry(retry) => Some(retry.bins.clone()),

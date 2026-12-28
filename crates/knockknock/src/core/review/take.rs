@@ -6,7 +6,7 @@ use knockknock_engine::shredder::types::DeletionPolicy;
 use knockknock_engine::trash::BinSelection;
 
 use super::{Blocker, ReviewId, Reviews, Status};
-use crate::core::scan::{FailureReason, Protection};
+use crate::core::scan::{protection_from, FailureReason, Protection};
 use crate::core::settings::stored_protect_system_files;
 use crate::core::vault::{Item, Mark, PresetId, Since};
 
@@ -177,12 +177,11 @@ impl Reviews {
             trash_unfinished: Vec::new(),
             policy: frozen.policy,
             free_space_offered: frozen.free_space,
-            protection: Protection {
-                locations: ProtectedLocations::detect()
-                    .map_err(|error| TakeError::Protection(error.failure_reason()))?,
-                protect_system_files: frozen.protect_system_files
-                    || stored_protect_system_files(&self.0.dir),
-            },
+            protection: protection_from(
+                ProtectedLocations::detect,
+                frozen.protect_system_files || stored_protect_system_files(&self.0.dir),
+            )
+            .map_err(TakeError::Protection)?,
             left_out: Vec::new(),
             close: frozen
                 .browsers_to_close
