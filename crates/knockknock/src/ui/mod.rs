@@ -10,6 +10,7 @@ mod confirm;
 mod content;
 mod deleting;
 mod edit;
+mod elevate;
 mod empty;
 mod filter_bar;
 mod footer;

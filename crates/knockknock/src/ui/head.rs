@@ -114,6 +114,22 @@ impl Shredder {
                                 }),
                             ))
                         })
+                        .when(deletion.is_some_and(|d| d.admin.end.is_some()), |this| {
+                            this.child(
+                                framed("retry-admin", cx)
+                                    .px(px(18.))
+                                    .accessibility_label("Retry as administrator")
+                                    .child(
+                                        div()
+                                            .text_size(px(15.))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .child("Retry as administrator"),
+                                    )
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        this.open_elevate_dialog(window, cx)
+                                    })),
+                            )
+                        })
                         .child(
                             framed("close-report", cx)
                                 .px(px(18.))

@@ -11,6 +11,7 @@ use gpui_kit::{
 use super::add_panel::AddPanel;
 use super::app::Shredder;
 use super::confirm::Confirm;
+use super::elevate::ElevateDialog;
 use super::rename::Rename;
 use super::settings_page::{PinDialog, ProtectionOffDialog};
 use super::stop_dialog::StopDialog;
@@ -24,6 +25,7 @@ pub enum Modal {
     ProtectionOff(ProtectionOffDialog),
     Stop(StopDialog),
     Pin(PinDialog),
+    Elevate(ElevateDialog),
 }
 
 /// As long a preset name as the design lets one be typed.
@@ -99,7 +101,11 @@ impl Shredder {
         let field = match &modal {
             Modal::Add(panel) => panel.name_field(),
             Modal::Rename(rename) => Some(rename.input.clone()),
-            Modal::Confirm(_) | Modal::ProtectionOff(_) | Modal::Stop(_) | Modal::Pin(_) => None,
+            Modal::Confirm(_)
+            | Modal::ProtectionOff(_)
+            | Modal::Stop(_)
+            | Modal::Pin(_)
+            | Modal::Elevate(_) => None,
         };
         let pin_field = match &modal {
             Modal::Stop(dialog) => Some(dialog.field.clone()),
@@ -124,6 +130,10 @@ impl Shredder {
     }
 
     pub(super) fn close_modal(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        // The open prompt is answered in its dialog.
+        if matches!(&self.modal, Some(Modal::Elevate(dialog)) if dialog.busy) {
+            return;
+        }
         let Some(modal) = self.modal.take() else {
             return;
         };
@@ -158,6 +168,7 @@ impl Shredder {
             }
             Modal::Stop(dialog) => return Some(self.render_stop_dialog(dialog, cx)),
             Modal::Pin(dialog) => return Some(self.render_pin_dialog(dialog, cx)),
+            Modal::Elevate(dialog) => return Some(self.render_elevate_dialog(dialog, cx)),
             Modal::Add(panel) => (
                 self.panel_title(panel),
                 560.,

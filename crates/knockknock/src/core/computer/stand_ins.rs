@@ -22,6 +22,9 @@ pub(in crate::core) struct StandIns {
     /// While a test holds it, a run waits before its first file.
     #[cfg(test)]
     pub hold: Mutex<()>,
+    /// The administrator prompt, once a test asks for one.
+    #[cfg(test)]
+    pub prompt: Mutex<Option<std::sync::Arc<Prompt>>>,
 }
 
 impl StandIns {
@@ -33,6 +36,8 @@ impl StandIns {
             closed: Mutex::default(),
             #[cfg(test)]
             hold: Mutex::default(),
+            #[cfg(test)]
+            prompt: Mutex::default(),
         };
         let profiles = stand_ins.browsers.iter().flat_map(|browser| {
             let paths = browser.profiles.iter().map(|profile| &profile.path);
@@ -138,6 +143,32 @@ impl StandIns {
                 .retain(|entry| std::fs::symlink_metadata(&entry.stored).is_ok());
         }
         bins
+    }
+}
+
+/// Stands where Windows would ask: it counts and gives the answer set here.
+#[cfg(test)]
+#[derive(Default)]
+pub struct Prompt {
+    pub asked: std::sync::atomic::AtomicUsize,
+    /// `None` answers as if the user agreed.
+    pub answer: Mutex<Option<RestartError>>,
+}
+
+#[cfg(test)]
+impl System for std::sync::Arc<Prompt> {
+    fn may_restart(&self) -> Result<(), Unavailable> {
+        Ok(())
+    }
+
+    fn run_as_admin(&self, _: &Path, _: &str) -> Result<(), RestartError> {
+        self.asked.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        let answer = self.answer.lock().unwrap_or_else(PoisonError::into_inner);
+        match answer.as_ref() {
+            None => Ok(()),
+            Some(RestartError::Declined) => Err(RestartError::Declined),
+            Some(other) => Err(RestartError::Failed(other.to_string())),
+        }
     }
 }
 

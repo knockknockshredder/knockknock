@@ -27,6 +27,8 @@ use super::scan::{
 };
 use super::vault::PresetStore;
 use super::DataDir;
+#[cfg(test)]
+pub use stand_ins::Prompt;
 #[cfg(any(test, feature = "driver"))]
 pub(in crate::core) use stand_ins::StandIns;
 
@@ -101,6 +103,27 @@ impl Computer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Lets this stand-in computer offer the restart, with a prompt that opens
+    /// nothing.
+    #[cfg(test)]
+    pub fn stand_in_prompt(&self) -> std::sync::Arc<Prompt> {
+        let stand_ins = self.stand_ins.as_ref().expect("a stand-in computer");
+        let mut prompt = stand_ins
+            .prompt
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        prompt.get_or_insert_default().clone()
+    }
+
+    #[cfg(test)]
+    fn prompt(&self) -> Option<std::sync::Arc<Prompt>> {
+        let stand_ins = self.stand_ins.as_ref()?;
+        let prompt = stand_ins.prompt.lock();
+        prompt
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
     /// The review and the run of this computer.
     pub fn core(&self, dir: &DataDir, presets: &PresetStore) -> (Reviews, Runner) {
         #[cfg(any(test, feature = "driver"))]
@@ -117,6 +140,10 @@ impl Computer {
 
     /// The restart as administrator, which a folder does not have.
     pub fn elevation(&self, runner: Runner) -> Elevation {
+        #[cfg(test)]
+        if let Some(prompt) = self.prompt() {
+            return Elevation::with(runner, Box::new(prompt));
+        }
         #[cfg(any(test, feature = "driver"))]
         if self.stand_ins.is_some() {
             return Elevation::with(runner, Box::new(stand_ins::NoRestart));

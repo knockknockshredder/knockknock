@@ -6,6 +6,7 @@ use std::sync::mpsc::{Receiver, TryRecvError};
 use gpui_kit::{div, prelude::*, px, Context, Entity, IntoElement, SharedString, Window};
 
 use super::app::Shredder;
+use super::elevate::Offer;
 use super::modal::Modal;
 use super::pin_entry::{PinEntry, Submitted};
 use super::progress::{Counts as FileCounts, DoneState, RunProgress};
@@ -18,7 +19,7 @@ use crate::core::review::Retry;
 use crate::core::run::{End, Finished, RootStatus, RunEvent, Runner, StartError, Step, Stopped};
 
 pub struct Deletion {
-    runner: Runner,
+    pub(super) runner: Runner,
     pub started: bool,
     /// Per-item run progress fed by events.
     pub progress: RunProgress,
@@ -31,6 +32,8 @@ pub struct Deletion {
     pub report: Option<Report>,
     /// What was not deleted, for a new review.
     pub(super) retry: Option<Retry>,
+    /// The restart as administrator, if it is offered.
+    pub(super) admin: Offer,
     /// The tab selected in the report view.
     pub tab: Option<super::report::Group>,
     /// Indexes of `report.lines` shown for the selected tab and query.
@@ -54,6 +57,7 @@ impl Deletion {
             stop_note: None,
             report: None,
             retry: None,
+            admin: Offer::default(),
             tab: None,
             report_rows: Vec::new(),
         }
@@ -258,7 +262,12 @@ impl Shredder {
         }
     }
 
-    fn finish_deletion(&mut self, finished: Finished, window: &mut Window, cx: &mut Context<Self>) {
+    pub(super) fn finish_deletion(
+        &mut self,
+        finished: Finished,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
         let clean = !finished.stopped
             && matches!(finished.end, End::Reported { .. })
             && finished.totals.is_some_and(|t| {
@@ -286,6 +295,7 @@ impl Shredder {
             self.log.clear();
         }
         super::shell::notify::notify_end_if_background(&finished, window, cx);
+        self.ask_about_admin(finished.end, cx);
         cx.notify();
     }
 
