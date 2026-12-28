@@ -103,6 +103,30 @@ fn a_change_without_a_saved_list_is_one_write() {
 }
 
 #[test]
+fn a_change_that_may_not_survive_a_power_cut_keeps_its_record() {
+    let (f, store) = Fixture::with_list();
+    let fault = fail(Step::SyncRename, VAULT);
+    let changed = change(&f, &store).unwrap();
+    assert!(!changed.finished);
+    assert!(is_unfinished(&f));
+    drop(fault);
+    f.assert_only(NEW, PIN, &["first"]);
+    assert!(!is_unfinished(&f));
+}
+
+#[test]
+fn a_change_that_cannot_store_the_new_hash_still_takes_effect() {
+    let (f, store) = Fixture::with_list();
+    let authorized = f.authorize(PIN).unwrap();
+    // The record takes 5 steps and the list 6; the new hash starts at 11.
+    let guard = crash_at(11);
+    let changed = store.change_pin(authorized, &pin(PIN), pin(NEW)).unwrap();
+    drop(guard);
+    assert!(!changed.finished);
+    f.assert_only(NEW, PIN, &["first"]);
+}
+
+#[test]
 fn a_change_that_is_killed_leaves_one_pin_and_it_opens_the_list() {
     let steps = kill_everywhere(
         Fixture::with_list,

@@ -8,6 +8,9 @@ use crate::core::vault::crypto::{self, tests::REAL_COST};
 
 const VAULT_0_7_1: &str = include_str!("0.7.1/vault.json");
 const PIN_0_7_1: &str = include_str!("0.7.1/pin.json");
+/// From the tests of 0.7.1: one file, `known-file.txt`, under PIN `123456`,
+/// written by 0.6.0.
+const VAULT_0_6_0: &str = include_str!("0.6.0/vault.json");
 
 /// From the tests of 0.7.1: `["legacy-file.txt","legacy-dir"]` under PIN
 /// `123456`, written by 0.6.0.
@@ -70,6 +73,33 @@ fn the_files_of_0_7_1_open_as_one_preset_and_are_replaced_by_the_new_format() {
     assert!(old.is_overwritten());
     let reopened = f.unlocked(PIN).presets();
     assert_eq!(reopened, store.presets(), "the id stays the same as well");
+    REAL_COST.set(false);
+}
+
+#[test]
+fn the_lists_of_0_6_0_are_read_or_refused_and_kept() {
+    REAL_COST.set(true);
+    let f = Fixture::new();
+    PresetStore::new(f.dir()).turn_on(pin("123456")).unwrap();
+    let open = |list: &str| {
+        fs::write(f.path(VAULT), list).unwrap();
+        let store = PresetStore::new(f.dir());
+        let authorized = f.authorize("123456").unwrap();
+        let opened = store.open(authorized, Some(pin("123456")));
+        opened.map(|_| store.presets())
+    };
+
+    let presets = open(VAULT_0_6_0).unwrap();
+    assert_eq!(names(&presets), ["Saved list"]);
+    let known = Item::Path {
+        path: "known-file.txt".to_string(),
+        kind: PathKind::File,
+    };
+    assert_eq!(presets[0].items, [known]);
+
+    let refused = open(VAULT_SCHEMA_1);
+    assert!(matches!(refused, Err(OpenError::List(VaultError::TooOld))));
+    assert_eq!(f.read(VAULT), VAULT_SCHEMA_1.as_bytes());
     REAL_COST.set(false);
 }
 
