@@ -12,45 +12,41 @@ For security assumptions and limitations, see:
 
 ## Overview
 
-KnockKnock is a Tauri desktop application with:
+KnockKnock is a native Rust desktop application with:
 
-* a React/TypeScript frontend;
-* a Tauri Rust command layer;
-* a separate Rust deletion engine crate (`crates/knockknock-engine`) with no Tauri dependency;
+* a GPUI interface crate (`crates/knockknock`, built on `gpui-kit`) for the window and screens;
+* a separate Rust deletion engine crate (`crates/knockknock-engine`) with no interface dependency;
 * platform-specific filesystem adapters;
-* local PIN and encrypted target persistence;
+* local PIN and encrypted preset persistence;
 * browser-profile detection, closing, and cleanup;
 * drive/media detection;
-* optional free-space cleanup after deletion;
-* system-tray and notification integration.
+* optional free-space cleanup after deletion.
 
-The frontend handles presentation and user interaction.
-
-The Rust backend is responsible for security-sensitive filesystem and persistence operations.
+The `knockknock` crate is split in two: `src/core/` holds every rule (PIN, presets, review, run, settings, elevation) and has no GPUI in it; only `core/` may name the deletion engine. `src/ui/` holds windows and screens and no safety rule. `src/core/boundary_tests.rs` checks this.
 
 ```text
 ┌─────────────────────────────────────────────┐
-│                React frontend               │
+│          Interface (crates/knockknock)      │
+│                    src/ui/                  │
 │                                             │
-│  Target selection   Browser selection       │
-│  Overwrite options  PIN dialogs             │
+│  Preset selection   Browser selection       │
+│  Deletion options   PIN dialogs             │
 │  Confirmation       Progress / logs         │
 └───────────────────────┬─────────────────────┘
                         │
-                     Tauri IPC
+                    core API
                         │
 ┌───────────────────────▼─────────────────────┐
-│                  Rust backend               │
+│            Core (crates/knockknock)        │
+│                    src/core/                │
 │                                             │
-│  commands                                  │
+│  review / run / scan                        │
 │     │                                       │
-│     ├── shredder / root execution           │
-│     ├── browser                             │
-│     ├── drive                               │
-│     ├── PIN                                 │
-│     ├── vault                               │
-│     ├── settings                            │
-│     └── tray / notifications                │
+│     ├── deletion engine (crates/            │
+│     │    knockknock-engine)                 │
+│     ├── browser data                        │
+│     ├── PIN / vault / settings              │
+│     └── data dir / elevation                │
 └───────────────────────┬─────────────────────┘
                         │
               OS / filesystem APIs
@@ -65,153 +61,94 @@ The Rust backend is responsible for security-sensitive filesystem and persistenc
 The primary source layout is:
 
 ```text
-src/
-├── components/
-│   ├── browser/
-│   ├── layout/
-│   ├── settings/
-│   ├── shred/
-│   └── ui/
-├── contexts/
-├── hooks/
-├── sections/
-└── types/
-
 crates/
+├── knockknock/
+│   └── src/
+│       ├── core/
+│       │   ├── computer/
+│       │   ├── elevation/
+│       │   ├── pin/
+│       │   ├── review/
+│       │   ├── run/
+│       │   ├── scan/
+│       │   ├── vault/
+│       │   ├── browser_data.rs
+│       │   ├── boundary_tests.rs
+│       │   ├── data_dir.rs
+│       │   ├── settings.rs
+│       │   ├── steps.rs
+│       │   └── mod.rs
+│       ├── ui/
+│       │   ├── confirm/
+│       │   ├── deleting/
+│       │   ├── edit/
+│       │   ├── elevate/
+│       │   ├── filter_bar/
+│       │   ├── gate/
+│       │   ├── log_book/
+│       │   ├── model/
+│       │   ├── progress/
+│       │   ├── report/
+│       │   ├── settings_page/
+│       │   ├── shell/
+│       │   ├── app.rs
+│       │   ├── session.rs
+│       │   ├── work.rs
+│       │   └── mod.rs
+│       └── main.rs
 └── knockknock-engine/
     └── src/
         ├── browser/
+        ├── cleanup/
         ├── drive/
+        ├── erase/
+        ├── shredder/
+        ├── trash/
         ├── paths.rs
-        └── shredder/
+        └── validation.rs
 
-src-tauri/
-├── src/
-│   ├── commands/
-│   ├── notifications/
-│   ├── pin/
-│   ├── progress.rs
-│   ├── tray/
-│   ├── vault/
-│   ├── lib.rs
-│   └── main.rs
-├── Cargo.toml
-└── tauri.conf.json
+scripts/
+├── package-linux.sh
+├── package-macos.sh
+└── package-windows.ps1
 ```
 
-## Frontend
+## Interface
 
-The frontend is built with:
-
-* React;
-* TypeScript;
-* Tailwind CSS;
-* Tauri JavaScript APIs.
+The interface is built with Rust and GPUI through the `gpui-kit` crate.
 
 Its responsibilities include:
 
 * collecting user intent;
-* displaying selected targets;
+* displaying selected presets and items;
 * presenting browser profiles;
 * configuring deletion method and write check;
 * showing the pre-deletion review and requesting destructive confirmation;
 * requesting PIN authorization;
-* displaying per-item results, progress, and errors;
-* managing frontend state.
+* displaying per-item results, progress, and errors.
 
-The frontend should not be considered the final security boundary for filesystem operations.
+`src/ui/` shows state and reports what the user asked for; it holds no safety rule and never names the deletion engine. It reaches the engine only through `src/core/` objects owned by `Session` (`PinStore`, `PresetStore`, `Reviews`, `Runner`, `Scanner`, `Computer`). Long work such as opening, counting, listing, saving, recovery, and deletion runs off the interface thread through background tasks. The item list is virtualized.
 
-Security-sensitive checks must also exist in the Rust backend.
+The interface should not be considered the final security boundary for filesystem operations.
 
-## Frontend State
+Security-sensitive checks must also exist in `src/core/` and the deletion engine.
 
-The current frontend separates major state areas into contexts.
+## Core
 
-### Shred state
+`src/core/` owns the application rules and is the only place in the `knockknock` crate that may name the deletion engine.
 
-Tracks information including:
-
-* selected file/folder targets;
-* deletion method and write-check selection;
-* execution state;
-* operation logs;
-* progress;
-* persisted-target state;
-* active vault PIN state.
-
-### Browser state
-
-Tracks:
-
-* detected browsers;
-* detected profiles;
-* profile selection;
-* browser scan state.
-
-### Settings state
-
-Tracks user-configurable application settings such as:
-
-* operation-log behavior;
-* path display/masking;
-* system-file protection (`protect_system_files`, on by default).
-
-### Navigation state
-
-Tracks application navigation and layout state.
-
-## Tauri IPC
-
-The frontend calls Rust through registered Tauri commands.
-
-The backend currently exposes command groups covering areas including:
-
-### Shredding
-
-* `execute_roots`, `cancel_shred`, `begin_shred_operation`, `is_shred_operation_cancelled`;
-* `unfinished_records`, `discard_unfinished_record` — list and discard deletions recovery could not finish;
-* `validate_paths`, `validate_targets` — validation and availability;
-* `get_drive_info`, `get_all_drive_info`;
-* `open_files_windows`, `open_folders_windows`;
-* `request_elevation`;
-* `review_deletion` — read-only pre-deletion review;
-* `run_cleanup` — optional free-space cleanup for stored run records;
-* `get_trash_report`, `shred_trash` — list the current user's Recycle Bin / Trash and delete confirmed items from it.
-
-### Browsers
-
-* `detect_browsers` — detect supported browsers and profiles with their running state;
-* `check_browser_running_states` — refresh running state without browser discovery;
-* `shred_browser_data` — close the selected browser, then process selected local profile data.
-
-### PIN
-
-* configure a PIN (`setup_pin`);
-* verify a PIN (`verify_pin`);
-* enable/disable PIN protection (`set_pin_enabled`, `disable_pin`);
-* inspect lockout state (`is_pin_enabled`, `has_pin`, `is_pin_locked`, `get_lockout_remaining`);
-* change a PIN (`change_pin`);
-* reset application protection (`reset_app`, `reset_app_without_pin`).
-
-### Persisted targets
-
-* save target state (`save_vault`);
-* load target state (`load_vault`);
-* clear persisted target state (`clear_vault`);
-* check whether persisted state exists (`vault_exists`).
-
-### Settings
-
-* load application settings (`get_settings`);
-* save application settings (`save_settings`), including `protect_system_files`.
-
-### Tray and notifications
-
-* synchronize tray state (`sync_tray_state`);
-* minimize to tray (`minimize_to_tray`);
-* send local notifications (`send_notification`).
-
-Security-sensitive operations must validate backend inputs rather than relying on frontend presentation state.
+* `boundary_tests` - checks that nothing outside `core/` names the deletion engine.
+* `browser_data` - finds which browsers a chosen file or folder concerns, so such an item is deleted only while they are closed.
+* `computer` - chooses the computer a session works on (this one, or a stand-in for tests/demo) and provides browsers, review, run, and restart-as-administrator access.
+* `data_dir` - owns the portable data folder, its lock, and the claims that keep runs and PIN changes from conflicting.
+* `elevation` - starts the app again through the Windows administrator prompt for "Retry as admin", with one fixed argument and nothing else.
+* `pin` - PIN hashing, verification, persistent lockout, and the proof that a check passed.
+* `review` - freezes selected presets and current settings into a review that a run can take; nothing not reviewed can be deleted.
+* `run` - the only way to start or stop a deletion; it takes a frozen review, asks for the PIN itself, runs the engine, and reports events.
+* `scan` - reads names and metadata inside preset items for display; it changes nothing.
+* `settings` - loads and saves `settings.json` in the data folder.
+* `steps` - shared write and erase steps for PIN files and the saved preset list.
+* `vault` - the presets in memory and their encrypted saved copy, opened and saved under the PIN proof.
 
 ## Rust Backend Modules
 
