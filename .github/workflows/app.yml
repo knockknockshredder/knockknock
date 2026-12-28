@@ -92,7 +92,7 @@ jobs:
           # removed; do not lower it to hide missing tests.
           case "${{ matrix.system }}" in
             windows) minimum=538 ;;
-            macos) minimum=521 ;;
+            macos) minimum=533 ;;
             x11 | wayland) minimum=532 ;;
             *) echo "::error::no recorded test count for ${{ matrix.system }}"; exit 1 ;;
           esac
