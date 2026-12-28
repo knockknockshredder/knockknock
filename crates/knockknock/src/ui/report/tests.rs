@@ -228,26 +228,100 @@ fn broke_with_unknown_items() {
     assert_eq!(not_deleted[0].name.as_ref(), "a.txt");
 }
 
+/// The Trash as a whole: its path is empty.
+fn whole_trash(status: RootStatus) -> RootResultDto {
+    let mut whole = folder_result();
+    whole.requested_path = String::new();
+    whole.status = status;
+    whole.root_removed = false;
+    whole
+}
+
 #[test]
-fn trash_entries() {
-    let mut f = reported(vec![]);
-    let mut r = item_result();
-    r.requested_path = String::new();
-    r.files_overwritten = 1;
-    f.trash.push(TrashEntry {
-        name: Some(EntryName::Original(std::ffi::OsString::from("photo.jpg"))),
-        left: TrashLeft::Content,
-        result: r,
-    });
-    let report = Report::new(&f);
-    let lines: Vec<_> = report
-        .lines
-        .iter()
-        .filter(|l| l.group == Group::Overwritten)
-        .collect();
-    assert_eq!(lines.len(), 1);
-    assert_eq!(lines[0].name.as_ref(), "photo.jpg");
-    assert_eq!(lines[0].folder.as_ref(), crate::ui::model::trash_name());
+fn an_emptied_trash_is_reported_as_overwritten() {
+    let report = Report::new(&reported(vec![whole_trash(RootStatus::Overwritten)]));
+
+    assert_eq!(report.heading, "Deleted");
+    assert_eq!(report.files(Group::Overwritten), 10);
+    assert_eq!(report.lines.len(), 1);
+    assert_eq!(report.lines[0].name.as_ref(), trash_name());
+}
+
+#[test]
+fn what_stays_in_the_trash_is_listed_by_its_old_name_and_counted_once() {
+    let mut whole = whole_trash(RootStatus::Failed);
+    whole.files_overwritten = 9;
+    whole.files_failed = 1;
+    let mut kept = item_result();
+    kept.requested_path = "C:/bin/$R1.jpg".into();
+    kept.status = RootStatus::Failed;
+    kept.root_removed = false;
+    kept.files_overwritten = 0;
+    kept.files_failed = 1;
+    kept.failures = vec![FileFailureDto {
+        path: kept.requested_path.clone(),
+        reason: FailureReason::InUse,
+        content_overwritten: false,
+        detail: String::new(),
+    }];
+    whole.failures = kept.failures.clone();
+    let mut finished = reported(vec![whole]);
+    for left in [TrashLeft::Content, TrashLeft::Record] {
+        finished.trash = vec![TrashEntry {
+            name: Some(EntryName::Original("photo.jpg".into())),
+            left,
+            result: kept.clone(),
+        }];
+        let report = Report::new(&finished);
+
+        assert_eq!(report.heading, "1 file is still here");
+        assert_eq!(report.files(Group::Overwritten), 9);
+        let shown: Vec<_> = report
+            .lines
+            .iter()
+            .map(|l| (l.group, l.name.as_ref(), l.note.as_ref()))
+            .collect();
+        let note = match left {
+            TrashLeft::Content => "In use",
+            TrashLeft::Record => "Content gone, its old name stays",
+        };
+        assert_eq!(
+            shown,
+            [
+                (Group::NotDeleted, "photo.jpg", note),
+                (Group::Overwritten, trash_name(), "9 files overwritten"),
+            ]
+        );
+    }
+}
+
+#[test]
+fn a_trash_that_could_not_be_listed_is_not_deleted() {
+    let mut whole = whole_trash(RootStatus::Failed);
+    whole.files_overwritten = 0;
+    whole.directories_removed = 0;
+    whole.failures = vec![FileFailureDto {
+        path: String::new(),
+        reason: FailureReason::Io,
+        content_overwritten: false,
+        detail: String::new(),
+    }];
+    let report = Report::new(&reported(vec![whole]));
+
+    assert_eq!(report.heading, "Not everything was deleted");
+    assert_eq!(report.lines.len(), 1);
+    assert_eq!(report.lines[0].name.as_ref(), trash_name());
+}
+
+#[test]
+fn a_folder_not_looked_into_does_not_say_zero_files() {
+    let mut folder = folder_result();
+    folder.status = RootStatus::NotStarted;
+    folder.files_overwritten = 0;
+    folder.directories_removed = 0;
+    let report = Report::new(&reported(vec![folder]));
+
+    assert_eq!(report.lines[0].note.as_ref(), "Not started");
 }
 
 #[test]

@@ -5,8 +5,13 @@ use std::path::Path;
 
 use gpui_kit::SharedString;
 
-use crate::core::run::{End, Finished, RootResultDto, RootStatus};
+use crate::core::review::LeftOutReason;
+use crate::core::run::{
+    Cleanup, CleanupStatus, End, Finished, ListUpdate, RootResultDto, RootStatus, TargetKind,
+    TrashEntry, TrashLeft,
+};
 use crate::core::scan::EntryName;
+use crate::core::vault::Item;
 
 use super::format;
 use super::model::{reason_text, recoverable_text, trash_name};
@@ -81,6 +86,12 @@ impl Report {
 
         for item in unknown {
             let (name, folder) = split_path(&item.path);
+            // The path of the Trash is empty.
+            let name = if name.is_empty() {
+                trash_name().to_owned()
+            } else {
+                name
+            };
             let search = item.path.to_lowercase();
             lines.push(Line {
                 group: Group::NotDeleted,
@@ -92,24 +103,46 @@ impl Report {
         }
 
         for result in items {
+            count(result, &mut counts);
             if !result.requested_path.is_empty() {
                 let (name, folder) = split_path(&result.requested_path);
-                push_result_lines(
-                    result,
-                    name,
-                    folder,
-                    result.requested_path.to_lowercase(),
-                    &mut lines,
-                    &mut counts,
-                );
+                let search = result.requested_path.to_lowercase();
+                push_result_lines(result, name, folder, search, &mut lines);
+                continue;
+            }
+            // The Trash as a whole. What is not gone for good is told entry by
+            // entry when its deletion reported them.
+            let first = lines.len();
+            let name = trash_name().to_owned();
+            let search = name.to_lowercase();
+            push_result_lines(result, name, String::new(), search, &mut lines);
+            if !finished.trash.is_empty() {
+                let whole = lines.split_off(first);
+                lines.extend(whole.into_iter().filter(|l| l.group == Group::Overwritten));
             }
         }
 
         for entry in &finished.trash {
             let name = trash_entry_name(entry);
-            let folder = trash_name().to_owned();
             let search = name.to_lowercase();
-            push_result_lines(&entry.result, name, folder, search, &mut lines, &mut counts);
+            let first = lines.len();
+            // The names inside the bin mean nothing to the user.
+            let mut result = entry.result.clone();
+            for failure in &mut result.failures {
+                failure.path.clear();
+            }
+            push_result_lines(&result, name, trash_name().to_owned(), search, &mut lines);
+            // Counted with the Trash as a whole.
+            let mut own = lines.split_off(first);
+            if entry.left == TrashLeft::Record {
+                for line in own.iter_mut().filter(|l| l.group == Group::NotDeleted) {
+                    line.note = match entry.name {
+                        Some(_) => "Content gone, its old name stays".into(),
+                        None => "Old names stay".into(),
+                    };
+                }
+            }
+            lines.extend(own.into_iter().filter(|l| l.group != Group::Overwritten));
         }
 
         lines.sort_by_key(|line| line.group.index());
@@ -118,7 +151,7 @@ impl Report {
         let stopped = finished.stopped;
         let has_not_deleted = lines.iter().any(|line| line.group == Group::NotDeleted);
         let has_not_started = lines.iter().any(|line| line.group == Group::NotStarted);
-        let heading = heading(
+        let (heading, alarm) = heading(
             stopped,
             &counts,
             has_not_deleted,
@@ -126,9 +159,6 @@ impl Report {
             saw_broke,
             lines.is_empty(),
         );
-        // The spec gives the heading/alarm rules explicitly.
-        let (heading, alarm) = heading;
-
         let sub = build_sub(&counts, stopped);
         let log_line = build_log_line(&counts, stopped);
 
@@ -255,25 +285,29 @@ fn push_result_lines(
     folder: String,
     search: String,
     lines: &mut Vec<Line>,
-    counts: &mut [u64; 4],
 ) {
-    let is_single_file = result.kind == crate::core::run::TargetKind::File;
+    let is_single_file = result.kind == TargetKind::File;
     let name_s: SharedString = name.into();
     let folder_s: SharedString = folder.into();
 
     // Not deleted: one per failure.
     for failure in &result.failures {
-        let (failure_name, failure_folder) = split_path(&failure.path);
+        let (failure_name, failure_folder, failure_search) = if failure.path.is_empty() {
+            (name_s.clone(), folder_s.clone(), search.clone())
+        } else {
+            let (name, folder) = split_path(&failure.path);
+            (name.into(), folder.into(), failure.path.to_lowercase())
+        };
         let mut note = reason_text(failure.reason).to_owned();
         if failure.content_overwritten {
             note.push_str(", content already changed");
         }
         lines.push(Line {
             group: Group::NotDeleted,
-            name: failure_name.into(),
-            folder: failure_folder.into(),
+            name: failure_name,
+            folder: failure_folder,
             note: note.into(),
-            search: failure.path.to_lowercase(),
+            search: failure_search,
         });
     }
     if result.failures.is_empty()
@@ -295,15 +329,15 @@ fn push_result_lines(
             + result.directories_removed
             + result.links_removed
             > 0;
-        let note = if already_gone {
-            format!(
-                "Partly deleted, {} not started",
-                format::files(result.files_not_started)
-            )
-        } else if is_single_file {
-            "Not started".to_owned()
+        let what = if is_single_file || result.files_not_started == 0 {
+            "not started".to_owned()
         } else {
             format!("{} not started", format::files(result.files_not_started))
+        };
+        let note = if already_gone {
+            format!("Partly deleted, {what}")
+        } else {
+            capitalized(&what)
         };
         lines.push(Line {
             group: Group::NotStarted,
@@ -321,7 +355,7 @@ fn push_result_lines(
             .first()
             .map(|r| capitalized(recoverable_text(r.reason)))
             .unwrap_or_else(|| "May be recoverable".to_owned());
-        let note = if is_single_file {
+        let note = if is_single_file || result.files_may_be_recoverable == 0 {
             reason
         } else {
             format!(
@@ -355,8 +389,10 @@ fn push_result_lines(
             search: search.clone(),
         });
     }
+}
 
-    // Counts are file counts summed over results (once per result, not per line).
+/// Files, once per result and not per line.
+fn count(result: &RootResultDto, counts: &mut [u64; 4]) {
     counts[Group::NotDeleted.index()] += result.files_failed;
     counts[Group::NotStarted.index()] += result.files_not_started;
     counts[Group::MayBeRecoverable.index()] += result.files_may_be_recoverable;
@@ -376,7 +412,7 @@ fn split_path(path: &str) -> (String, String) {
     (name, folder)
 }
 
-fn trash_entry_name(entry: &crate::core::run::TrashEntry) -> String {
+fn trash_entry_name(entry: &TrashEntry) -> String {
     match &entry.name {
         Some(EntryName::Original(name) | EntryName::InBin(name)) => {
             name.to_string_lossy().into_owned()
@@ -401,33 +437,37 @@ fn capitalized(text: &str) -> String {
 fn build_notes(finished: &Finished) -> Vec<SharedString> {
     let mut notes: Vec<SharedString> = Vec::new();
     for left in &finished.left_out {
-        if let crate::core::vault::Item::Path { path, .. } = &left.item {
-            notes.push(format!("Kept: {path} (no longer in the presets)").into());
-        }
+        let name = match &left.item {
+            Item::Path { path, .. } => path,
+            Item::BrowserProfile { profile_path, .. } => profile_path,
+            Item::RecycleBin => trash_name(),
+        };
+        let why = match left.reason {
+            LeftOutReason::Removed => "no longer in the presets",
+            LeftOutReason::OuterRemoved => "its folder is no longer in the presets",
+        };
+        notes.push(format!("Kept: {name} ({why})").into());
     }
     match &finished.cleanup {
-        crate::core::run::Cleanup::NotRequested => {}
-        crate::core::run::Cleanup::Stopped => notes.push("Free space not cleaned: stopped".into()),
-        crate::core::run::Cleanup::NoDrive => notes.push("Free space: no drive to clean".into()),
-        crate::core::run::Cleanup::Broke => notes.push("Free space cleanup broke off".into()),
-        crate::core::run::Cleanup::Steps(steps) => {
+        Cleanup::NotRequested => {}
+        Cleanup::Stopped => notes.push("Free space not cleaned: stopped".into()),
+        Cleanup::NoDrive => notes.push("Free space: no drive to clean".into()),
+        Cleanup::Broke => notes.push("Free space cleanup broke off".into()),
+        Cleanup::Steps(steps) => {
             notes.extend(steps.iter().map(|step| {
                 let status = match step.status {
-                    crate::core::run::CleanupStatus::Done => "cleaned",
-                    crate::core::run::CleanupStatus::NotChecked => "not checked",
-                    crate::core::run::CleanupStatus::Declined => "declined",
-                    crate::core::run::CleanupStatus::Unsupported => "not supported",
-                    crate::core::run::CleanupStatus::Failed => "failed",
-                    crate::core::run::CleanupStatus::NotStarted => "not started",
+                    CleanupStatus::Done => "cleaned",
+                    CleanupStatus::NotChecked => "not checked",
+                    CleanupStatus::Declined => "declined",
+                    CleanupStatus::Unsupported => "not supported",
+                    CleanupStatus::Failed => "failed",
+                    CleanupStatus::NotStarted => "not started",
                 };
                 format!("Free space on {}: {status}", step.volume).into()
             }));
         }
     }
-    if matches!(
-        finished.list,
-        crate::core::run::ListUpdate::NotSaved(_) | crate::core::run::ListUpdate::Broke
-    ) {
+    if matches!(finished.list, ListUpdate::NotSaved(_) | ListUpdate::Broke) {
         notes.push("The saved list was not updated. Deleted items may still be listed".into());
     }
     notes
@@ -435,4 +475,3 @@ fn build_notes(finished: &Finished) -> Vec<SharedString> {
 
 #[cfg(test)]
 mod tests;
-
