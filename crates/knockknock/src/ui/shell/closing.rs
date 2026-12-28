@@ -3,7 +3,7 @@ use gpui_kit::Context;
 use super::super::app::Shredder;
 use super::copy;
 
-/// alse while a deletion runs, so closing does not end it without the PIN
+/// False while a deletion runs, so closing does not end it without the PIN
 /// that Stop asks for, in the middle of a file.
 pub fn may_close(this: &mut Shredder, cx: &mut Context<Shredder>) -> bool {
     if this.running() {

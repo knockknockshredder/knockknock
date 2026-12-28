@@ -1,11 +1,19 @@
+use std::sync::Arc;
+
+use futures::{channel::mpsc, StreamExt as _};
 use gpui::ClipboardItem;
-use gpui_kit::{AppContext as _, Context, SharedString, SystemNotification, Window};
+use gpui_kit::{Context, SharedString, SystemNotification, Window};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
 use super::super::app::{Page, Shredder};
 use super::super::session::Gate;
 use super::copy;
+
+/// `icons/icon-256.png` at 64 x 64, as RGBA bytes: no image decoder is needed
+/// for one picture.
+const ICON: &[u8] = include_bytes!("../../../icons/tray-64.rgba");
+const ICON_SIZE: u32 = 64;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum TrayAction {
@@ -23,13 +31,9 @@ pub struct Tray {
 }
 
 pub(crate) fn install(window: &mut Window, cx: &mut Context<Shredder>) -> Option<Tray> {
-    let icon = tray_icon::Icon::from_rgba(
-        super::icon::RGBA.to_vec(),
-        super::icon::WIDTH,
-        super::icon::HEIGHT,
-    )
-    .map_err(|err| eprintln!("tray icon: {err}"))
-    .ok()?;
+    let icon = tray_icon::Icon::from_rgba(ICON.to_vec(), ICON_SIZE, ICON_SIZE)
+        .map_err(|err| eprintln!("tray icon: {err}"))
+        .ok()?;
 
     let menu = Menu::new();
     let delete = MenuItem::new(copy::DELETE_SELECTED, true, None);
@@ -56,57 +60,28 @@ pub(crate) fn install(window: &mut Window, cx: &mut Context<Shredder>) -> Option
         .with_tooltip(copy::TOOLTIP)
         .with_icon(icon)
         .with_menu(Box::new(menu))
+        .with_menu_on_left_click(false)
         .build()
         .map_err(|err| eprintln!("tray: {err}"))
         .ok()?;
 
-    let delete_id = delete.id().clone();
-    let clear_id = clear.id().clone();
-    let show_id = show.id().clone();
-    let settings_id = settings.id().clone();
-    let quit_id = quit.id().clone();
-
-    cx.spawn_in(window, async move |this, cx| loop {
-        let got = cx
-            .background_spawn(async move { MenuEvent::receiver().recv() })
-            .await;
-        let Ok(event) = got else {
-            break;
-        };
-        let action = if event.id == delete_id {
-            Some(TrayAction::DeleteSelected)
-        } else if event.id == clear_id {
-            Some(TrayAction::ClearClipboard)
-        } else if event.id == show_id {
-            Some(TrayAction::Show)
-        } else if event.id == settings_id {
-            Some(TrayAction::Settings)
-        } else if event.id == quit_id {
-            Some(TrayAction::Quit)
-        } else {
-            None
-        };
-        let Some(action) = action else {
-            continue;
-        };
-        let keep = this
-            .update_in(cx, |this, window, cx| {
-                this.apply_tray_action(action, window, cx)
-            })
-            .unwrap_or(false);
-        if !keep {
-            break;
+    let actions = [
+        (delete.id().clone(), TrayAction::DeleteSelected),
+        (clear.id().clone(), TrayAction::ClearClipboard),
+        (show.id().clone(), TrayAction::Show),
+        (settings.id().clone(), TrayAction::Settings),
+        (quit.id().clone(), TrayAction::Quit),
+    ];
+    // The handlers may run on a thread of the tray's own, so they only pass the
+    // choice on. Waiting here takes no thread away from the rest of the app.
+    let (choose, mut chosen) = mpsc::unbounded();
+    let click = choose.clone();
+    MenuEvent::set_event_handler(Some(Arc::new(move |event: MenuEvent| {
+        if let Some((_, action)) = actions.iter().find(|(id, _)| *id == event.id) {
+            let _ = choose.unbounded_send(*action);
         }
-    })
-    .detach();
-
-    cx.spawn_in(window, async move |this, cx| loop {
-        let got = cx
-            .background_spawn(async move { TrayIconEvent::receiver().recv() })
-            .await;
-        let Ok(event) = got else {
-            break;
-        };
+    })));
+    TrayIconEvent::set_event_handler(Some(move |event| {
         if matches!(
             event,
             TrayIconEvent::Click {
@@ -115,9 +90,14 @@ pub(crate) fn install(window: &mut Window, cx: &mut Context<Shredder>) -> Option
                 ..
             }
         ) {
+            let _ = click.unbounded_send(TrayAction::Show);
+        }
+    }));
+    cx.spawn_in(window, async move |this, cx| {
+        while let Some(action) = chosen.next().await {
             let keep = this
                 .update_in(cx, |this, window, cx| {
-                    this.apply_tray_action(TrayAction::Show, window, cx)
+                    this.apply_tray_action(action, window, cx)
                 })
                 .unwrap_or(false);
             if !keep {
@@ -138,8 +118,12 @@ impl Tray {
     pub fn sync(&self, view: &Shredder) {
         let running = view.running();
         let open = view.gate == Gate::Open;
-        self.delete.set_enabled(!running);
-        self.settings.set_enabled(open && !running);
+        // Runs with every frame, so the system menu is touched only on a change.
+        for (item, enabled) in [(&self.delete, !running), (&self.settings, open && !running)] {
+            if item.is_enabled() != enabled {
+                item.set_enabled(enabled);
+            }
+        }
     }
 }
 
@@ -221,6 +205,7 @@ impl Shredder {
         self.say(text, cx);
     }
 }
+
 #[cfg(test)]
 mod tests {
     use gpui_kit::TestAppContext;

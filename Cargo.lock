@@ -4212,6 +4212,7 @@ version = "0.7.1"
 dependencies = [
  "aes-gcm",
  "bcrypt",
+ "futures",
  "gpui",
  "gpui-kit",
  "knockknock-engine",
