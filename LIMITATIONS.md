@@ -342,7 +342,7 @@ PIN protection is an application access and authorization mechanism.
 
 A numeric PIN has limited entropy.
 
-The application's persistent lockout slows repeated interactive attempts through KnockKnock, but an attacker who obtains local application data may have a different offline attack model.
+The application's persistent wait after wrong PINs slows repeated interactive attempts through KnockKnock, but setting the computer's clock forward ends a wait early, and an attacker who obtains local application data may have a different offline attack model.
 
 For stronger device-level protection, use:
 
@@ -352,7 +352,7 @@ For stronger device-level protection, use:
 
 ## Encrypted Target List
 
-KnockKnock encrypts its persisted target list when PIN-backed persistence is active.
+KnockKnock encrypts the saved copy of the presets, called the saved list here, when a PIN is on. Without a PIN nothing is saved, and the presets are gone when the app closes.
 
 This protects target metadata managed by KnockKnock.
 
@@ -360,7 +360,7 @@ It does **not** encrypt the target files themselves.
 
 If a PIN change is interrupted, only one PIN works afterwards: the previous one if the saved list is still the one saved under it, otherwise the new one, including when the list is damaged or missing. While the saved list cannot be read, no PIN is accepted. Do not go back to version 0.6.0 while a change is unfinished: it only knows the new PIN, which may not open the list; unlock once in this version first. A list left unreadable by an interrupted PIN change in version 0.6.0 or earlier cannot be repaired.
 
-The list is saved when it changes, and an empty list removes the saved-list file. Your PIN and settings stay when the saved list is removed. Failed and not-started targets stay in the saved list.
+The list is saved when a preset changes, and removing the last preset removes the saved-list file. Your PIN and settings stay when the saved list is removed. Failed and not-started targets stay in the saved list.
 
 When the list changes, KnockKnock tries to overwrite its previous saved copy. This is best effort:
 
@@ -368,7 +368,9 @@ When the list changes, KnockKnock tries to overwrite its previous saved copy. Th
 * a power cut during a save on FAT32 or exFAT can lose the saved list;
 * a power cut while the stored PIN is replaced on FAT32 or exFAT can damage it, so that no PIN is accepted and only a reset helps;
 * if KnockKnock is interrupted between replacing a non-empty list and overwriting the old copy, the old copy stays in free space;
-* two running copies of the app can disturb each other's saves and startup cleanup.
+* a second copy of the app is refused while the first one runs, but version 0.7.1 and older do not take part in this: one of them running on the same folder can disturb saves and startup cleanup.
+
+Turning the PIN off removes the saved list in the same best-effort way.
 
 The recovery journal holds paths in plain text while deletions are unfinished. Its replaced content is overwritten in the same best-effort way.
 
@@ -381,6 +383,10 @@ Other records are outside its control or not changed by it:
 * on Linux, the GTK file chooser may keep its own recent-files list;
 * on macOS, the file panel may remember the last folder used in the app's preferences;
 * drag and drop, the file manager, and the operating system keep their own records.
+
+## Folder Depth
+
+Folders are followed 50 levels deep. A folder below that is not opened: it stays, with everything in it and the folders above it, and is reported as not deleted.
 
 ## Protect System Files
 
@@ -401,8 +407,9 @@ This directory contains application-managed state such as:
 * PIN-related state;
 * persisted target data;
 * journal state;
-* settings;
-* WebView data.
+* settings.
+
+Version 0.7.1 and older also kept the data of their web interface there, in `webview`. Newer versions do not use that folder and do not remove it.
 
 Deleting KnockKnock-managed application data should not be described as "removing all traces."
 
