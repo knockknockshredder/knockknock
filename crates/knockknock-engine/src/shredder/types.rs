@@ -112,19 +112,6 @@ pub struct VerificationResult {
     pub passed: bool,
 }
 
-/// Progress event sent to the interface
-#[derive(Debug, Clone, Serialize)]
-pub struct ProgressEvent {
-    pub file_path: String,
-    pub file_size: u64,
-    pub bytes_written: u64,
-    pub current_pass: u32,
-    pub total_passes: u32,
-    pub speed_bytes_per_sec: u64,
-    pub estimated_time_remaining_secs: u64,
-    pub status: ShredStatus,
-}
-
 // ---------------------------------------------------------------------------
 // v2 policy model (Phase 1, additive). The legacy PatternType / ShredResult
 // types above stay live for the progress/verification machinery (M8).
@@ -215,34 +202,6 @@ pub(crate) fn validate_storage_for_method(
         });
     }
     Ok(())
-}
-
-/// Metadata returned to the interface for each path discovered during
-/// `validate_paths`.
-///
-/// `kind` is the same classification the shredder uses: `Directory` for a
-/// selected directory root (preserved as one record, never flattened),
-/// `Link` for real filesystem links (Unix symlinks, NTFS symlinks, junctions),
-/// and `File` for regular files and `.lnk` shell shortcuts (file data).
-/// `is_shortcut` flags `.lnk` shell shortcuts, NTFS symlinks, junctions, and
-/// Unix symlinks — any path whose target would survive the link's destruction.
-/// `shortcut_target` is the resolved target path when classification found one.
-#[derive(Debug, Clone, Serialize)]
-pub struct FileMetadata {
-    pub path: String,
-    pub name: String,
-    pub size: u64,
-    pub kind: TargetKind,
-    pub is_shortcut: bool,
-    pub shortcut_target: Option<String>,
-}
-
-/// A selected path that `validate_paths` refused, with the same stable
-/// reason code the execution path uses.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
-pub struct RefusedPath {
-    pub path: String,
-    pub reason: FailureReason,
 }
 
 #[cfg(test)]

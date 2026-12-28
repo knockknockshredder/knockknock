@@ -60,24 +60,3 @@ pub struct BrowserShredRequest {
     pub method: crate::shredder::types::DeletionMethod,
     pub write_check: crate::shredder::types::WriteCheck,
 }
-
-/// Request to check the current running state of an already-discovered
-/// browser. `profile_paths` are the known profile directories; no
-/// installed-browser discovery or profile enumeration happens.
-#[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserRunningCheck {
-    pub browser_id: String,
-    pub profile_paths: Vec<String>,
-}
-
-/// Current running state for one requested browser. `Unknown` is deliberately
-/// distinct from `Closed` so callers cannot accidentally permit cleanup when
-/// the configured browser has no reliable running-state policy or inspection
-/// fails.
-#[derive(Debug, Clone, Serialize)]
-#[serde(rename_all = "camelCase")]
-pub struct BrowserRunningState {
-    pub browser_id: String,
-    pub state: BrowserRunningStatus,
-}
