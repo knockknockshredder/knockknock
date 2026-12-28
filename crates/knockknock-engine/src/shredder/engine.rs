@@ -60,9 +60,11 @@ pub(crate) fn write_pass(
         // Fill buffer based on pattern at absolute file position `written`.
         // For Random-with-seed this seeks the cipher to `written` (O(1)) and
         // runs the keystream into the buffer.
-        fill_pattern_buffer(buffer, pattern, &mut cipher, written, path)?;
+        // Only what is written: most files are far smaller than the buffer.
+        let chunk = &mut buffer[..to_write];
+        fill_pattern_buffer(chunk, pattern, &mut cipher, written, path)?;
 
-        file.write_all(&buffer[..to_write])
+        file.write_all(chunk)
             .map_err(|e| ShredError::from_io_error(path.to_path_buf(), e))?;
         written += to_write as u64;
         remaining -= to_write as u64;
