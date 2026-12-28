@@ -409,7 +409,7 @@ This directory contains application-managed state such as:
 * journal state;
 * settings.
 
-Version 0.7.1 and older also kept the data of their web interface there, in `webview`. Newer versions do not use that folder and do not remove it.
+Version 0.7.1 and older also kept the data of their web interface there, in `webview`. Newer versions remove that folder at the start with ordinary deletion, not overwriting. On macOS the web interface kept its data in the user's `Library` folder; that copy is not removed.
 
 Deleting KnockKnock-managed application data should not be described as "removing all traces."
 
@@ -451,6 +451,8 @@ Elevation does not:
 * bypass every operating-system protection;
 * make an unsupported filesystem safe;
 * guarantee successful deletion.
+
+On Windows, "Retry as administrator" starts the application's own `.exe` again. While KnockKnock runs, other programs cannot replace that file. A program that replaced it before KnockKnock was started is not noticed: the file is not signed, so the Windows prompt cannot name its publisher.
 
 ## Compliance
 

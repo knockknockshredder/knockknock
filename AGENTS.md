@@ -137,7 +137,7 @@ The following invariants must hold:
 - Report data as overwritten only when that is confirmed for the filesystem and file in question. Otherwise report that it may be recoverable.
 - A problem with one item does not stop the others. Every failure is listed with its path and reason.
 - A later step never upgrades a deletion result.
-- Elevate one fixed operation at a time, with validated arguments and no shell. Never run the whole application as root, and never install a resident privileged helper.
+- Elevate one fixed operation at a time, with validated arguments and no shell. Never run the whole application as root, and never install a resident privileged helper. The one exception is "Retry as administrator" on Windows: after the user confirms, the application restarts itself with one fixed argument and deletes nothing without a new review.
 - Cancellation is not Undo.
 - Already processed data must never be represented as restored or recoverable by KnockKnock.
 - Crash recovery refers to recovery of operation state, not recovery of deleted user data.

@@ -18,7 +18,8 @@ The interface is now native Rust, built with GPUI, and presets replace the singl
 
 ### Changed
 
-- **Native interface** — Tauri, React, and the system WebView are no longer used.
+- **Native interface** — Tauri, React, and the system WebView are no longer used. The `webview` folder that older versions left in `KnockKnock-data` is removed at the first start.
+- **Retry as administrator** — While KnockKnock runs, no other program can replace its `.exe` before the administrator prompt.
 - **Saved list** — The list of an older version becomes the preset "Saved list". Settings, PIN, and unfinished deletions are kept.
 - **Wrong PIN** — The fifth wrong try starts a wait of 30 seconds, doubled by each further one up to 5 minutes. Before, the third started a wait of 5 minutes.
 - **PIN for Stop** — The PIN is now checked by the code that stops a deletion, not only asked for by the dialog.
