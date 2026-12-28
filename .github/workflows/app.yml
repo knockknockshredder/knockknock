@@ -91,9 +91,9 @@ jobs:
           # Minimum number of passed tests. Update it when tests are added or
           # removed; do not lower it to hide missing tests.
           case "${{ matrix.system }}" in
-            windows) minimum=537 ;;
+            windows) minimum=538 ;;
             macos) minimum=521 ;;
-            x11 | wayland) minimum=531 ;;
+            x11 | wayland) minimum=532 ;;
             *) echo "::error::no recorded test count for ${{ matrix.system }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/app-tests.log"
@@ -130,6 +130,17 @@ jobs:
           bash scripts/app-check/linux-run.sh ${{ matrix.system }} \
             python3 -B scripts/app-check/check.py --system ${{ matrix.system }} \
             --exe target/release/knockknock --out app-check --input
+
+      - name: Delete the demo files through the app
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          case "${{ matrix.system }}" in
+            windows) python -B scripts/app-check/deletion.py --exe target/release/knockknock.exe --out app-check/deletion ;;
+            macos) python3 -B scripts/app-check/deletion.py --exe target/release/knockknock --out app-check/deletion ;;
+            *) bash scripts/app-check/linux-run.sh ${{ matrix.system }} \
+                 python3 -B scripts/app-check/deletion.py --exe target/release/knockknock --out app-check/deletion ;;
+          esac
 
       - name: Upload screenshots and numbers
         if: always()
