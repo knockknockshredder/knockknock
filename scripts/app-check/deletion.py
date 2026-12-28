@@ -3,8 +3,8 @@
     python deletion.py --exe <app> --out <folder>
 
 `--demo` runs the real engine on made-up files inside its own folder; browsers,
-the bin and the free-space cleanup are stand-ins there. The three cases run at
-the same time, each on its own folder. The app must be a release
+the bin and the free-space cleanup are stand-ins there. A last case opens the
+files of 0.7.1 and deletes nothing. The cases run at the same time, each on its own folder. The app must be a release
 build with `driver`: a debug build overwrites too slowly for the time limits."""
 
 import argparse
@@ -32,6 +32,9 @@ SOURCES = [
 ]
 LOOSE = ["Desktop", "Downloads", "Documents"]
 FINISH = 120
+#: Written by the unchanged code of 0.7.1, under `OLD_PIN`.
+OLD_DATA = Path(__file__).resolve().parents[2] / "crates/knockknock/src/core/vault/tests/0.7.1"
+OLD_PIN = "111111"
 
 
 class App:
@@ -92,15 +95,15 @@ class App:
                     raise
             time.sleep(0.3)
 
-    def ready(self):
-        return "Sources" in self.labels("button")
+    def ready(self, preset="Sources"):
+        return preset in self.labels("button")
 
-    def unlock(self):
+    def unlock(self, preset="Sources", pin=PIN):
         self.until(lambda: self.has("id:pin-input"), "the PIN screen")
-        expect(not self.ready(), "the app opened without its PIN")
-        self.send("type " + PIN)
+        expect(not self.ready(preset), "the app opened without its PIN")
+        self.send("type " + pin)
         self.send("key enter")
-        self.until(self.ready, "the main screen")
+        self.until(lambda: self.ready(preset), "the main screen")
 
     def confirm(self):
         """Opens the confirmation; only the made-up preset may take part."""
@@ -259,6 +262,32 @@ def crash(exe, folder):
         app.stop()
 
 
+def upgrade_from_0_7_1(exe, folder):
+    old = {name: (OLD_DATA / name).read_bytes() for name in ("pin.json", "vault.json")}
+    for name, content in old.items():
+        (folder / name).write_bytes(content)
+    app = App(exe, folder)
+    try:
+        app.until(lambda: app.has("id:pin-input"), "the PIN screen")
+        app.send("type " + WRONG)
+        app.send("key enter")
+        time.sleep(3)
+        expect(not app.ready("Saved list"), "a wrong PIN opened the old list")
+        expect((folder / "vault.json").read_bytes() == old["vault.json"], "a wrong PIN changed the old list")
+        app.unlock("Saved list", OLD_PIN)
+        app.until(lambda: (folder / "vault.json").read_bytes() != old["vault.json"], "the new format on disk")
+    finally:
+        app.stop()
+    app = App(exe, folder)
+    try:
+        app.unlock("Saved list", OLD_PIN)
+        names = [label for label in app.labels("button") if label.startswith("Expand ")]
+        expect(names == ["Expand Saved list"], f"the presets are {names}")
+        return "the old PIN opens the old list as the preset Saved list, also after a restart"
+    finally:
+        app.stop()
+
+
 def main():
     parser = argparse.ArgumentParser()
     parser.add_argument("--exe", required=True)
@@ -281,7 +310,7 @@ def main():
                 sealed.chmod(0o700)
             shutil.rmtree(folder, ignore_errors=True)
 
-    cases = [full_deletion, stop_with_pin, crash]
+    cases = [full_deletion, stop_with_pin, crash, upgrade_from_0_7_1]
     with ThreadPoolExecutor(len(cases)) as pool:
         results = list(pool.map(run, cases))
     for case, (good, text) in zip(cases, results):
