@@ -180,10 +180,13 @@ impl Shredder {
         let Some(session) = &self.session else {
             return;
         };
-        let presets: Vec<(PresetId, String)> = self
+        let again = matches!(source, Source::Retry(_));
+        let mut presets: Vec<(PresetId, String)> = self
             .presets
             .iter()
-            .map(|preset| (preset.id.clone(), preset.name.clone()))
+            .enumerate()
+            .filter(|(at, _)| again || self.selected.contains(at))
+            .map(|(_, preset)| (preset.id.clone(), preset.name.clone()))
             .collect();
         // Asked here, so that reviews are numbered in the order of the clicks.
         let retry = match &source {
@@ -197,6 +200,11 @@ impl Shredder {
         let token = confirm.token.clone();
         let made = cx.background_spawn(async move {
             let review = pending.run().map_err(review_error)?;
+            if again {
+                // The report may be about fewer presets than are selected now.
+                let held: Vec<_> = review.items().iter().flat_map(|i| i.presets()).collect();
+                presets.retain(|(id, _)| held.contains(&id));
+            }
             let places = computer
                 .places(&dir)
                 .map_err(|_| "Couldn't read the protected locations")?;
@@ -333,11 +341,11 @@ impl Shredder {
             free_space_cleanup: confirm.cleanup && shown.review.free_space_cleanup_offered(),
         };
         // Of a try-again only these take part.
-        let again = confirm.retry.is_some().then(|| Again {
-            paths: included(&shown.review)
+        let again = confirm.retry.is_some().then(|| {
+            included(&shown.review)
                 .map(|entry| item_path(entry.item()))
-                .collect(),
-            trash_files: shown.review.counts().trash as u64,
+                .zip(shown.files.iter().copied())
+                .collect::<Again>()
         });
         let pin = match &confirm.pin {
             None => None,

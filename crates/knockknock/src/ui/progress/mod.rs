@@ -108,6 +108,8 @@ struct ItemSlot {
     covered: bool,
     /// Not part of this run (kept from a previous run for display only).
     excluded: bool,
+    /// Files the runs before this new try deleted.
+    before: Counts,
 }
 
 impl ItemSlot {
@@ -123,14 +125,19 @@ impl ItemSlot {
             has_result: false,
             covered: item.covered,
             excluded: false,
+            before: Counts::default(),
         }
     }
 
     fn view(&self) -> ItemView {
         ItemView {
             kind: self.kind,
-            total_files: self.total_files,
-            counts: self.counts,
+            total_files: self.before.processed() + self.total_files,
+            counts: Counts {
+                overwritten: self.before.overwritten + self.counts.overwritten,
+                may_be_recoverable: self.before.may_be_recoverable + self.counts.may_be_recoverable,
+                ..self.counts
+            },
             awaiting: self.awaiting,
             state: self.state,
         }
@@ -144,13 +151,8 @@ enum Lookup {
     Unplaced,
 }
 
-/// What a new try takes up again.
-pub struct Again {
-    /// None is the Trash.
-    pub paths: HashSet<Option<PathBuf>>,
-    /// Only these entries of the Trash.
-    pub trash_files: u64,
-}
+/// What a new try takes up again, with the files still there. None is the Trash.
+pub type Again = HashMap<Option<PathBuf>, u64>;
 
 /// Progress of a real deletion, fed by run events.
 #[derive(Debug)]
@@ -183,15 +185,21 @@ impl RunProgress {
             .map(|slot| (&slot.path, slot))
             .collect();
         let slot = |mut item: ProgressItem| {
-            if again.paths.contains(&item.path) {
-                if item.path.is_none() {
-                    item.files = again.trash_files;
+            let ended = ended.get(&item.path);
+            if let Some(&files) = again.get(&item.path) {
+                item.files = files;
+                let mut slot = ItemSlot::new(item);
+                if let Some(ended) = ended {
+                    let counts = ended.view().counts;
+                    slot.before.overwritten = counts.overwritten;
+                    slot.before.may_be_recoverable = counts.may_be_recoverable;
                 }
-                return ItemSlot::new(item);
+                return slot;
             }
             let mut slot = ItemSlot::new(item);
             slot.excluded = true;
-            if let Some(ended) = ended.get(&slot.path) {
+            if let Some(ended) = ended {
+                slot.before = ended.before;
                 slot.counts = ended.counts;
                 slot.state = ended.state;
                 slot.has_result = ended.has_result;

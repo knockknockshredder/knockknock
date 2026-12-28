@@ -47,6 +47,8 @@ pub struct Summary {
     /// What the delete button says; `None` when nothing can be deleted.
     pub button: Option<String>,
     pub lines: Vec<Line>,
+    /// Files of each included item, in the order of the review.
+    pub files: Vec<u64>,
 }
 
 /// What was found out for a review, off the interface thread.
@@ -272,6 +274,7 @@ pub fn summary(facts: Facts) -> Summary {
         subtitle,
         button,
         lines,
+        files: files_of,
     }
 }
 

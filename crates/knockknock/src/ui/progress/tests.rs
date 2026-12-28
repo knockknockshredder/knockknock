@@ -161,10 +161,7 @@ fn retry_progress_counts_only_review_items() {
         ItemState::Done(DoneState::NotDeleted)
     ));
 
-    let again = Again {
-        paths: [Some(PathBuf::from("C:/b"))].into(),
-        trash_files: 0,
-    };
+    let again = Again::from([(Some(PathBuf::from("C:/b")), 1)]);
     // The presets changed under the report: other order, and one more item.
     let changed = RunProgress::again(
         vec![
@@ -230,6 +227,39 @@ fn retry_progress_counts_only_review_items() {
         retry.item(1).unwrap().state,
         ItemState::Done(DoneState::Overwritten)
     ));
+}
+
+#[test]
+fn a_new_try_in_a_folder_adds_to_what_was_deleted_before() {
+    let folder = || vec![item("C:/a", Kind::Folder, 3)];
+    let mut old = RunProgress::new(folder());
+    old.apply(&RunEvent::Started {
+        files: 3,
+        folders: 1,
+        profiles: 0,
+        trash: 0,
+    });
+    old.apply(&file_event("C:/a/1", FileOutcome::Overwritten));
+    old.apply(&file_event("C:/a/2", FileOutcome::MayBeRecoverable));
+    old.apply(&file_event("C:/a/3", FileOutcome::Failed));
+
+    let again = Again::from([(Some(PathBuf::from("C:/a")), 1)]);
+    let mut retry = RunProgress::again(folder(), &again, &old);
+    let start = retry.item(0).unwrap();
+    assert_eq!((start.processed(), start.total_files), (2, 3));
+    assert_eq!((retry.total(), retry.gone_over()), (1, 0));
+
+    retry.apply(&RunEvent::Started {
+        files: 1,
+        folders: 1,
+        profiles: 0,
+        trash: 0,
+    });
+    retry.apply(&file_event("C:/a/3", FileOutcome::Overwritten));
+    let end = retry.item(0).unwrap();
+    assert_eq!((end.counts.overwritten, end.counts.not_deleted), (2, 0));
+    assert_eq!((end.processed(), end.total_files), (3, 3));
+    assert_eq!((retry.total(), retry.gone_over()), (1, 1));
 }
 
 #[test]

@@ -1080,16 +1080,35 @@ fn lock_file(path: &std::path::Path) -> std::fs::File {
         .unwrap()
 }
 
-#[cfg(not(windows))]
-fn lock_file(path: &std::path::Path) -> std::fs::File {
-    std::fs::File::open(path).unwrap()
+/// Nothing can be taken out of the folder of `path` until this is dropped.
+#[cfg(unix)]
+struct Held(std::path::PathBuf);
+
+#[cfg(unix)]
+fn set_mode(folder: &std::path::Path, mode: u32) {
+    use std::os::unix::fs::PermissionsExt;
+    std::fs::set_permissions(folder, std::fs::Permissions::from_mode(mode)).unwrap();
+}
+
+#[cfg(unix)]
+impl Drop for Held {
+    fn drop(&mut self) {
+        set_mode(&self.0, 0o755);
+    }
+}
+
+#[cfg(unix)]
+fn lock_file(path: &std::path::Path) -> Held {
+    let folder = path.parent().unwrap();
+    set_mode(folder, 0o555);
+    Held(folder.to_path_buf())
 }
 
 #[gpui_kit::test]
 async fn try_again_deletes_what_was_locked(cx: &mut TestAppContext) {
     let dir = temp_dir();
     let ok = file(dir.path(), "files/ok.txt");
-    let locked = file(dir.path(), "files/locked.txt");
+    let locked = file(dir.path(), "held/locked.txt");
     let neighbour = file(dir.path(), "files/neighbour.txt");
     let held = lock_file(&locked);
     let computer = empty_computer(dir.path());
@@ -1102,8 +1121,18 @@ async fn try_again_deletes_what_was_locked(cx: &mut TestAppContext) {
             path_item(&locked, PathKind::File),
         ],
     );
+    let other = file(dir.path(), "files/other.txt");
+    preset(&session, "Other", vec![path_item(&other, PathKind::File)]);
     let app = opened(session, cx).await;
+    // The first try and the next one both name the one preset they are about.
+    let about = |cx: &mut TestAppContext| {
+        app.read(cx, |view| match &view.confirm().unwrap().stage {
+            Stage::Ready(shown) => (shown.subtitle.clone(), shown.lines[0].text.clone()),
+            _ => panic!("no review"),
+        })
+    };
     ask(&app, cx);
+    assert!(about(cx).0.starts_with("Sources, 2 items"));
     app.click(cx, "confirm-delete");
     wait_for_report(&app, cx);
 
@@ -1118,9 +1147,13 @@ async fn try_again_deletes_what_was_locked(cx: &mut TestAppContext) {
         view.confirm()
             .is_some_and(|confirm| !matches!(confirm.stage, Stage::Checking))
     });
+    let (subtitle, first_line) = about(cx);
+    assert!(subtitle.starts_with("Sources, 1 item"));
+    assert!(!first_line.contains("in Sources"));
     app.click(cx, "confirm-delete");
     wait_for_report(&app, cx);
 
+    assert!(other.exists());
     assert!(!locked.exists());
     assert!(neighbour.exists());
     assert!(!on_screen(&app, cx, "try-again"));
@@ -1131,7 +1164,7 @@ async fn try_again_deletes_what_was_locked(cx: &mut TestAppContext) {
 async fn cancel_try_again_keeps_the_report_and_the_button(cx: &mut TestAppContext) {
     let dir = temp_dir();
     let ok = file(dir.path(), "files/ok.txt");
-    let locked = file(dir.path(), "files/locked.txt");
+    let locked = file(dir.path(), "held/locked.txt");
     let _held = lock_file(&locked);
     let computer = empty_computer(dir.path());
     let session = session(dir.path(), computer);
@@ -1162,7 +1195,7 @@ async fn cancel_try_again_keeps_the_report_and_the_button(cx: &mut TestAppContex
 async fn wrong_pin_on_try_again_keeps_dialog_then_report(cx: &mut TestAppContext) {
     let dir = temp_dir();
     let ok = file(dir.path(), "files/ok.txt");
-    let locked = file(dir.path(), "files/locked.txt");
+    let locked = file(dir.path(), "held/locked.txt");
     let _held = lock_file(&locked);
     let computer = empty_computer(dir.path());
     let data = DataDir::new(dir.path().join("data"));
@@ -1209,7 +1242,7 @@ async fn wrong_pin_on_try_again_keeps_dialog_then_report(cx: &mut TestAppContext
 async fn stopped_run_shows_no_try_again(cx: &mut TestAppContext) {
     let dir = temp_dir();
     let ok = file(dir.path(), "files/ok.txt");
-    let locked = file(dir.path(), "files/locked.txt");
+    let locked = file(dir.path(), "held/locked.txt");
     let _held = lock_file(&locked);
     let computer = empty_computer(dir.path());
     let session = session(dir.path(), computer);
@@ -1242,7 +1275,7 @@ async fn stopped_run_shows_no_try_again(cx: &mut TestAppContext) {
 async fn report_tabs_and_first_tab_for_a_run_with_one_locked_file(cx: &mut TestAppContext) {
     let dir = temp_dir();
     let ok = file(dir.path(), "files/ok.txt");
-    let locked = file(dir.path(), "files/locked.txt");
+    let locked = file(dir.path(), "held/locked.txt");
     let _held = lock_file(&locked);
     let computer = empty_computer(dir.path());
     let session = session(dir.path(), computer);
