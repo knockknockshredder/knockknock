@@ -54,7 +54,19 @@ fn record_line(record: &UnfinishedRecord) -> String {
         .path
         .clone()
         .unwrap_or_else(|| "Recovery journal".to_owned());
-    format!("{path} — {}", reason_text(&record.reason))
+    format!("{path}: {}", reason_text(&record.reason))
+}
+
+/// Names the record that "Discard record" is about: the first one.
+fn records_text(records: &[UnfinishedRecord]) -> String {
+    let first = records.first().and_then(|record| record.path.as_deref());
+    let Some(path) = first else {
+        return "The record of earlier deletions is damaged".into();
+    };
+    match records.len() - 1 {
+        0 => format!("An earlier deletion did not finish {path}"),
+        more => format!("An earlier deletion did not finish {path} and {more} more"),
+    }
 }
 
 fn records_tooltip(unfinished: &Unfinished) -> String {
@@ -90,11 +102,7 @@ fn unfinished_notice(
             has_records: false,
         }),
         Ok(unfinished) if !unfinished.records.is_empty() => Some(UnfinishedNotice {
-            text: format!(
-                "An earlier deletion was not finished: {}",
-                super::format::files(unfinished.records.len() as u64)
-            )
-            .into(),
+            text: records_text(&unfinished.records).into(),
             tooltip: Some(records_tooltip(unfinished).into()),
             has_records: true,
         }),
@@ -138,14 +146,16 @@ impl Shredder {
                 let Some(session) = &mut this.session else {
                     return;
                 };
-                if let Ok(records) = result {
-                    let removed = match session.unfinished.as_ref() {
-                        Some(Ok(unfinished)) => unfinished.removed,
-                        _ => 0,
-                    };
-                    session.unfinished = Some(Ok(Unfinished { removed, records }));
+                match result {
+                    Ok(records) => {
+                        // None when the line was dismissed meanwhile.
+                        if let Some(Ok(unfinished)) = &mut session.unfinished {
+                            unfinished.records = records;
+                        }
+                        cx.notify();
+                    }
+                    Err(_) => this.tell("Couldn't discard the record", cx),
                 }
-                cx.notify();
             })
             .ok();
         })
@@ -277,13 +287,22 @@ mod tests {
         .unwrap();
         assert_eq!(
             notice.text.as_ref(),
-            "An earlier deletion was not finished: 2 files"
+            "An earlier deletion did not finish C:/a.txt and 1 more"
         );
         assert!(notice.has_records);
         let tip = notice.tooltip.unwrap().to_string();
-        assert!(tip.contains("C:/a.txt — The recorded location could not be confirmed"));
-        assert!(tip.contains("C:/b.txt — A different item is there now"));
+        assert!(tip.contains("C:/a.txt: The recorded location could not be confirmed"));
+        assert!(tip.contains("C:/b.txt: A different item is there now"));
         assert!(!tip.contains("and 0 more"));
+        let damaged = [UnfinishedRecord {
+            id: "3".into(),
+            path: None,
+            reason: UnfinishedReason::DamagedJournal,
+        }];
+        assert_eq!(
+            records_text(&damaged),
+            "The record of earlier deletions is damaged"
+        );
     }
 
     #[test]

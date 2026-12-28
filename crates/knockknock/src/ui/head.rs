@@ -105,9 +105,7 @@ impl Shredder {
             )
             .map(|this| {
                 if show_report_close {
-                    let retry = deletion.is_some_and(|d| {
-                        d.retry.is_some() && d.report.as_ref().is_some_and(|r| !r.stopped)
-                    });
+                    let retry = deletion.is_some_and(|d| d.to_try_again().is_some());
                     return this
                         .when(retry, |this| {
                             this.child(solid("try-again", "Try again", cx).on_click(

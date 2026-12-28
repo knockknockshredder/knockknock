@@ -155,17 +155,36 @@ fn retry_progress_counts_only_review_items() {
         false,
     ))));
 
-    let a_view = old.item(0).unwrap();
     let b_before = old.item(1).unwrap();
     assert!(matches!(
         b_before.state,
         ItemState::Done(DoneState::NotDeleted)
     ));
 
-    let mut retry = RunProgress::new_retry(vec![
-        (item("C:/a", Kind::File, 99), Some(a_view)),
-        (item("C:/b", Kind::File, 1), None),
-    ]);
+    let again = Again {
+        paths: [Some(PathBuf::from("C:/b"))].into(),
+        trash_files: 0,
+    };
+    // The presets changed under the report: other order, and one more item.
+    let changed = RunProgress::again(
+        vec![
+            item("C:/new", Kind::File, 5),
+            item("C:/b", Kind::File, 1),
+            item("C:/a", Kind::File, 99),
+        ],
+        &again,
+        &old,
+    );
+    assert_eq!(changed.total(), 1);
+    assert_eq!(changed.processed_in(0), 0);
+    assert_eq!(changed.processed_in(1), 0);
+    assert_eq!(changed.processed_in(2), 99);
+
+    let mut retry = RunProgress::again(
+        vec![item("C:/a", Kind::File, 99), item("C:/b", Kind::File, 1)],
+        &again,
+        &old,
+    );
 
     assert_eq!(retry.total(), 1);
     assert_eq!(retry.gone_over(), 0);

@@ -29,8 +29,8 @@ pub struct Deletion {
     pub(super) stop_note: Option<SharedString>,
     /// The end report. None while the run goes on.
     pub report: Option<Report>,
-    /// A new review of what was not deleted, when there is any.
-    pub retry: Option<Retry>,
+    /// What was not deleted, for a new review.
+    pub(super) retry: Option<Retry>,
     /// The tab selected in the report view.
     pub tab: Option<super::report::Group>,
     /// Indexes of `report.lines` shown for the selected tab and query.
@@ -38,6 +38,12 @@ pub struct Deletion {
 }
 
 impl Deletion {
+    /// None after Stop: the user ended that run on purpose.
+    pub fn to_try_again(&self) -> Option<&Retry> {
+        let report = self.report.as_ref()?;
+        self.retry.as_ref().filter(|_| !report.stopped)
+    }
+
     pub fn new(runner: Runner, progress: RunProgress) -> Self {
         Self {
             runner,

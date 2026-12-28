@@ -144,6 +144,14 @@ enum Lookup {
     Unplaced,
 }
 
+/// What a new try takes up again.
+pub struct Again {
+    /// None is the Trash.
+    pub paths: HashSet<Option<PathBuf>>,
+    /// Only these entries of the Trash.
+    pub trash_files: u64,
+}
+
 /// Progress of a real deletion, fed by run events.
 #[derive(Debug)]
 pub struct RunProgress {
@@ -162,7 +170,38 @@ pub struct RunProgress {
 
 impl RunProgress {
     pub fn new(items: impl IntoIterator<Item = ProgressItem>) -> Self {
-        let items: Vec<ItemSlot> = items.into_iter().map(ItemSlot::new).collect();
+        Self::of(items.into_iter().map(ItemSlot::new).collect())
+    }
+
+    /// For a new try: an item outside it keeps the end it had and does not
+    /// count. Matched by path, as the presets may have changed since.
+    pub fn again(items: impl IntoIterator<Item = ProgressItem>, again: &Again, old: &Self) -> Self {
+        let ended: HashMap<_, _> = old
+            .items
+            .iter()
+            .filter(|slot| !slot.covered)
+            .map(|slot| (&slot.path, slot))
+            .collect();
+        let slot = |mut item: ProgressItem| {
+            if again.paths.contains(&item.path) {
+                if item.path.is_none() {
+                    item.files = again.trash_files;
+                }
+                return ItemSlot::new(item);
+            }
+            let mut slot = ItemSlot::new(item);
+            slot.excluded = true;
+            if let Some(ended) = ended.get(&slot.path) {
+                slot.counts = ended.counts;
+                slot.state = ended.state;
+                slot.has_result = ended.has_result;
+            }
+            slot
+        };
+        Self::of(items.into_iter().map(slot).collect())
+    }
+
+    fn of(items: Vec<ItemSlot>) -> Self {
         let mut exact = HashMap::new();
         let mut trash_index = None;
         let mut total_files = 0u64;
@@ -185,55 +224,6 @@ impl RunProgress {
         }
         Self {
             items,
-            exact,
-            trash_index,
-            phase: Phase::Starting,
-            current: None,
-            awaiting: HashSet::new(),
-            unplaced: Counts::default(),
-            unplaced_awaiting: 0,
-            total_files,
-            clean_end: false,
-        }
-    }
-
-    /// Progress for a retry: items not in the review keep their old state but
-    /// do not count toward this run's total.
-    pub fn new_retry(items: impl IntoIterator<Item = (ProgressItem, Option<ItemView>)>) -> Self {
-        let mut slots: Vec<ItemSlot> = Vec::new();
-        for (item, previous) in items {
-            let mut slot = ItemSlot::new(item);
-            if let Some(prev) = previous {
-                slot.counts = prev.counts;
-                slot.state = prev.state;
-                slot.awaiting = prev.awaiting;
-                slot.has_result = matches!(prev.state, ItemState::Done(_));
-                slot.excluded = true;
-            }
-            slots.push(slot);
-        }
-        let mut exact = HashMap::new();
-        let mut trash_index = None;
-        let mut total_files = 0u64;
-        for (index, item) in slots.iter().enumerate() {
-            if !item.covered && !item.excluded {
-                total_files += item.total_files;
-            }
-            match &item.path {
-                Some(path) => {
-                    if !item.covered && !item.excluded {
-                        exact.insert(path.clone(), index);
-                    }
-                }
-                None => {
-                    if !item.excluded {
-                        trash_index = Some(index);
-                    }
-                }
-            }
-        }
-        Self {
-            items: slots,
             exact,
             trash_index,
             phase: Phase::Starting,
