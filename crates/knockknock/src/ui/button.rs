@@ -5,8 +5,7 @@ use gpui_kit::base::{A11yDisabledExt as _, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::{
     canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, App, BoxShadow,
-    ClickEvent, ElementId, FocusHandle, FontWeight, HighlightStyle, Role, SharedString, StyledText,
-    Window,
+    ElementId, FocusHandle, FontWeight, HighlightStyle, Role, SharedString, StyledText, Window,
 };
 
 use super::shimmer::{self, Light};
@@ -65,7 +64,7 @@ pub fn focus_of(id: &'static str, window: &mut Window, cx: &mut App) -> FocusHan
         .clone()
 }
 
-type ClickHandler = Box<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
+type ClickHandler = std::rc::Rc<dyn Fn(&mut Window, &mut App)>;
 
 #[derive(IntoElement)]
 pub struct ShimmerButton {
@@ -82,7 +81,7 @@ impl ShimmerButton {
     pub fn new(
         label: impl Into<SharedString>,
         light: Light,
-        on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+        on_click: impl Fn(&mut Window, &mut App) + 'static,
     ) -> Self {
         Self {
             label: label.into(),
@@ -90,7 +89,7 @@ impl ShimmerButton {
             light,
             disabled: false,
             wide: false,
-            on_click: Box::new(on_click),
+            on_click: std::rc::Rc::new(on_click),
         }
     }
 
@@ -197,7 +196,16 @@ impl RenderOnce for ShimmerButton {
                 if self.disabled {
                     this.opacity(0.45)
                 } else {
-                    this.track_focus(&focus).on_click(self.on_click)
+                    let on_click = self.on_click;
+                    let on_key = on_click.clone();
+                    this.track_focus(&focus)
+                        .on_click(move |_, window, cx| on_click(window, cx))
+                        .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
+                            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                                cx.stop_propagation();
+                                on_key(window, cx);
+                            }
+                        })
                 }
             })
             .a11y_disabled(self.disabled)

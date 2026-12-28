@@ -122,11 +122,11 @@ fn paint_mark(window: &mut Window, bounds: Bounds<Pixels>) {
     let color = |x: f32| {
         let t = ((x - 5.) / 10.5).clamp(0., 1.);
         let (from, to, f) = if t < 0.45 {
-            (theme::WHITE, theme::CYAN, t / 0.45)
+            (theme::WHITE, theme::CHECK_COOL, t / 0.45)
         } else if t < 0.75 {
-            (theme::CYAN, theme::PINK, (t - 0.45) / 0.3)
+            (theme::CHECK_COOL, theme::CHECK_WARM, (t - 0.45) / 0.3)
         } else {
-            (theme::PINK, theme::WHITE, (t - 0.75) / 0.25)
+            (theme::CHECK_WARM, theme::WHITE, (t - 0.75) / 0.25)
         };
         gpui_kit::Rgba {
             r: from.r + (to.r - from.r) * f,

@@ -196,6 +196,7 @@ impl Shredder {
                             ghost("dismiss-unfinished", cx)
                                 .size(px(36.))
                                 .accessibility_label("Dismiss")
+                                .tooltip("Dismiss")
                                 .child(Icon::empty().path("icons/x.svg").size(px(15.)))
                                 .on_click(cx.listener(|this, _, _, cx| {
                                     this.dismiss_unfinished(cx);
@@ -226,6 +227,7 @@ impl Shredder {
                         ghost("dismiss-notice", cx)
                             .size(px(36.))
                             .accessibility_label("Dismiss")
+                            .tooltip("Dismiss")
                             .child(Icon::empty().path("icons/x.svg").size(px(15.)))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 this.notice = None;

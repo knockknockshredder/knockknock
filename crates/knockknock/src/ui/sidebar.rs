@@ -132,6 +132,7 @@ impl Shredder {
                                     "{} {name}",
                                     if open { "Collapse" } else { "Expand" }
                                 ))
+                                .tooltip(if open { "Collapse" } else { "Expand" })
                                 .aria_expanded(open)
                                 .child(Icon::empty().path(icon).size(px(14.)))
                                 .on_click(cx.listener(move |this, _, _, cx| {

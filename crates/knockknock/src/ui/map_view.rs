@@ -56,7 +56,7 @@ impl Shredder {
                 (Group::NotStarted, "Grey: not started"),
             ]
             .into_iter()
-            .filter(|(group, _)| report.has(*group))
+            .filter(|(group, _)| report.files(*group) > 0)
             .map(|(_, text)| text)
             .collect();
             // A deletion that broke off has no lines, and may have left all.

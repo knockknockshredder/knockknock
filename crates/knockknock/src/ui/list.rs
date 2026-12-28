@@ -196,11 +196,13 @@ impl Shredder {
         } else {
             "icons/chevron-right.svg"
         };
+        let tooltip = label.clone();
         div().flex_none().w(px(18.)).child(
             ghost(("chevron", id), cx)
                 .size(px(44.))
                 .mx(px(-13.))
                 .accessibility_label(label)
+                .tooltip(tooltip)
                 .child(Icon::empty().path(icon).size(px(14.)))
                 .on_click(cx.listener(move |this, _, _, cx| toggle(this, cx))),
         )

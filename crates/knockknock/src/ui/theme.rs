@@ -67,10 +67,10 @@ pub const BLUE: Rgba = hex(0x9AA8FF);
 pub const STEP_PINK: Rgba = hex(0xFF9BE8);
 pub const PEACH: Rgba = hex(0xFFC98A);
 
-/// The steel blue and warm gray of the shimmer's band edges, as the check mark
-/// draws them.
-pub const CYAN: Rgba = hex(0x9FB4CC);
-pub const PINK: Rgba = hex(0xCBBBAA);
+/// Cool stop in the check mark gradient.
+pub const CHECK_COOL: Rgba = hex(0x9FB4CC);
+/// Warm stop in the check mark gradient.
+pub const CHECK_WARM: Rgba = hex(0xCBBBAA);
 
 /// The two halves of the main button's glow.
 pub const GLOW_CYAN: Rgba = alpha(MUTED, 0.2);

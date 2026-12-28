@@ -50,6 +50,7 @@ impl Group {
 
 pub struct Line {
     pub group: Group,
+    pub icon: &'static str,
     pub name: SharedString,
     pub folder: SharedString,
     pub note: SharedString,
@@ -102,14 +103,15 @@ impl Report {
         for item in unknown {
             let (name, folder) = split_path(&item.path);
             // The path of the Trash is empty.
-            let name = if name.is_empty() {
-                trash_name().to_owned()
+            let (name, icon) = if name.is_empty() {
+                (trash_name().to_owned(), "icons/trash.svg")
             } else {
-                name
+                (name, "icons/file.svg")
             };
             let search = item.path.to_lowercase();
             lines.push(Line {
                 group: Group::NotDeleted,
+                icon,
                 name: name.into(),
                 folder: folder.into(),
                 note: "Unknown: may be partly overwritten".into(),
@@ -122,7 +124,8 @@ impl Report {
             if !result.requested_path.is_empty() {
                 let (name, folder) = split_path(&result.requested_path);
                 let search = result.requested_path.to_lowercase();
-                push_result_lines(result, name, folder, search, &mut lines);
+                let icon = result_icon(result.kind);
+                push_result_lines(result, name, folder, search, icon, &mut lines);
                 continue;
             }
             // The Trash as a whole. What is not gone for good is told entry by
@@ -130,7 +133,14 @@ impl Report {
             let first = lines.len();
             let name = trash_name().to_owned();
             let search = name.to_lowercase();
-            push_result_lines(result, name, String::new(), search, &mut lines);
+            push_result_lines(
+                result,
+                name,
+                String::new(),
+                search,
+                "icons/trash.svg",
+                &mut lines,
+            );
             if !finished.trash.is_empty() {
                 let whole = lines.split_off(first);
                 lines.extend(whole.into_iter().filter(|l| l.group == Group::Overwritten));
@@ -146,7 +156,14 @@ impl Report {
             for failure in &mut result.failures {
                 failure.path.clear();
             }
-            push_result_lines(&result, name, trash_name().to_owned(), search, &mut lines);
+            push_result_lines(
+                &result,
+                name,
+                trash_name().to_owned(),
+                search,
+                "icons/trash.svg",
+                &mut lines,
+            );
             // Counted with the Trash as a whole.
             let mut own = lines.split_off(first);
             if entry.left == TrashLeft::Record {
@@ -179,7 +196,7 @@ impl Report {
             lines.is_empty(),
         );
         let sub = build_sub(&counts, stopped);
-        let log_line = build_log_line(&counts, stopped);
+        let log_line = build_log_line(&counts, &held, stopped);
 
         Self {
             heading,
@@ -286,7 +303,7 @@ fn build_sub(counts: &[u64; 4], stopped: bool) -> String {
     out
 }
 
-fn build_log_line(counts: &[u64; 4], stopped: bool) -> String {
+fn build_log_line(counts: &[u64; 4], held: &[usize; 4], stopped: bool) -> String {
     let overwritten = counts[Group::Overwritten.index()];
     let recoverable = counts[Group::MayBeRecoverable.index()];
     let not_deleted = counts[Group::NotDeleted.index()];
@@ -298,6 +315,14 @@ fn build_log_line(counts: &[u64; 4], stopped: bool) -> String {
     }
     if not_deleted > 0 {
         parts.push(format!("{} not deleted", format::count(not_deleted)));
+    } else {
+        let held_not_deleted = held[Group::NotDeleted.index()];
+        if held_not_deleted > 0 {
+            parts.push(format!(
+                "{} not deleted",
+                format::plural(held_not_deleted as u64, "item")
+            ));
+        }
     }
     if not_started > 0 {
         parts.push(format!("{} not started", format::count(not_started)));
@@ -311,6 +336,7 @@ fn push_result_lines(
     name: String,
     folder: String,
     search: String,
+    icon: &'static str,
     lines: &mut Vec<Line>,
 ) {
     let is_single_file = result.kind == TargetKind::File;
@@ -331,6 +357,7 @@ fn push_result_lines(
         }
         lines.push(Line {
             group: Group::NotDeleted,
+            icon,
             name: failure_name,
             folder: failure_folder,
             note: note.into(),
@@ -342,6 +369,7 @@ fn push_result_lines(
     {
         lines.push(Line {
             group: Group::NotDeleted,
+            icon,
             name: name_s.clone(),
             folder: folder_s.clone(),
             note: "Not deleted".into(),
@@ -368,6 +396,7 @@ fn push_result_lines(
         };
         lines.push(Line {
             group: Group::NotStarted,
+            icon,
             name: name_s.clone(),
             folder: folder_s.clone(),
             note: note.into(),
@@ -392,6 +421,7 @@ fn push_result_lines(
         };
         lines.push(Line {
             group: Group::MayBeRecoverable,
+            icon,
             name: name_s.clone(),
             folder: folder_s.clone(),
             note: note.into(),
@@ -410,6 +440,7 @@ fn push_result_lines(
         };
         lines.push(Line {
             group: Group::Overwritten,
+            icon,
             name: name_s.clone(),
             folder: folder_s.clone(),
             note: note.into(),
@@ -445,6 +476,15 @@ fn trash_entry_name(entry: &TrashEntry) -> String {
             name.to_string_lossy().into_owned()
         }
         None => entry.result.requested_path.clone(),
+    }
+}
+
+fn result_icon(kind: TargetKind) -> &'static str {
+    match kind {
+        TargetKind::Directory => "icons/folder.svg",
+        TargetKind::File | TargetKind::Link | TargetKind::BinLink | TargetKind::UnknownLegacy => {
+            "icons/file.svg"
+        }
     }
 }
 

@@ -466,3 +466,58 @@ fn notes_include_left_out_cleanup_and_unsaved_list() {
         "The saved list was not updated. Deleted items may still be listed"
     );
 }
+
+#[test]
+fn log_line_names_a_stayed_folder_that_is_not_a_file_count() {
+    let mut folder = folder_result();
+    folder.status = RootStatus::Failed;
+    folder.root_removed = false;
+    folder.files_overwritten = 0;
+    folder.files_failed = 0;
+    folder.files_may_be_recoverable = 0;
+    folder.files_not_started = 0;
+    folder.directories_removed = 0;
+    folder.links_removed = 0;
+    folder.bytes_overwritten = 0;
+    folder.failures.clear();
+    let report = Report::new(&reported(vec![folder]));
+    assert_eq!(report.files(Group::NotDeleted), 0);
+    assert!(report.has(Group::NotDeleted));
+    assert!(
+        report.log_line.contains("1 item not deleted"),
+        "{}",
+        report.log_line
+    );
+}
+
+#[test]
+fn failed_folder_and_trash_rows_keep_their_icons() {
+    let mut folder = folder_result();
+    folder.status = RootStatus::Failed;
+    folder.root_removed = false;
+    folder.files_overwritten = 0;
+    folder.files_failed = 0;
+    folder.failures.clear();
+    let report = Report::new(&reported(vec![folder]));
+    let line = report
+        .lines
+        .iter()
+        .find(|l| l.group == Group::NotDeleted)
+        .unwrap();
+    assert_eq!(line.icon, "icons/folder.svg");
+
+    let mut trash = item_result();
+    trash.requested_path.clear();
+    trash.kind = TargetKind::Directory;
+    trash.status = RootStatus::Failed;
+    trash.root_removed = false;
+    trash.files_overwritten = 0;
+    trash.files_failed = 0;
+    let report = Report::new(&reported(vec![trash]));
+    let line = report
+        .lines
+        .iter()
+        .find(|l| l.group == Group::NotDeleted)
+        .unwrap();
+    assert_eq!(line.icon, "icons/trash.svg");
+}

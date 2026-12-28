@@ -114,3 +114,28 @@ async fn a_tab_with_100_000_lines_opens_at_once(cx: &mut TestAppContext) {
     assert!(start.elapsed().as_millis() < 300, "{:?}", start.elapsed());
     assert_eq!(names(&app, cx).len(), 100_000);
 }
+
+#[gpui_kit::test]
+async fn legend_names_only_colors_with_files_of_that_kind(cx: &mut TestAppContext) {
+    let mut folder = folder_result();
+    folder.status = RootStatus::Failed;
+    folder.root_removed = false;
+    folder.files_overwritten = 0;
+    folder.files_failed = 0;
+    folder.files_may_be_recoverable = 0;
+    folder.files_not_started = 0;
+    folder.directories_removed = 0;
+    folder.links_removed = 0;
+    folder.bytes_overwritten = 0;
+    folder.failures.clear();
+    let report = Report::new(&reported(vec![folder]));
+    assert!(report.has(Group::NotDeleted));
+    assert_eq!(report.files(Group::NotDeleted), 0);
+
+    let (_dir, app) = shown(report, cx).await;
+    app.read(cx, |view| {
+        let hint = view.hint();
+        assert!(!hint.contains("Bright red"), "{hint}");
+        assert!(hint.is_empty() || !hint.contains("still here"), "{hint}");
+    });
+}

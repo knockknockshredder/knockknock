@@ -35,10 +35,14 @@ fn bar_button(
     icon: &'static str,
     icon_size: f32,
 ) -> gpui_kit::base::ObservedElement<gpui_kit::Stateful<gpui_kit::Div>> {
+    let label: SharedString = label.into();
     div()
         .id(id)
         .role(Role::Button)
-        .aria_label(label.into())
+        .aria_label(label.clone())
+        .tooltip(move |window, cx| {
+            gpui_kit::component::tooltip::Tooltip::new(label.clone()).build(window, cx)
+        })
         .test_support()
         .tab_stop(true)
         .focusable()
@@ -89,6 +93,12 @@ fn window_button(
                 action.run(window);
             }
         })
+        .on_key_down(move |event: &gpui_kit::KeyDownEvent, window, cx| {
+            if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                cx.stop_propagation();
+                action.run(window);
+            }
+        })
 }
 
 fn close_button(
@@ -110,6 +120,16 @@ fn close_button(
                 }
             }
         }))
+        .on_key_down(
+            cx.listener(|this, event: &gpui_kit::KeyDownEvent, window, cx| {
+                if event.keystroke.key == "enter" || event.keystroke.key == "space" {
+                    cx.stop_propagation();
+                    if super::shell::closing::may_close(this, cx) {
+                        window.remove_window();
+                    }
+                }
+            }),
+        )
 }
 
 impl Shredder {
@@ -170,7 +190,21 @@ impl Shredder {
                                         Page::Settings
                                     };
                                     this.show(page, cx);
-                                })),
+                                }))
+                                .on_key_down(cx.listener(
+                                    move |this, event: &gpui_kit::KeyDownEvent, _, cx| {
+                                        if event.keystroke.key == "enter"
+                                            || event.keystroke.key == "space"
+                                        {
+                                            let page = if settings {
+                                                Page::Files
+                                            } else {
+                                                Page::Settings
+                                            };
+                                            this.show(page, cx);
+                                        }
+                                    },
+                                )),
                         )
                     })
                     .when(!cfg!(target_os = "macos"), |this| {

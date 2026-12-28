@@ -156,7 +156,7 @@ impl Shredder {
                     svg()
                         .flex_none()
                         .size(px(19.))
-                        .path("icons/file.svg")
+                        .path(line.icon)
                         .text_color(icon_color),
                 )
                 .child(
