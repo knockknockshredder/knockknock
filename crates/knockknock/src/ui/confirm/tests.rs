@@ -501,6 +501,37 @@ async fn a_run_locks_the_presets_and_stops_through_the_core(cx: &mut TestAppCont
     );
 }
 
+#[gpui_kit::test]
+async fn after_a_wrong_pin_at_stop_the_next_one_can_be_typed_at_once(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let app = opened(fixture.session_with_pin(), cx).await;
+    ask(&app, cx);
+    enter_pin(&app, cx, PIN);
+    let held = fixture.computer.hold_runs();
+    app.click(cx, "confirm-delete");
+    app.wait(cx, |view| view.deletion.as_ref().is_some_and(|d| d.started));
+    app.click(cx, "main-button");
+    app.wait(cx, |view| {
+        matches!(view.modal, Some(super::super::modal::Modal::Stop(_)))
+    });
+
+    // The click takes the focus from the field.
+    enter_pin(&app, cx, "000000");
+    app.click(cx, "stop-confirm");
+    cx.executor().run_until_parked();
+    let field = app.read(cx, |view| match &view.modal {
+        Some(super::super::modal::Modal::Stop(dialog)) => dialog.field.clone(),
+        _ => panic!("stop dialog not open"),
+    });
+    let message = cx.update(|cx| field.read(cx).shown().unwrap_or_default());
+    assert!(message.contains("Wrong PIN"), "{message}");
+    enter_pin(&app, cx, PIN);
+    let typed = stop_text(&app, cx);
+    drop(held);
+
+    assert_eq!(typed, PIN);
+}
+
 /// What is typed in the open Stop dialog.
 fn stop_text(app: &App_, cx: &mut TestAppContext) -> String {
     let field = app.read(cx, |view| match &view.modal {

@@ -382,7 +382,13 @@ impl Shredder {
         }
         let field = self.stop_dialog_field();
         if let Some(field) = &field {
-            field.update(cx, |field, cx| field.set_checking(false, cx));
+            field.update(cx, |field, cx| {
+                field.set_checking(false, cx);
+                // A click on Stop took the focus.
+                if answer.is_err() {
+                    field.focus(window, cx);
+                }
+            });
         }
         match answer {
             Ok(_) => {
