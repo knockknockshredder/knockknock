@@ -91,9 +91,9 @@ jobs:
           # Minimum number of passed tests. Update it when tests are added or
           # removed; do not lower it to hide missing tests.
           case "${{ matrix.system }}" in
-            windows) minimum=538 ;;
-            macos) minimum=533 ;;
-            x11 | wayland) minimum=532 ;;
+            windows) minimum=539 ;;
+            macos) minimum=534 ;;
+            x11 | wayland) minimum=533 ;;
             *) echo "::error::no recorded test count for ${{ matrix.system }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/app-tests.log"
@@ -130,6 +130,21 @@ jobs:
           bash scripts/app-check/linux-run.sh ${{ matrix.system }} \
             python3 -B scripts/app-check/check.py --system ${{ matrix.system }} \
             --exe target/release/knockknock --out app-check --input
+
+      # Nothing can be shown here, so the app must end by itself and leave the
+      # reason in a file and on the terminal.
+      - name: Start without a display (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          log="${TMPDIR:-/tmp}/knockknock-startup-error.log"
+          rm -f "$log"
+          code=0
+          env -u DISPLAY -u WAYLAND_DISPLAY timeout 30 target/release/knockknock \
+            --demo "$RUNNER_TEMP/no-display" >out.txt 2>&1 || code=$?
+          echo "exit code $code"; cat out.txt "$log"
+          test "$code" -eq 1
+          grep -q "KnockKnock couldn't start" "$log"
+          test "$(wc -l <"$log")" -ge 3
 
       - name: Delete the demo files through the app
         if: ${{ !cancelled() }}

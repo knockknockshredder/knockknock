@@ -95,6 +95,11 @@ class App:
                     raise
             time.sleep(0.3)
 
+    def named(self, screen):
+        """A screen reader needs a name for every button."""
+        labels = self.labels("button") + self.labels("checkbox")
+        expect(all(labels), f"a button without a name on {screen}: {labels}")
+
     def ready(self, preset="Sources"):
         return preset in self.labels("button")
 
@@ -183,7 +188,9 @@ def full_deletion(exe, folder):
     try:
         app.until(app.ready, "the main screen")
         before, beside = state(folder)
+        app.named("the main screen")
         app.confirm()
+        app.named("the confirmation")
         app.enter_pin(WRONG, "id:confirm-delete")
         time.sleep(3)
         expect(app.has("id:confirm-delete"), "a wrong PIN closed the confirmation")
@@ -195,6 +202,7 @@ def full_deletion(exe, folder):
         expect(not left, f"reported as finished but still there: {sorted(left)[:5]}")
         expect((folder / "files/Documents/Drafts/sealed").exists(), "the unreadable folder is gone")
         expect(status == ["Not everything was deleted"], f"the headline is {status}")
+        app.named("the report")
         counts = app.counts()
         # Which of the two it is depends on the file system of this computer.
         deleted = counts.get("Overwritten", 0) + counts.get("May be recoverable", 0)
