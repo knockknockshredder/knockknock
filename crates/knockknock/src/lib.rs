@@ -51,6 +51,10 @@ pub fn run() {
     let (start, self_check) = driver_start();
     #[cfg(not(feature = "driver"))]
     let start = portable_start();
+    #[cfg(feature = "driver")]
+    let make_tray = self_check.is_none();
+    #[cfg(not(feature = "driver"))]
+    let make_tray = true;
 
     gpui_kit::application()
         .with_assets(assets::Assets)
@@ -78,13 +82,18 @@ pub fn run() {
             if let Some(titlebar) = options.titlebar.as_mut() {
                 titlebar.title = Some("KnockKnock".into());
             }
-            let window = gpui_kit::open_window(options, cx, |window, cx| {
+            let window = gpui_kit::open_window(options, cx, move |window, cx| {
                 let view = cx.new(|cx| ui::app::Shredder::new(start, window, cx));
                 let weak = view.downgrade();
                 window.on_window_should_close(cx, move |_window, cx| {
                     weak.update(cx, ui::shell::closing::may_close)
                         .unwrap_or(true)
                 });
+                if make_tray {
+                    view.update(cx, |this, cx| {
+                        this.tray = ui::shell::tray::install(window, cx);
+                    });
+                }
                 view
             });
 

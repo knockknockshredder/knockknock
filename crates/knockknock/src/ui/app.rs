@@ -28,7 +28,7 @@ use crate::core::computer::Browser;
 use crate::core::settings::PathDisplay;
 use crate::system;
 
-#[derive(Clone, Copy, PartialEq, Eq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum Page {
     Files,
     Settings,
@@ -95,6 +95,7 @@ pub struct Shredder {
     pub(super) frame_requested: bool,
     pub(super) reduce_motion: bool,
     pub(super) settings_page: super::settings_page::State,
+    pub(crate) tray: Option<super::shell::tray::Tray>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -183,6 +184,7 @@ impl Shredder {
             frame_requested: false,
             reduce_motion: false,
             settings_page: super::settings_page::State::default(),
+            tray: None,
             _subscriptions: subscriptions,
         };
         this.log.say("Counting files");
@@ -270,6 +272,7 @@ impl Shredder {
 
 impl Render for Shredder {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        self.sync_tray();
         let root = div()
             .id("root")
             .size_full()

@@ -1,11 +1,21 @@
 // Texts that appear outside the window. Keeping them here keeps UI prose out of
 // the deletion logic and out of platform code.
 
+pub const TOOLTIP: &str = "KnockKnock";
+pub const DELETE_SELECTED: &str = "Delete selected";
+pub const CLEAR_CLIPBOARD: &str = "Clear clipboard";
+pub const SHOW_WINDOW: &str = "Show KnockKnock";
+pub const SETTINGS: &str = "Settings";
+pub const QUIT: &str = "Quit";
+
 pub const STOP_DELETION_FIRST: &str = "Stop the deletion first";
 
 pub const NOTIFY_FINISHED: &str = "Deletion finished";
 pub const NOTIFY_STOPPED: &str = "Deletion stopped";
 pub const NOTIFY_PROBLEMS: &str = "Deletion finished with problems";
+
+pub const CLIPBOARD_CLEARED: &str = "Clipboard cleared";
+pub const CLIPBOARD_NOT_CLEARED: &str = "Couldn't clear the clipboard";
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct EndCounts {
