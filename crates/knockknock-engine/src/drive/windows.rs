@@ -1,5 +1,3 @@
-// src-tauri/src/drive/windows.rs
-
 //! Windows-specific drive detection.
 //!
 //! Classifies drives into SSD / HDD / Network / USB SSD / USB HDD / Unknown

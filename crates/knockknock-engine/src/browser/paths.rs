@@ -1,5 +1,3 @@
-// src-tauri/src/browser/paths.rs
-
 #[cfg(unix)]
 use crate::browser::process;
 use crate::browser::types::BrowserRunningStatus;

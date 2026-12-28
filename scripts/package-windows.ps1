@@ -1,6 +1,6 @@
 #!/usr/bin/env pwsh
 # Builds the KnockKnock desktop app (crates/knockknock) and packages it as a
-# Windows x64 executable. No Tauri, no Node.
+# Windows x64 executable.
 #
 # Run from anywhere: pwsh -File scripts/package-windows.ps1
 #

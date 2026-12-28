@@ -1,4 +1,3 @@
-// src-tauri/src/shredder/engine.rs
 //
 // v2 policy-driven overwrite engine (Phase 1, additive). Since Phase 4 the
 // engine is self-contained: `write_pass` / `fill_pattern_buffer` were moved
@@ -182,7 +181,7 @@ pub(crate) fn pass_plan(method: DeletionMethod) -> Vec<PatternType> {
 /// `on_pass_start(pass, total)` / `on_pass_complete(pass, total)` with
 /// `total = policy.total_passes()`; `on_progress` is pass-local
 /// (`bytes_written_so_far = 0`, `total_bytes = file_size` per pass), so the
-/// frontend can combine pass + pass-local percent without exceeding 100%.
+/// interface can combine pass + pass-local percent without exceeding 100%.
 /// A zero-length file emits NO pass events and returns the vacuous
 /// `Completed` outcome (0 bytes, 0 passes, `NotRun`).
 pub(crate) fn overwrite_file(
@@ -216,7 +215,7 @@ fn empty_overwrite_outcome() -> OverwriteOutcome {
 /// Overwrite core with the seed supplied instead of generated, so tests can
 /// prove the final bytes match the expected stream (spec §34/§35). This is
 /// the parameterized implementation `overwrite_file` is built on — not a
-/// test-only hook: it is `pub(crate)` and never crosses IPC, and the seed it
+/// test-only hook: it is `pub(crate)` and never leaves the crate, and the seed it
 /// takes is always a fresh `PrngSeed` in production. For `Automatic` the
 /// seed is the single random pass's seed; for `LegacyThreePass` it is the
 /// pass-3 (final) seed; the final write check always uses this seed (the

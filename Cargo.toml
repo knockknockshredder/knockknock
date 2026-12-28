@@ -1,7 +1,5 @@
-# The old Tauri app stays in its own workspace until the port replaces it.
 [workspace]
 members = ["crates/knockknock-engine", "crates/knockknock"]
-exclude = ["src-tauri"]
 resolver = "2"
 
 # Keep target/ small: line tables keep backtraces in our code, dependencies need

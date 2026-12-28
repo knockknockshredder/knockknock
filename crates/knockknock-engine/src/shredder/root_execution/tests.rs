@@ -2960,7 +2960,7 @@ fn legacy_progress_never_exceeds_100_percent() {
         vec![(1, 3), (2, 3), (3, 3)]
     );
     // Pass-local progress: every event is within [0, file_size] — a
-    // frontend percent computed from pass + pass-local bytes can never
+    // interface percent computed from pass + pass-local bytes can never
     // exceed 100%.
     let events = progress.progress_events.lock().unwrap();
     assert!(!events.is_empty(), "2 MiB must produce progress events");

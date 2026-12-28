@@ -1,5 +1,3 @@
-// src-tauri/src/browser/types.rs
-
 use serde::{Deserialize, Serialize};
 
 #[derive(Debug, Clone, Serialize)]

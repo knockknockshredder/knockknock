@@ -4,41 +4,25 @@ on:
   push:
     branches: [main]
     paths:
-      - 'src/**'
-      - 'src-tauri/**'
       - 'crates/**'
       - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'deny.toml'
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - '.github/workflows/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - 'vite.config.ts'
-      - 'tsconfig.json'
-      - 'tsconfig.node.json'
-      - 'index.html'
   pull_request:
     branches: [main]
     paths:
-      - 'src/**'
-      - 'src-tauri/**'
       - 'crates/**'
       - 'scripts/**'
       - 'Cargo.toml'
       - 'Cargo.lock'
+      - 'deny.toml'
       - '**/Cargo.toml'
       - '**/Cargo.lock'
       - '.github/workflows/**'
-      - 'package.json'
-      - 'pnpm-lock.yaml'
-      - 'pnpm-workspace.yaml'
-      - 'vite.config.ts'
-      - 'tsconfig.json'
-      - 'tsconfig.node.json'
-      - 'index.html'
 
 jobs:
   check:
@@ -58,63 +42,21 @@ jobs:
         if: matrix.platform == 'ubuntu-22.04'
         run: |
           sudo apt-get update
-          sudo apt-get install -y libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-4-dev
           sudo apt-get install -y btrfs-progs dosfstools policykit-1
-
-      - name: Install pnpm
-        uses: pnpm/action-setup@v5
-
-      - name: Setup Node.js
-        uses: actions/setup-node@v5
-        with:
-          node-version: 22
-
-      - name: Install frontend dependencies
-        run: pnpm install --frozen-lockfile
-
-      - name: Run frontend tests
-        if: matrix.platform == 'ubuntu-22.04'
-        run: pnpm test:front
 
       - name: Setup Rust
         uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, clippy
+          components: clippy
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target
-            ./src-tauri -> target
-
-      - name: Check Rust formatting
-        if: matrix.platform == 'ubuntu-22.04'
-        run: cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
-
-      - name: Check engine has no Tauri dependency
-        shell: bash
-        run: |
-          set -euo pipefail
-          tree="$(cargo tree --manifest-path src-tauri/Cargo.toml -p knockknock-engine --target all)"
-          if printf '%s\n' "$tree" | grep -qi tauri; then
-            echo "::error::knockknock-engine must not depend on a tauri package"
-            printf '%s\n' "$tree" | grep -i tauri
-            exit 1
-          fi
 
       - name: Run Clippy
-        run: |
-          cargo clippy -p knockknock-engine --all-targets --features disposable-tests -- -D warnings
-          cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --features knockknock-engine/disposable-tests -- -D warnings
+        run: cargo clippy -p knockknock-engine --all-targets --features disposable-tests -- -D warnings
 
-      - name: Check frontend build
-        run: pnpm build
-
-      - name: Check Rust compilation
-        run: cargo check --manifest-path src-tauri/Cargo.toml --workspace
-
-      - name: Run Rust tests
+      # The tests of the app itself run in app.yml.
+      - name: Run engine tests
         shell: bash
         env:
           KNOCKKNOCK_DISPOSABLE: "1"
@@ -124,27 +66,24 @@ jobs:
           # feature enabled. Update the matching OS count when tests are added
           # or removed; do not lower it to hide missing tests.
           case "${{ matrix.platform }}" in
-            ubuntu-22.04) minimum=558 ;;
-            windows-latest) minimum=553 ;;
-            macos-15) minimum=518 ;;
+            ubuntu-22.04) minimum=448 ;;
+            windows-latest) minimum=444 ;;
+            macos-15) minimum=408 ;;
             *) echo "::error::no recorded test count for ${{ matrix.platform }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/rust-tests.log"
           set +e
-          {
-            cargo test -p knockknock-engine --features disposable-tests -- --test-threads=1 &&
-              cargo test --manifest-path src-tauri/Cargo.toml --workspace \
-                --features knockknock-engine/disposable-tests -- --test-threads=1
-          } 2>&1 | tee "$log"
+          cargo test -p knockknock-engine --features disposable-tests \
+            -- --test-threads=1 2>&1 | tee "$log"
           status=${PIPESTATUS[0]}
           set -e
           count="$(awk '/^test result: (ok|FAILED)\./ { total += $4 } END { print total + 0 }' "$log")"
-          echo "Rust tests with disposable-tests: $count (recorded minimum $minimum)"
+          echo "Engine tests with disposable-tests: $count (recorded minimum $minimum)"
           if [ "$status" -ne 0 ]; then
             exit "$status"
           fi
           if [ "$count" -lt "$minimum" ]; then
-            echo "::error::Rust test count $count is lower than recorded minimum $minimum"
+            echo "::error::Engine test count $count is lower than recorded minimum $minimum"
             exit 1
           fi
 
@@ -319,10 +258,6 @@ jobs:
 
       - name: Rust cache
         uses: swatinem/rust-cache@v2
-        with:
-          workspaces: |
-            . -> target
-            ./src-tauri -> target
 
       - name: Set raw-disk paths
         shell: bash
@@ -380,18 +315,9 @@ jobs:
     steps:
       - uses: actions/checkout@v5
 
+      # Known exceptions, each with its reason, are in deny.toml.
       - name: Check Rust advisories
         uses: EmbarkStudios/cargo-deny-action@v2
-        continue-on-error: true
         with:
           rust-version: stable
           command: check advisories
-          manifest-path: src-tauri/Cargo.toml
-
-      - name: Check Rust advisories (GPUI application)
-        uses: EmbarkStudios/cargo-deny-action@v2
-        continue-on-error: true
-        with:
-          rust-version: stable
-          command: check advisories
-          manifest-path: Cargo.toml

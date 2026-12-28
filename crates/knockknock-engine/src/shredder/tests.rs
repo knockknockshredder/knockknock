@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/tests.rs
-
 use crate::shredder::validation::*;
 use crate::shredder::ShredError;
 use tempfile::NamedTempFile;

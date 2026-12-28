@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/types.rs
-
 use crate::shredder::errors::ShredError;
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
@@ -114,7 +112,7 @@ pub struct VerificationResult {
     pub passed: bool,
 }
 
-/// Progress event sent to frontend
+/// Progress event sent to the interface
 #[derive(Debug, Clone, Serialize)]
 pub struct ProgressEvent {
     pub file_path: String,
@@ -219,7 +217,7 @@ pub(crate) fn validate_storage_for_method(
     Ok(())
 }
 
-/// Metadata returned to the frontend for each path discovered during
+/// Metadata returned to the interface for each path discovered during
 /// `validate_paths`.
 ///
 /// `kind` is the same classification the shredder uses: `Directory` for a

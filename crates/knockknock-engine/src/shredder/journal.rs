@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/journal.rs
-
 use crate::erase::{self, FsSteps, ReplaceError};
 pub use crate::shredder::errors::JournalError;
 use serde::{Deserialize, Serialize};

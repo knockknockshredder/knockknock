@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the KnockKnock desktop app (crates/knockknock) and packages it as a
-# macOS arm64 DMG. No Tauri, no Node.
+# macOS arm64 DMG.
 #
 # Run on macOS (arm64): ./scripts/package-macos.sh
 #

@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/progress.rs
-
 use crate::shredder::errors::ShredError;
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::ShredResult;

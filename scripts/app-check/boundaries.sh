@@ -23,4 +23,10 @@ if grep -rn knockknock_engine crates/knockknock/src/ui; then
   echo "::error::crates/knockknock/src/ui names knockknock_engine"
   exit 1
 fi
+# Its own variable, so that a failing cargo stops the script.
+engine="$(cargo tree -p knockknock-engine --target all --prefix none)"
+if grep -E '^(gpui|knockknock )' <<<"$engine"; then
+  echo "::error::knockknock-engine depends on the interface"
+  exit 1
+fi
 echo "boundaries hold"

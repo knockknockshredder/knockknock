@@ -1,5 +1,3 @@
-// src-tauri/src/browser/tests.rs
-
 use crate::browser::detection::{detect_browsers, estimate_directory_size};
 use crate::browser::paths::{
     find_browser_profiles, get_browser_base_paths, windows_base_paths_for_roots,

@@ -85,7 +85,25 @@ jobs:
           cargo clippy -p knockknock --all-targets --features driver -- -D warnings
 
       - name: Run tests
-        run: cargo test -p knockknock
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Minimum number of passed tests. Update it when tests are added or
+          # removed; do not lower it to hide missing tests.
+          case "${{ matrix.system }}" in
+            windows) minimum=536 ;;
+            macos) minimum=521 ;;
+            x11 | wayland) minimum=520 ;;
+            *) echo "::error::no recorded test count for ${{ matrix.system }}"; exit 1 ;;
+          esac
+          log="$RUNNER_TEMP/app-tests.log"
+          cargo test -p knockknock 2>&1 | tee "$log"
+          count="$(awk '/^test result: ok\./ { total += $4 } END { print total + 0 }' "$log")"
+          echo "App tests: $count (recorded minimum $minimum)"
+          if [ "$count" -lt "$minimum" ]; then
+            echo "::error::App test count $count is lower than recorded minimum $minimum"
+            exit 1
+          fi
 
       # `driver-in-release` lets the script below drive this build. It exists
       # only on this command line and the binary is not uploaded.

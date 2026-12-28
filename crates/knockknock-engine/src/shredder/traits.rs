@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/traits.rs
-
 use crate::shredder::errors::ShredError;
 use crate::shredder::types::*;
 use crate::shredder::verification::{PrngSeed, ReadSeek};
@@ -51,9 +49,9 @@ pub trait ProgressReporter: Send + Sync {
         _failure: Option<FailureReason>,
     ) {
     }
-    #[allow(dead_code)] // progress event contract: emits ShredStatus::Error for the frontend listener
+    #[allow(dead_code)] // progress event contract: emits ShredStatus::Error for the interface
     fn on_error(&self, path: &Path, error: &ShredError);
-    #[allow(dead_code)] // progress event contract: emits ShredStatus::Warning for the frontend listener
+    #[allow(dead_code)] // progress event contract: emits ShredStatus::Warning for the interface
     fn on_warning(&self, path: &Path, message: &str);
 }
 

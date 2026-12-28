@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/mod.rs
-
 pub mod cancel;
 pub mod direct_read;
 pub mod engine;

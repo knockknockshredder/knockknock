@@ -61,7 +61,7 @@ fn is_below(profile: &Path, bases: &[PathBuf]) -> bool {
         && bases.iter().any(|base| profile.starts_with(base))
 }
 
-/// Cleanup core without the Tauri `AppHandle` (testable without a Tauri runtime).
+/// Cleanup core without progress events.
 ///
 /// Pipeline (Task 3.3):
 /// 1. profile exists AND is a real directory, not a filesystem link;
@@ -289,7 +289,7 @@ fn collect(
 /// Collect files for a specific browser data type into `files`.
 ///
 /// Returns a fixed-path inspection failure separately so the command can
-/// preserve its structured context over IPC. Other collection failures remain
+/// preserve its structured context. Other collection failures remain
 /// command errors. Collection skips filesystem-link/reparse entries it directly
 /// inspects and rejects linked profile roots. Before mutation, collected
 /// candidates go through the secure handle-relative root executor, which

@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/verification.rs
-
 use crate::shredder::direct_read;
 use crate::shredder::errors::ShredError;
 use crate::shredder::traits::VerificationStrategy;

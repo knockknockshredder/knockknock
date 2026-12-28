@@ -1,0 +1,5 @@
+# Read by `cargo deny check advisories`. Remove an exception once it can go.
+[advisories]
+ignore = [
+  { id = "RUSTSEC-2026-0724", reason = "zbus 5, needed by the interface library's accessibility and file dialog crates on Linux, which allow no fixed version. Another program of the user can cut the app off from D-Bus; deletion does not use it." },
+]

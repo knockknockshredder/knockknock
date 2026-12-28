@@ -1,11 +1,9 @@
 # Dependencies
 node_modules/
 target/
-.pnpm-store/
 
 # Build outputs
 dist/
-dist-ssr/
 *.exe
 *.msi
 *.dmg
@@ -16,8 +14,6 @@ dist-ssr/
 
 # Logs
 *.log
-npm-debug.log*
-pnpm-debug.log*
 
 # Environment
 .env

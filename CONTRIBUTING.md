@@ -105,7 +105,6 @@ with the `disposable-tests` feature and refuse to run unless
 
 ```bash
 KNOCKKNOCK_DISPOSABLE=1 cargo test -p knockknock-engine --features disposable-tests -- --test-threads=1
-KNOCKKNOCK_DISPOSABLE=1 cargo test -p knockknock --features knockknock-engine/disposable-tests -- --test-threads=1
 ```
 
 Plain `cargo test` leaves these tests out. The remaining tests

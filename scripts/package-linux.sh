@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
 # Builds the KnockKnock desktop app (crates/knockknock) and packages it as a
-# Linux x86_64 AppImage. No Tauri, no Node.
+# Linux x86_64 AppImage.
 #
 # Run from anywhere: ./scripts/package-linux.sh
 #
