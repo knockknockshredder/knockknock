@@ -7,7 +7,10 @@ use gpui_kit::TestAppContext;
 
 use super::super::app::Page;
 use super::super::confirm::Stage;
-use super::super::edit::tests::{empty_computer, file, open, path_item, preset, session};
+use super::super::edit::tests::{
+    empty_computer, file, open, path_item, preset, running_deletion, session,
+};
+use super::super::report::tests::{item_result, reported};
 use super::super::session::Session;
 use crate::core::computer::{Browser, Computer, Profile, Running};
 use crate::core::pin::Pin;
@@ -125,4 +128,41 @@ async fn the_confirmation_says_which_browsers_close_and_how_far(cx: &mut TestApp
     });
     app.click(cx, "confirm-cancel");
     assert!(profile.join("places.sqlite").exists());
+}
+
+#[gpui_kit::test]
+async fn file_vault_is_named_only_where_data_may_be_recoverable(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let computer = empty_computer(dir.path());
+    let app = open(session(dir.path(), computer.clone()), cx).await;
+    let mut notes = |recoverable: u64| {
+        let mut item = item_result();
+        item.files_may_be_recoverable = recoverable;
+        app.update(cx, |view, window, cx| {
+            view.deletion = Some(running_deletion(view));
+            view.finish_deletion(reported(vec![item]), window, cx);
+        });
+        cx.run_until_parked();
+        app.read(cx, |view| {
+            let report = view.deletion.as_ref().unwrap().report.as_ref().unwrap();
+            let notes = report.notes.iter().map(|note| note.to_string());
+            notes.collect::<Vec<_>>()
+        })
+    };
+
+    // Not a Mac, or the file was on another drive.
+    assert!(notes(1).is_empty());
+    computer.set_file_vault(true);
+    assert!(notes(0).is_empty());
+    let on = notes(1);
+    assert!(
+        on.len() == 1 && on[0].starts_with("FileVault is on"),
+        "{on:?}"
+    );
+    computer.set_file_vault(false);
+    let off = notes(1);
+    assert!(
+        off.len() == 1 && off[0].starts_with("FileVault is off"),
+        "{off:?}"
+    );
 }

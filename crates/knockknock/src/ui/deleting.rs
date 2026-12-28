@@ -4,9 +4,10 @@
 #[cfg(test)]
 mod window_tests;
 
+use std::path::PathBuf;
 use std::sync::mpsc::{Receiver, TryRecvError};
 
-use gpui_kit::{div, prelude::*, px, Context, Entity, IntoElement, SharedString, Window};
+use gpui_kit::{div, prelude::*, px, Context, Entity, IntoElement, SharedString, Task, Window};
 
 use super::app::Shredder;
 use super::elevate::Offer;
@@ -39,6 +40,9 @@ pub struct Deletion {
     pub(super) retry: Option<Retry>,
     /// The restart as administrator, if it is offered.
     pub(super) admin: Offer,
+    /// Asks about FileVault for the report. Goes with this deletion, so that a
+    /// late answer never reaches another one.
+    _file_vault: Option<Task<()>>,
     /// The tab selected in the report view.
     pub tab: Option<super::report::Group>,
     /// Indexes of `report.lines` shown for the selected tab and query.
@@ -63,6 +67,7 @@ impl Deletion {
             report: None,
             retry: None,
             admin: Offer::default(),
+            _file_vault: None,
             tab: None,
             report_rows: Vec::new(),
         }
@@ -303,8 +308,39 @@ impl Shredder {
             self.log.clear();
         }
         super::shell::notify::notify_end_if_background(&finished, window, cx);
+        self.ask_about_file_vault(&finished.end, cx);
         self.ask_about_admin(finished.end, cx);
         cx.notify();
+    }
+
+    /// Adds a line to the report on whether FileVault protects what may be
+    /// recoverable. Not waited for: the report must not depend on it.
+    fn ask_about_file_vault(&mut self, end: &End, cx: &mut Context<Self>) {
+        let (End::Reported { items, .. } | End::Broke { items, .. }) = end;
+        let recoverable: Vec<PathBuf> = items
+            .iter()
+            .filter(|item| item.files_may_be_recoverable > 0)
+            .map(|item| PathBuf::from(&item.requested_path))
+            .collect();
+        let Some(session) = self.session.as_ref().filter(|_| !recoverable.is_empty()) else {
+            return;
+        };
+        let computer = session.computer.clone();
+        let asked = cx.background_spawn(async move { computer.file_vault(&recoverable) });
+        let asking = cx.spawn(async move |this, cx| {
+            let Some(on) = asked.await else { return };
+            this.update(cx, |this, cx| {
+                let deletion = this.deletion.as_mut();
+                if let Some(report) = deletion.and_then(|deletion| deletion.report.as_mut()) {
+                    report.say_file_vault(on);
+                    cx.notify();
+                }
+            })
+            .ok();
+        });
+        if let Some(deletion) = &mut self.deletion {
+            deletion._file_vault = Some(asking);
+        }
     }
 
     /// Asks the core to stop. It says whether it wants the PIN.

@@ -25,6 +25,8 @@ pub(in crate::core) struct StandIns {
     /// The administrator prompt, once a test asks for one.
     #[cfg(test)]
     pub prompt: Mutex<Option<std::sync::Arc<Prompt>>>,
+    /// Whether FileVault is on. Unknown unless a test says so.
+    pub file_vault: Mutex<Option<bool>>,
 }
 
 impl StandIns {
@@ -38,6 +40,7 @@ impl StandIns {
             hold: Mutex::default(),
             #[cfg(test)]
             prompt: Mutex::default(),
+            file_vault: Mutex::default(),
         };
         let profiles = stand_ins.browsers.iter().flat_map(|browser| {
             let paths = browser.profiles.iter().map(|profile| &profile.path);

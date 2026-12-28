@@ -73,7 +73,19 @@ pub struct Report {
     pub stopped: bool,
 }
 
+const FILE_VAULT_ON: &str =
+    "FileVault is on: once the Mac is off, reading its drive takes a password or recovery key";
+/// Apple: data deleted before FileVault was turned on can stay readable on some
+/// Macs, so this promises only what is deleted later.
+const FILE_VAULT_OFF: &str =
+    "FileVault is off: turn it on to protect what you delete later on this Mac";
+
 impl Report {
+    pub fn say_file_vault(&mut self, on: bool) {
+        let note = if on { FILE_VAULT_ON } else { FILE_VAULT_OFF };
+        self.notes.push(note.into());
+    }
+
     pub fn broke_off() -> Self {
         Self {
             heading: "Not everything was deleted".to_owned(),

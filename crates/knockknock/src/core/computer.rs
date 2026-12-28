@@ -6,6 +6,8 @@
 //! - `stand_ins`: the folder of a test or a demo and what stands in it for this
 //!   computer's browsers, Trash, processes, drives and cleanup.
 
+#[cfg(any(target_os = "macos", test))]
+mod file_vault;
 #[cfg(any(test, feature = "driver"))]
 mod stand_ins;
 #[cfg(test)]
@@ -115,6 +117,16 @@ impl Computer {
         prompt.get_or_insert_default().clone()
     }
 
+    /// Has this stand-in computer say that FileVault is on or off.
+    #[cfg(test)]
+    pub fn set_file_vault(&self, on: bool) {
+        let stand_ins = self.stand_ins.as_ref().expect("a stand-in computer");
+        *stand_ins
+            .file_vault
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = Some(on);
+    }
+
     #[cfg(test)]
     fn prompt(&self) -> Option<std::sync::Arc<Prompt>> {
         let stand_ins = self.stand_ins.as_ref()?;
@@ -177,6 +189,23 @@ impl Computer {
                 })
             })
             .collect()
+    }
+
+    /// Whether FileVault is on, if any of `deleted` was on this Mac's own drive.
+    /// It starts a program, so call it off the interface thread.
+    pub fn file_vault(&self, deleted: &[PathBuf]) -> Option<bool> {
+        #[cfg(any(test, feature = "driver"))]
+        if let Some(stand_ins) = &self.stand_ins {
+            let state = stand_ins.file_vault.lock();
+            return *state.unwrap_or_else(std::sync::PoisonError::into_inner);
+        }
+        #[cfg(target_os = "macos")]
+        return file_vault::state(deleted);
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = deleted;
+            None
+        }
     }
 
     /// Where one count looks. Build one for each count, so that it has the
