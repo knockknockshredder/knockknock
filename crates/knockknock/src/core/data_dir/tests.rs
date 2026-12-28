@@ -148,3 +148,53 @@ fn only_a_restarted_copy_waits_and_not_for_ever() {
     assert!(matches!(given_up, Err(LockError::InUse)));
     assert!(started.elapsed() >= Duration::from_millis(300));
 }
+
+/// A folder link that needs no special rights: a junction on Windows.
+fn link_folder(target: &Path, link: &Path) {
+    #[cfg(unix)]
+    std::os::unix::fs::symlink(target, link).unwrap();
+    #[cfg(windows)]
+    assert!(Command::new("cmd")
+        .args(["/C", "mklink", "/J"])
+        .args([link, target])
+        .stdout(Stdio::null())
+        .status()
+        .unwrap()
+        .success());
+}
+
+#[test]
+fn only_the_old_web_data_is_removed() {
+    let temp = temp_dir();
+    let outside = temp.path().join("outside");
+    let data = temp.path().join("data");
+    let old = data.join("webview").join("EBWebView");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&old).unwrap();
+    fs::write(outside.join("keep.txt"), "keep").unwrap();
+    fs::write(old.join("cache"), "old").unwrap();
+    fs::write(data.join("settings.json"), "{}").unwrap();
+    link_folder(&outside, &old.join("link"));
+
+    remove_old_web_data(&data);
+
+    assert!(!data.join("webview").exists());
+    assert!(data.join("settings.json").exists());
+    assert!(outside.join("keep.txt").exists());
+}
+
+#[test]
+fn a_link_in_place_of_the_old_web_data_is_left_alone() {
+    let temp = temp_dir();
+    let outside = temp.path().join("outside");
+    let data = temp.path().join("data");
+    fs::create_dir_all(&outside).unwrap();
+    fs::create_dir_all(&data).unwrap();
+    fs::write(outside.join("keep.txt"), "keep").unwrap();
+    link_folder(&outside, &data.join("webview"));
+
+    remove_old_web_data(&data);
+
+    assert!(outside.join("keep.txt").exists());
+    assert!(fs::symlink_metadata(data.join("webview")).is_ok());
+}

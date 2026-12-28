@@ -110,6 +110,10 @@ impl DataDir {
             knockknock_engine::paths::portable_data_dir().map_err(DataDirError::Unavailable)?;
         let dir = Self::new(path);
         dir.lock_at_start(std::env::args_os().skip(1))?;
+        // Off the start: the folder can hold thousands of small files. What is
+        // left when the app closes first goes at the next start.
+        let path = dir.path.clone();
+        std::thread::spawn(move || remove_old_web_data(&path));
         Ok(dir)
     }
 
@@ -250,6 +254,18 @@ impl Drop for Restart {
         let _ = self
             .0
             .compare_exchange(ASKING, STAYING, Ordering::SeqCst, Ordering::SeqCst);
+    }
+}
+
+/// The web interface of 0.7.1 and older kept its browser data here. Only a real
+/// folder goes: a link in its place is left alone, and links inside are removed
+/// without following them.
+fn remove_old_web_data(data_dir: &Path) {
+    let folder = data_dir.join("webview");
+    if fs::symlink_metadata(&folder).is_ok_and(|found| found.is_dir()) {
+        if let Err(error) = fs::remove_dir_all(&folder) {
+            eprintln!("old web data: {error}");
+        }
     }
 }
 
