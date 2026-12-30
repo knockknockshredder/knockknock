@@ -293,7 +293,7 @@ Checks the final overwrite at deterministic distributed locations; files up to 6
 
 Reads back the complete final logical file range.
 
-A successful write check means that KnockKnock could read back the expected data through the same logical storage interface after the overwrite. It checks the write result, not physical-media erasure. When the system cache cannot be bypassed, a passed check is reported as passed from the system cache, not as read from the drive.
+A successful write check means that KnockKnock could read back the expected data through the same logical storage interface after the overwrite. It checks the write result, not physical-media erasure. It reads from the drive, not from the system's memory. When the system does not allow that, the file is reported as may be recoverable, never as overwritten. The drive's own cache cannot be ruled out: no system says that data has left it.
 
 It does **not** prove that:
 

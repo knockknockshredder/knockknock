@@ -508,10 +508,12 @@ fn the_summary_says_how_the_write_check_went() {
         });
         Report::new(&reported(items.collect()), None).sub
     };
-    let cached = "Write check passed, but read from memory, not from the drive.";
+    let passed = "Write check passed, read from the drive.";
+    // A file read back from memory only is not among the overwritten ones.
+    let some_cached = "Write check passed for all overwritten files.";
     for (outcomes, text) in [
-        (&[Passed, Passed][..], "Write check passed."),
-        (&[Passed, PassedCached], cached),
+        (&[Passed, Passed][..], passed),
+        (&[Passed, PassedCached], some_cached),
         (&[NotRun, NotRun], "Write check not run."),
         (&[PassedCached, NotRun], "Write check not run for some."),
         (&[Passed, NotRun, Failed], "Write check failed for some."),

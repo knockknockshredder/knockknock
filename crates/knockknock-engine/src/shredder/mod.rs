@@ -221,14 +221,17 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
         };
         #[cfg(not(windows))]
         let reason = main.reason();
+        let write_check_status = outcome.write_check.max(stream_check);
         // Compared again: the file can have grown while the storage was asked.
-        let recoverable = reason.or_else(|| {
-            let unchanged = file.metadata().is_ok_and(|now| now.len() == file_size);
-            (!unchanged).then_some(RecoverableReason::OverwriteIncomplete)
-        });
+        let recoverable = reason
+            .or_else(|| {
+                let unchanged = file.metadata().is_ok_and(|now| now.len() == file_size);
+                (!unchanged).then_some(RecoverableReason::OverwriteIncomplete)
+            })
+            .or_else(|| unread_from_drive(write_check_status));
         let result = FileShredResult {
             overwrite_state: outcome.state,
-            write_check_status: outcome.write_check.max(stream_check),
+            write_check_status,
             bytes_shredded: outcome.bytes_written + stream_bytes,
             issues,
             recoverable,
@@ -236,6 +239,11 @@ impl crate::shredder::root_execution::OpenFileShredder for PolicyFileShredder {
         self.report_completion(path, outcome.passes_completed, result.bytes_shredded);
         Ok(result)
     }
+}
+
+/// A check that was asked for counts only when it read the drive itself.
+pub(crate) fn unread_from_drive(check: WriteCheckOutcome) -> Option<RecoverableReason> {
+    (check == WriteCheckOutcome::PassedCached).then_some(RecoverableReason::NotReadFromDrive)
 }
 
 /// Build the platform's secure tree adapter. Only Windows and Unix adapters
@@ -325,6 +333,18 @@ pub fn cleanup_run(result: &BatchRootResult) -> crate::cleanup::RunRecord {
         }
     }
     record
+}
+
+#[test]
+fn a_check_from_memory_is_no_proof() {
+    use WriteCheckOutcome::{NotRun, Passed, PassedCached};
+    assert_eq!(
+        unread_from_drive(PassedCached),
+        Some(RecoverableReason::NotReadFromDrive)
+    );
+    for check in [NotRun, Passed] {
+        assert_eq!(unread_from_drive(check), None);
+    }
 }
 
 #[cfg(all(test, feature = "disposable-tests"))]

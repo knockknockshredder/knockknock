@@ -378,9 +378,11 @@ fn check_text(items: &[RootResultDto]) -> Option<&'static str> {
             "Write check not run for some"
         })
     } else if any(WriteCheckOutcome::PassedCached) {
-        Some("Write check passed, but read from memory, not from the drive")
+        // The engine counts no file as overwritten that it could only read back
+        // from memory, so that file is in another group of the report.
+        Some("Write check passed for all overwritten files")
     } else {
-        any(WriteCheckOutcome::Passed).then_some("Write check passed")
+        any(WriteCheckOutcome::Passed).then_some("Write check passed, read from the drive")
     }
 }
 

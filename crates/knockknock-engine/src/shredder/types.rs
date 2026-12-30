@@ -38,6 +38,8 @@ pub enum RecoverableReason {
     /// Another program changed the file, or may have, while it waited to be
     /// removed.
     ChangedAfterOverwrite,
+    /// The write check could only read what the system still held in memory.
+    NotReadFromDrive,
 }
 
 /// Why an item is still there.
@@ -272,6 +274,7 @@ mod tests {
             Encrypted => "encrypted",
             DownloadNoteInMetadata => "download_note_in_metadata",
             ChangedAfterOverwrite => "changed_after_overwrite",
+            NotReadFromDrive => "not_read_from_drive",
         });
     }
 

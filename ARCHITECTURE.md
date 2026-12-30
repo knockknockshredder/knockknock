@@ -392,7 +392,7 @@ clear the journal entries
 
 Zero-length files skip the overwrite, sync, and write-check stages of their main content.
 
-A file is reported overwritten only when the storage kept its content and streams in place, the length is unchanged, every pass and sync succeeded, the write check did not fail and the removal was confirmed. Right before the unlink the size and write time are compared with those noted after the overwrite; a file that differs, or cannot be read, is still removed and reported as may be recoverable. On Windows, a folder's named streams are overwritten after its contents and before it is removed, and a reparse file that is no link is removed without being written to.
+A file is reported overwritten only when the storage kept its content and streams in place, the length is unchanged, every pass and sync succeeded, the write check was off or read the expected data from the drive itself, and the removal was confirmed. Right before the unlink the size and write time are compared with those noted after the overwrite; a file that differs, or cannot be read, is still removed and reported as may be recoverable. On Windows, a folder's named streams are overwritten after its contents and before it is removed, and a reparse file that is no link is removed without being written to.
 
 The v2 lifecycle contains no truncate step and does not request TRIM or other deallocation. Optional free-space cleanup is a separate step after deletion (see `cleanup`).
 
@@ -507,6 +507,8 @@ Reads the complete final logical file range.
 Both methods end with a pseudorandom stream, so the implementation can reproduce the expected ChaCha20 stream for deterministic comparison.
 
 The write check verifies that the overwrite's write result can be read back through the same logical storage interface.
+
+The check bypasses the system cache: `FILE_FLAG_NO_BUFFERING` on Windows, `O_DIRECT` on Linux. Where Linux does not say that `O_DIRECT` is honoured, the file is dropped from memory and read only after the kernel confirms that no page of it stayed. macOS has no such promise. A check that could only read memory leaves the file reported as may be recoverable. On NTFS that never concerns a file whose content is in its own clusters.
 
 It is not proof of physical-media sanitization, and no mode is ranked as providing stronger assurance than another.
 
