@@ -91,9 +91,9 @@ jobs:
           # Minimum number of passed tests. Update it when tests are added or
           # removed; do not lower it to hide missing tests.
           case "${{ matrix.system }}" in
-            windows) minimum=544 ;;
-            macos) minimum=540 ;;
-            x11 | wayland) minimum=538 ;;
+            windows) minimum=547 ;;
+            macos) minimum=543 ;;
+            x11 | wayland) minimum=541 ;;
             *) echo "::error::no recorded test count for ${{ matrix.system }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/app-tests.log"
