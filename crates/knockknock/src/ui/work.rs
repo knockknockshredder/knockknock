@@ -118,6 +118,7 @@ impl Shredder {
         }
         if items.is_empty() {
             self.counting = None;
+            self.find_inside(cx);
             return;
         }
         let (computer, dir) = (session.computer.clone(), session.dir.clone());
@@ -218,6 +219,7 @@ impl Shredder {
         }
         if finished {
             self.counting = None;
+            self.find_inside(cx);
             self.log.say(format!(
                 "Counted {} in {}",
                 format::files(self.selection.files),

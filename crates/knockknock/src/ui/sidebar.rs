@@ -12,6 +12,9 @@ use super::model::{several_profiles, Entry};
 use super::theme;
 use crate::core::vault::{Item, PathKind};
 
+/// Said wherever the user can still do something about it.
+pub(super) const LOST_WITHOUT_PIN: &str = "Without a PIN, presets are gone when you close the app";
+
 /// Stands beside a number that still grows.
 pub(super) fn counting_spinner() -> Spinner {
     Spinner::new().with_size(px(12.)).color(theme::MUTED.into())
@@ -27,22 +30,19 @@ impl Shredder {
 
     pub(super) fn render_sidebar(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let presets = (0..self.presets.len()).map(|p| self.render_preset(p, short, cx));
-        div()
+        let list = div()
             .id("presets")
             .role(Role::Navigation)
             .aria_label("Presets")
-            .flex_none()
-            .w(theme::SIDEBAR_WIDTH)
-            .h_full()
+            .flex_1()
+            .min_h_0()
+            .w_full()
             .overflow_y_scroll()
             .flex()
             .flex_col()
             .gap(px(2.))
             .px(px(8.))
             .py(px(12.))
-            .bg(theme::CHROME)
-            .border_r_1()
-            .border_color(theme::HAIRLINE)
             .children(presets)
             .child(
                 ghost("new-preset", cx)
@@ -64,7 +64,28 @@ impl Shredder {
                             .child("New preset"),
                     )
                     .on_click(cx.listener(|this, _, window, cx| this.open_new(window, cx))),
-            )
+            );
+        div()
+            .flex_none()
+            .w(theme::SIDEBAR_WIDTH)
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(theme::CHROME)
+            .border_r_1()
+            .border_color(theme::HAIRLINE)
+            .child(list)
+            .when(!self.pin_on(), |this| {
+                this.child(
+                    div()
+                        .flex_none()
+                        .px(px(19.))
+                        .py(px(12.))
+                        .text_size(px(13.))
+                        .text_color(theme::MUTED)
+                        .child(LOST_WITHOUT_PIN),
+                )
+            })
     }
 
     fn render_preset(&self, p: usize, short: bool, cx: &mut Context<Self>) -> impl IntoElement {

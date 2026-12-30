@@ -222,3 +222,60 @@ pub fn children(folder: &Path, known: &Folders) -> Result<Listing, FailureReason
     });
     Ok(listing)
 }
+
+/// An entry whose name holds what was searched for.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Match {
+    pub name: OsString,
+    /// The folder it is in, seen from the searched one. Empty for its top level.
+    pub place: PathBuf,
+    pub kind: EntryKind,
+    pub tally: Option<Tally>,
+}
+
+/// Every entry below a scanned folder whose name holds `query`, which is in
+/// lower case, sorted by place and name. Only folders the scan went through are
+/// read, so no link is followed. A folder that cannot be read is left out: its
+/// item already says so. `None` when cancelled.
+pub fn find(
+    folder: &Path,
+    known: &Folders,
+    query: &str,
+    cancel: &CancellationToken,
+) -> Option<Vec<Match>> {
+    let root = exact(folder);
+    let mut matches = Vec::new();
+    for path in known.0.keys() {
+        if cancel.is_cancelled() {
+            return None;
+        }
+        let Ok(entries) = std::fs::read_dir(path) else {
+            continue;
+        };
+        for entry in entries.flatten() {
+            if cancel.is_cancelled() {
+                return None;
+            }
+            let name = entry.file_name();
+            if !name.to_string_lossy().to_lowercase().contains(query) {
+                continue;
+            }
+            let Ok(metadata) = entry.metadata() else {
+                continue;
+            };
+            let kind = entry_kind(&metadata);
+            let tally = match kind {
+                EntryKind::Folder => known.0.get(&path.join(&name)).copied(),
+                kind => Some(leaf(kind, &metadata)),
+            };
+            matches.push(Match {
+                name,
+                place: path.strip_prefix(&root).unwrap_or(path).to_path_buf(),
+                kind,
+                tally,
+            });
+        }
+    }
+    matches.sort_by(|a, b| (&a.place, &a.name).cmp(&(&b.place, &b.name)));
+    Some(matches)
+}

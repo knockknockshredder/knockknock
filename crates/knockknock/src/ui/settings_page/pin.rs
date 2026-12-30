@@ -15,6 +15,7 @@ use super::super::confirm::view::action;
 use super::super::gate::submit::{self, Notes, Problem};
 use super::super::modal::Modal;
 use super::super::pin_entry::{PinEntry, Submitted};
+use super::super::sidebar::LOST_WITHOUT_PIN;
 use super::super::theme;
 use super::{group, row_shell, DELETING};
 use crate::core::pin::Pin;
@@ -67,7 +68,7 @@ fn new_pin(
 }
 
 impl Shredder {
-    fn pin_on(&self) -> bool {
+    pub(in crate::ui) fn pin_on(&self) -> bool {
         self.session
             .as_ref()
             .is_some_and(|session| matches!(session.presets.mode(), Mode::Saved))
@@ -80,7 +81,7 @@ impl Shredder {
         let description = if on {
             "To open the app, delete and stop"
         } else {
-            "Without a PIN, presets are gone when you close the app"
+            LOST_WITHOUT_PIN
         };
         let mut rows = vec![row_shell(
             "Ask for PIN",

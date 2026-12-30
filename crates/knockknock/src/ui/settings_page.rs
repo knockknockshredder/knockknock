@@ -20,7 +20,7 @@ use super::log_book::paths::display;
 use super::modal::Modal;
 use super::segmented::Segmented;
 use super::theme;
-use crate::core::elevation::may_be_admin;
+use crate::core::elevation::{may_be_admin, open_page_as_user};
 use crate::core::settings::{PathDisplay, ProtectionOffConfirmed, Settings, SettingsStore};
 use crate::core::{DataDir, DeletionMethod, WriteCheck};
 
@@ -96,18 +96,20 @@ pub(super) struct State {
     pin_note: Option<&'static str>,
 }
 
-/// Opens the project's page in the browser, only on a click. Not with
-/// administrator rights, which the browser would get as well.
-fn source_link() -> AnyElement {
-    const TEXT: &str = "open source";
-    if may_be_admin() {
-        return TEXT.into_any_element();
-    }
+/// Opens the project's page in the browser, only on a click. The browser never
+/// gets this app's administrator rights.
+fn source_link(cx: &Context<Shredder>) -> impl IntoElement {
     Link::new("source")
-        .href(SOURCE_URL)
         .text_color(theme::TEXT)
-        .child(TEXT)
-        .into_any_element()
+        .child("open source")
+        .on_click(cx.listener(|this, _, _, cx| {
+            if !may_be_admin() {
+                cx.open_url(SOURCE_URL);
+            } else if let Err(error) = open_page_as_user(SOURCE_URL) {
+                eprintln!("open page: {error}");
+                this.tell("Can't open the browser without administrator rights", cx);
+            }
+        }))
 }
 
 impl State {
@@ -369,7 +371,7 @@ impl Shredder {
                             .flex_wrap()
                             .items_center()
                             .child(concat!("KnockKnock ", env!("CARGO_PKG_VERSION"), ", "))
-                            .child(source_link())
+                            .child(source_link(cx))
                             .child(". You are responsible for what you delete."),
                     ),
             );

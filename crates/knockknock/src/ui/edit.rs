@@ -12,6 +12,7 @@ use super::gate::submit::MAY_REMAIN;
 use super::modal::Modal;
 use super::model::{key, reason_text};
 use super::session::Gate;
+use super::sidebar::LOST_WITHOUT_PIN;
 use crate::core::scan::{check_paths, protection, Refusal};
 use crate::core::vault::{
     EditError, Item, Mode as Stored, PresetId, PresetStore, SaveError, SaveOutcome, Unsaved,
@@ -285,7 +286,7 @@ impl Shredder {
         }
         self.select_new(&id, cx);
         if self.memory_only() {
-            self.say("Without a PIN, presets are gone when you close the app", cx);
+            self.say(LOST_WITHOUT_PIN, cx);
         }
         Ok(())
     }

@@ -149,6 +149,7 @@ impl Shredder {
         self.filter.expanded.clear();
         self.listings.clear();
         self.names.clear();
+        self.found.clear();
         self.generation += 1;
     }
 
@@ -249,35 +250,7 @@ impl Shredder {
             }
             Some(Content::Failed(_)) | None => {}
         }
-        row_shell(26.)
-            .child(div().flex_none().w(px(18.)))
-            .child(
-                svg()
-                    .flex_none()
-                    .size(px(19.))
-                    .path(icon_path(if folder { Kind::Folder } else { Kind::File }))
-                    .text_color(theme::SOFT),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_w_0()
-                    .truncate()
-                    .text_size(px(16.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .child(name),
-            )
-            .child(
-                div()
-                    .flex_none()
-                    .text_size(px(14.))
-                    .font_weight(FontWeight::SEMIBOLD)
-                    .text_color(theme::SOFT)
-                    .child(note),
-            )
-            .child(column(88., count))
-            .child(column(70., bytes.map(format::size).unwrap_or_default()))
-            .child(div().flex_none().w(px(21.)))
+        entry_row(folder, name, SharedString::default(), note, count, bytes)
     }
 
     pub(super) fn render_unread(&self, i: usize) -> impl IntoElement {
@@ -292,4 +265,61 @@ impl Shredder {
             .child(div().flex_none().w(px(18.)))
             .child(text)
     }
+}
+
+/// A row for something inside an item. `place` is the folder it is in, where
+/// that is not plain from the row above.
+pub(super) fn entry_row(
+    folder: bool,
+    name: SharedString,
+    place: SharedString,
+    note: &'static str,
+    count: String,
+    bytes: Option<u64>,
+) -> impl IntoElement {
+    row_shell(26.)
+        .child(div().flex_none().w(px(18.)))
+        .child(
+            svg()
+                .flex_none()
+                .size(px(19.))
+                .path(icon_path(if folder { Kind::Folder } else { Kind::File }))
+                .text_color(theme::SOFT),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .gap(px(12.))
+                .child(
+                    div()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(16.))
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .child(name),
+                )
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .truncate()
+                        .text_size(px(13.))
+                        .text_color(theme::MUTED)
+                        .child(place),
+                ),
+        )
+        .child(
+            div()
+                .flex_none()
+                .text_size(px(14.))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(theme::SOFT)
+                .child(note),
+        )
+        .child(column(88., count))
+        .child(column(70., bytes.map(format::size).unwrap_or_default()))
+        .child(div().flex_none().w(px(21.)))
 }

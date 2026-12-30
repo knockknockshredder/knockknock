@@ -35,7 +35,7 @@ pub use knockknock_engine::trash::{
     EntryName, ListedBin, ListedEntry, TrashBin, TrashReason, TrashReport,
 };
 pub use overlap::{overlap, Place, Share};
-pub use walk::{children, Child, EntryKind, Folders, Listing};
+pub use walk::{children, find, Child, EntryKind, Folders, Listing, Match};
 
 /// How often a long count reports where it is: 0.1 s is about the longest wait
 /// that still feels immediate (Nielsen, Usability Engineering, 1993).

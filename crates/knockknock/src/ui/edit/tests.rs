@@ -768,3 +768,34 @@ async fn the_whole_zone_of_a_preset_on_the_map_means_that_preset(cx: &mut TestAp
         );
     });
 }
+
+#[gpui_kit::test]
+async fn find_shows_what_is_deep_inside_a_folder(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let folder = dir.path().join("papers");
+    file(&folder, "one.txt");
+    file(&folder, "old/deeper/court.txt");
+    let session = session(dir.path(), empty_computer(dir.path()));
+    preset(
+        &session,
+        "Sources",
+        vec![path_item(&folder, PathKind::Directory)],
+    );
+    let app = open(session, cx).await;
+    app.wait(cx, |view| view.selection.entry(0).expands());
+
+    app.click(cx, "find");
+    app.act(cx, |window, cx| window.input("court", cx));
+    app.wait(cx, |view| !view.found.searching());
+
+    app.read(cx, |view| {
+        assert_eq!(view.rows, [Row::Item(0), Row::Found(0, 0)]);
+        let found = &view.found.by_item[&0][0];
+        assert_eq!(found.name, "court.txt");
+        assert_eq!(found.place, Path::new("old").join("deeper"));
+    });
+
+    app.act(cx, |window, cx| window.input("x", cx));
+    app.wait(cx, |view| !view.found.searching());
+    app.read(cx, |view| assert!(view.rows.is_empty()));
+}

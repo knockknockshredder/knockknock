@@ -34,6 +34,7 @@ The interface is now native Rust, built with GPUI, and presets replace the singl
 
 - **PIN switch** — A PIN created at the first start is shown as on in Settings ([#11](https://github.com/knockknockshredder/knockknock/issues/11)).
 - **Delete button** — Its text stays on one line whatever is selected ([#10](https://github.com/knockknockshredder/knockknock/issues/10)).
+- **Find inside folders** — Find also lists files and folders at any depth inside the added folders. It does not change what is deleted.
 - **Notification name on Windows** — Notifications show "KnockKnock" instead of the app's identifier.
 - **NVMe drives on Linux** — A local drive that Linux lists as a multipath device is no longer reported as "may be recoverable" for that reason alone.
 - **Trash on Linux** — A single mounted file is no longer listed as a drive that could not be read ([#9](https://github.com/knockknockshredder/knockknock/issues/9)).
@@ -70,7 +71,7 @@ One failed item no longer stops the rest, each result says whether data was real
 ### Changed
 
 - **Overwritten results** — A removed item is reported as overwritten only when the storage kept its content and streams in place, the length is unchanged, every pass and sync succeeded, the write check did not fail and the removal was confirmed. Otherwise it is reported as may be recoverable with a reason; recovery never reports a removed file as overwritten.
-- **Write check source** — A passed write check says whether it read from the drive or only from the system cache.
+- **Write check source** — The write check reads from the drive itself. A file that could only be read back from memory is reported as may be recoverable, not as overwritten.
 - **Stopped items** — A partly processed item with no failure is shown as Stopped, not Not started.
 - **Removal of a folder's files** — The files are overwritten one by one, then renamed and deleted together, with random temporary names. The recovery journal's replaced content is overwritten.
 - **Deletion locations** — Files and folders on any local drive can be selected, not only inside the home folder. On Windows, fixed, removable and RAM drives can be processed. With **Protect system files** off, a whole drive or filesystem root can be selected; its contents are deleted and the root stays. Network locations and volumes mounted inside a selected folder are refused.

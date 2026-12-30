@@ -108,6 +108,7 @@ pub fn recoverable_text(reason: RecoverableReason) -> &'static str {
         RecoverableReason::Encrypted => "encrypted",
         RecoverableReason::DownloadNoteInMetadata => "its download note stays behind",
         RecoverableReason::ChangedAfterOverwrite => "changed after it was overwritten",
+        RecoverableReason::NotReadFromDrive => "couldn't be read back from the drive",
     }
 }
 
@@ -456,6 +457,8 @@ pub struct Part {
     pub preset: usize,
     pub items: Range<usize>,
     pub files: u64,
+    /// What the map draws for it: its files, and the clipboard as one.
+    pub mapped: u64,
     pub bytes: u64,
 }
 
@@ -464,7 +467,7 @@ pub struct Part {
 pub struct Selection {
     pub entries: Vec<Entry>,
     pub squares: Vec<Square>,
-    /// Files before each entry.
+    /// What the map draws before each entry.
     before: Vec<u64>,
     pub parts: Vec<Part>,
     pub files: u64,
@@ -482,6 +485,7 @@ impl Clone for Part {
             preset: self.preset,
             items: self.items.clone(),
             files: self.files,
+            mapped: self.mapped,
             bytes: self.bytes,
         }
     }
@@ -528,6 +532,7 @@ impl Selection {
                 preset: p,
                 items: start..all.entries.len(),
                 files: 0,
+                mapped: 0,
                 bytes: 0,
             });
         }
@@ -565,19 +570,25 @@ impl Selection {
         self.squares.clear();
         self.before.clear();
         (self.files, self.bytes, self.noted) = (0, 0, 0);
+        let mut mapped = 0;
         self.clipboard = self
             .entries
             .iter()
             .any(|entry| entry.kind == Kind::Clipboard);
         for part in &mut self.parts {
-            (part.files, part.bytes) = (0, 0);
+            (part.files, part.bytes, part.mapped) = (0, 0, 0);
             for entry in &self.entries[part.items.clone()] {
-                self.before.push(self.files + part.files);
+                let drawn = match entry.kind {
+                    Kind::Clipboard => 1,
+                    _ => entry.files,
+                };
+                self.before.push(mapped + part.mapped);
                 self.squares.push(Square {
-                    files: entry.files,
+                    files: drawn,
                     single_file: entry.kind == Kind::File,
                 });
                 part.files += entry.files;
+                part.mapped += drawn;
                 // A row inside a counted folder is already in its size.
                 if entry.inside.is_none() {
                     part.bytes = part.bytes.saturating_add(entry.bytes.unwrap_or(0));
@@ -585,6 +596,7 @@ impl Selection {
                 self.noted += u64::from(entry.to_check());
             }
             self.files += part.files;
+            mapped += part.mapped;
             self.bytes = self.bytes.saturating_add(part.bytes);
         }
     }

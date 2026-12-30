@@ -691,6 +691,23 @@ fn apply_outcome(counts: &mut Counts, outcome: FileOutcome) {
 
 impl From<&ItemView> for crate::ui::map::Fate {
     fn from(v: &ItemView) -> Self {
+        // The clipboard has no files; the map draws it as one.
+        let uncounted = v.counts == Counts::default();
+        match v.state {
+            ItemState::Done(DoneState::Cleared) => {
+                return Self {
+                    overwritten: 1,
+                    ..Self::default()
+                }
+            }
+            ItemState::Done(DoneState::NotDeleted) if uncounted => {
+                return Self {
+                    not_deleted: 1,
+                    ..Self::default()
+                }
+            }
+            _ => {}
+        }
         Self {
             overwritten: v.counts.overwritten,
             may_be_recoverable: v.counts.may_be_recoverable,

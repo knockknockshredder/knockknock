@@ -245,3 +245,37 @@ fn a_clipboard_row_says_no_amount_and_does_not_expand() {
     assert_eq!((entry.count_text(), entry.size_text()), Default::default());
     assert!(!entry.expands() && !entry.to_check());
 }
+
+#[test]
+fn the_map_draws_the_clipboard_as_one_square_that_is_no_file() {
+    use super::super::map;
+    let mut all = Selection::default();
+    let several = std::collections::HashSet::new();
+    let mut held = Entry::new(0, 1, &Item::RecycleBin, &several, None);
+    held.files = 3;
+    all.entries = vec![Entry::new(0, 0, &Item::Clipboard, &several, None), held];
+    all.parts = vec![Part {
+        preset: 0,
+        items: 0..2,
+        files: 0,
+        mapped: 0,
+        bytes: 0,
+    }];
+
+    all.recount();
+
+    assert_eq!(
+        (all.files, all.parts[0].files, all.parts[0].mapped),
+        (3, 3, 4)
+    );
+    assert_eq!(all.offsets(), [0, 1]);
+    let layout = map::layout(
+        &all.squares,
+        std::slice::from_ref(&all.parts[0].items),
+        400.,
+        150.,
+        false,
+    );
+    assert_eq!(layout.cells.len(), 4);
+    assert_eq!((layout.cells[0].item, layout.cells[1].item), (0, 1));
+}

@@ -9,6 +9,8 @@
 //! copies ever work there: the new one waits for it, and after a declined prompt
 //! there is nothing to take back.
 
+#[cfg(windows)]
+mod as_user;
 #[cfg(test)]
 mod tests;
 #[cfg(windows)]
@@ -24,6 +26,18 @@ pub fn may_be_admin() -> bool {
     return windows::elevated() != Some(false);
     #[cfg(not(windows))]
     false
+}
+
+/// Opens a web page with the rights of the user's desktop instead of the
+/// administrator rights of this process.
+pub fn open_page_as_user(url: &str) -> io::Result<()> {
+    #[cfg(windows)]
+    return as_user::open_page(url);
+    #[cfg(not(windows))]
+    {
+        let _ = url;
+        Err(io::ErrorKind::Unsupported.into())
+    }
 }
 
 use std::io;

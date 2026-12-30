@@ -10,7 +10,7 @@ use gpui_kit::{
 use super::app::Shredder;
 use super::format;
 use super::map;
-use super::model::Part;
+use super::model::{Kind, Part};
 use super::report::Group;
 use super::theme;
 
@@ -61,7 +61,7 @@ impl Shredder {
         if self.selected.len() < 2 {
             return None;
         }
-        let mut shown = self.selection.parts.iter().filter(|part| part.files > 0);
+        let mut shown = self.selection.parts.iter().filter(|part| part.mapped > 0);
         shown.nth(self.hovered_panel?)
     }
     fn map_panel_at(&self, at: Point<Pixels>) -> Option<usize> {
@@ -78,6 +78,9 @@ impl Shredder {
     pub(super) fn hint(&self) -> String {
         if let Some(i) = self.hovered {
             let entry = self.selection.entry(i);
+            if entry.kind == Kind::Clipboard {
+                return entry.name.clone();
+            }
             let size = entry.bytes.map(|b| format!(", {}", format::size(b)));
             return format!(
                 "{}, {}{}",
@@ -104,6 +107,9 @@ impl Shredder {
             };
         }
         self.hovered_part().map_or_else(String::new, |part| {
+            if part.files == 0 {
+                return self.presets[part.preset].name.clone();
+            }
             format!(
                 "{}, {}, {}",
                 self.presets[part.preset].name,
@@ -118,8 +124,8 @@ impl Shredder {
             self.selection
                 .parts
                 .iter()
-                .filter(|part| part.files > 0)
-                .map(|part| (self.preset_name(part.preset), part.files))
+                .filter(|part| part.mapped > 0)
+                .map(|part| (self.preset_name(part.preset), part.mapped))
                 .collect()
         } else {
             Vec::new()

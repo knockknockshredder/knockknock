@@ -14,6 +14,7 @@ use super::app::Shredder;
 use super::button::ghost;
 use super::content::Listings;
 use super::deleting::{done_label, step_label};
+use super::find::FoundByItem;
 use super::format;
 use super::model::{Browser, Kind, Note, Selection};
 use super::progress::ItemState;
@@ -35,6 +36,8 @@ pub enum Row {
     Item(usize),
     /// One entry inside an expanded folder.
     Child(usize, usize),
+    /// Something inside a folder that Find has found.
+    Found(usize, usize),
     /// Why an expanded folder does not show all it holds.
     Unread(usize),
 }
@@ -49,7 +52,12 @@ pub struct Filter {
 }
 
 /// The rows the list shows, in order.
-pub fn rows(selection: &Selection, filter: &Filter, listings: &Listings) -> Vec<Row> {
+pub fn rows(
+    selection: &Selection,
+    filter: &Filter,
+    listings: &Listings,
+    found: &FoundByItem,
+) -> Vec<Row> {
     let headed = filter.tab == Tab::All && filter.query.is_empty() && selection.parts.len() > 1;
     let mut rows = Vec::with_capacity(selection.entries.len() + selection.parts.len());
     for part in &selection.parts {
@@ -64,8 +72,16 @@ pub fn rows(selection: &Selection, filter: &Filter, listings: &Listings) -> Vec<
             if filter.tab == Tab::CheckFirst && !entry.to_check() {
                 continue;
             }
-            if !filter.query.is_empty() && !entry.matches(&filter.query) {
-                continue;
+            if !filter.query.is_empty() {
+                let inside = found.get(&i).map_or(0, |found| found.len());
+                if inside > 0 {
+                    rows.push(Row::Item(i));
+                    rows.extend((0..inside).map(|k| Row::Found(i, k)));
+                    continue;
+                }
+                if !entry.matches(&filter.query) {
+                    continue;
+                }
             }
             rows.push(Row::Item(i));
             if !filter.expanded.contains(&i) {
@@ -235,6 +251,7 @@ impl Shredder {
             Row::Section(preset) => self.render_section(preset, cx).into_any_element(),
             Row::Item(i) => self.render_item(i, cx).into_any_element(),
             Row::Child(i, k) => self.render_child(i, k).into_any_element(),
+            Row::Found(i, k) => self.render_found(i, k).into_any_element(),
             Row::Unread(i) => self.render_unread(i).into_any_element(),
         }
     }
@@ -357,7 +374,8 @@ impl Shredder {
         };
         let bytes = item.size_text();
         let count = item.count_text();
-        let expands = item.expands();
+        // What Find found is listed below instead of the whole content.
+        let expands = item.expands() && !self.found.by_item.contains_key(&i);
 
         row_shell(0.)
             .id(("row", i))
@@ -490,7 +508,11 @@ impl Shredder {
                         .flex()
                         .justify_center()
                         .text_color(theme::MUTED)
-                        .child("Nothing here"),
+                        .child(if self.found.searching() {
+                            "Searching"
+                        } else {
+                            "Nothing here"
+                        }),
                 )
             })
     }

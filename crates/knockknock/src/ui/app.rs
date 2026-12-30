@@ -58,6 +58,8 @@ pub struct Shredder {
     /// arrives late is dropped.
     pub(super) generation: u64,
     pub(super) listings: Listings,
+    /// What Find has found inside folders.
+    pub(super) found: super::find::Found,
     /// Names of the Trash rows that have been on screen.
     pub(super) names: Names,
     /// What the last look found; `None` before the first.
@@ -116,6 +118,7 @@ impl Shredder {
                     if let Some(deletion) = &mut this.deletion {
                         super::report::view::refresh_rows(deletion, &this.filter.query);
                     }
+                    this.find_inside(cx);
                     this.rebuild_rows(cx);
                 }
             }),
@@ -157,6 +160,7 @@ impl Shredder {
             version: 0,
             generation: 0,
             listings: Listings::new(),
+            found: Default::default(),
             names: Names::new(),
             browsers: None,
             modal: None,
@@ -199,7 +203,12 @@ impl Shredder {
     }
 
     pub(super) fn rebuild_rows(&mut self, cx: &mut Context<Self>) {
-        self.rows = rows(&self.selection, &self.filter, &self.listings);
+        self.rows = rows(
+            &self.selection,
+            &self.filter,
+            &self.listings,
+            &self.found.by_item,
+        );
         cx.notify();
     }
 
@@ -243,8 +252,6 @@ impl Shredder {
     fn render_files(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let report_shown = self.shown_deletion().is_some_and(|d| d.report.is_some());
         let empty = self.selection.entries.is_empty() && !report_shown;
-        // The clipboard alone has nothing to draw.
-        let mapped = self.selection.files > 0 || !self.selection.clipboard;
         let stop_line = self
             .shown_deletion()
             .filter(|d| d.running())
@@ -261,11 +268,11 @@ impl Shredder {
                 if empty {
                     this.child(self.render_empty(cx))
                 } else if report_shown {
-                    this.when(mapped, |this| this.child(self.render_map(short, cx)))
+                    this.child(self.render_map(short, cx))
                         .child(self.render_filter_bar(cx))
                         .child(self.render_report_list(cx))
                 } else {
-                    this.when(mapped, |this| this.child(self.render_map(short, cx)))
+                    this.child(self.render_map(short, cx))
                         .child(self.render_filter_bar(cx))
                         .child(self.render_list(cx))
                 }

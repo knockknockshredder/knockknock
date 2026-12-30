@@ -931,3 +931,34 @@ fn the_clipboard_of_two_presets_counts_once() {
         [vec![Share::Counts], vec![Share::SameAs(at(0, 0))]]
     );
 }
+
+#[test]
+fn names_are_found_at_every_level_and_not_behind_a_link() {
+    let temp = temp();
+    let outside = temp.root.join("outside");
+    write(&outside.join("invoice secret.txt"), 100);
+    let root = temp.root.join("root");
+    write(&root.join("Invoice.pdf"), 3);
+    write(&root.join("notes.txt"), 5);
+    write(&root.join("old/invoices/march.pdf"), 7);
+    link_folder(&outside, &root.join("link"));
+    let scan = scan_one(&folder(&root), &places());
+
+    let found = find(&root, folders(&scan), "invoice", &CancellationToken::new()).unwrap();
+
+    let found: Vec<_> = found
+        .iter()
+        .map(|found| (found.name.to_str().unwrap(), &*found.place, found.tally))
+        .collect();
+    assert_eq!(
+        found,
+        [
+            ("Invoice.pdf", Path::new(""), Some(tally(1, 3))),
+            ("invoices", Path::new("old"), Some(tally(1, 7))),
+        ]
+    );
+
+    let cancelled = CancellationToken::new();
+    cancelled.cancel();
+    assert_eq!(find(&root, folders(&scan), "invoice", &cancelled), None);
+}

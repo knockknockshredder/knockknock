@@ -21,6 +21,7 @@ use super::format;
 use super::list::icon_path;
 use super::modal::{name_field, name_input, Modal};
 use super::model::{key, reason_text, trash_name, Entry, Kind, Scans};
+use super::sidebar::LOST_WITHOUT_PIN;
 use super::theme;
 use super::work::POLL;
 use crate::core::computer::Running;
@@ -557,7 +558,7 @@ impl Shredder {
                         .border_color(theme::HAIRLINE)
                         .text_size(px(14.))
                         .text_color(theme::MUTED)
-                        .child("Without a PIN, presets are gone when you close the app"),
+                        .child(LOST_WITHOUT_PIN),
                 )
             })
             .into_any_element()

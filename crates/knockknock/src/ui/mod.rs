@@ -13,6 +13,7 @@ mod edit;
 mod elevate;
 mod empty;
 mod filter_bar;
+mod find;
 mod footer;
 mod format;
 mod gate;
