@@ -151,6 +151,7 @@ pub enum Kind {
     Folder,
     BrowserProfile,
     Trash,
+    Clipboard,
 }
 
 /// What would be deleted. Folders themselves are not counted. Of a browser

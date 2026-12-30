@@ -77,6 +77,7 @@ fn shown(item: &Item) -> String {
             profile_path,
         } => format!("{}: {profile_path}", browser_name(browser_id)),
         Item::RecycleBin => trash_name().to_owned(),
+        Item::Clipboard => "Clipboard".to_owned(),
     }
 }
 
@@ -229,6 +230,11 @@ pub fn summary(facts: Facts) -> Summary {
         lines.push(line(n, text, Details::Text(partial)));
     }
     trash_lines(&review, entries, &mut lines);
+    let clipboard = review.counts().clipboard;
+    if clipboard {
+        let text = "Clipboard, not its history or synced copies";
+        lines.push(line(None, text, Details::None));
+    }
     if review.shadow_copies_possible() {
         let text = "Windows shadow copies may keep older versions";
         lines.push(line(None, text, Details::None));
@@ -257,8 +263,14 @@ pub fn summary(facts: Facts) -> Summary {
     let (title, subtitle, button) = if blocked {
         ("Nothing to delete".to_owned(), sources, None)
     } else {
+        // Of the clipboard alone no size is known.
+        let size = if clipboard && items.len() == 1 {
+            String::new()
+        } else {
+            format!(", {size}")
+        };
         let subtitle = format!(
-            "{sources}, {}, {size}. This can't be undone.",
+            "{sources}, {}{size}. This can't be undone.",
             format::plural(items.len() as u64, "item")
         );
         (

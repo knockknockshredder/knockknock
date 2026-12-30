@@ -207,6 +207,10 @@ Firefox discovery currently supports conventional default profile roots only. Pa
 * A record left without its content counts as an item.
 * Other places can still hold the names or copies of items that were in the bin, such as thumbnail caches, search indexes and recent lists.
 
+## Clipboard
+
+* Only the current clipboard content is emptied. Clipboard history (such as on Windows), copies synced to other devices, and copies held by other programs are not cleared.
+
 ## Hard Links
 
 Multiple directory entries may refer to the same underlying file data.

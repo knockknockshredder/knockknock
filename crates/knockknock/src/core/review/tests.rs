@@ -197,7 +197,7 @@ fn path_of(item: &Item) -> &str {
     match item {
         Item::Path { path, .. } => path,
         Item::BrowserProfile { profile_path, .. } => profile_path,
-        Item::RecycleBin => "",
+        Item::RecycleBin | Item::Clipboard => "",
     }
 }
 

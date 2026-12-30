@@ -553,6 +553,7 @@ impl Runner {
             folders,
             profiles: run.profiles.len(),
             trash: run.bins.iter().map(|bin| bin.items.len()).sum(),
+            clipboard: run.clipboard,
         });
         if let Some(active) = state.active.as_mut() {
             if active.cancel.is_cancelled() {

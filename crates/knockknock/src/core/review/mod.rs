@@ -158,6 +158,7 @@ pub struct Counts {
     pub profiles: usize,
     /// Entries of the bins.
     pub trash: usize,
+    pub clipboard: bool,
 }
 
 #[derive(Debug)]
@@ -264,6 +265,7 @@ impl Review {
                 Item::RecycleBin => {
                     counts.trash = self.0.bins.iter().map(|bin| bin.items.len()).sum();
                 }
+                Item::Clipboard => counts.clipboard = true,
             }
         }
         counts

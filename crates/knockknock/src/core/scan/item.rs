@@ -175,6 +175,8 @@ pub(super) fn scan(
             }
         }
         Item::RecycleBin => scan_trash(places, cancel),
+        // Never read: how much it holds is not ours to say.
+        Item::Clipboard => Some(ItemScan::new(Kind::Clipboard, State::Found)),
     }
 }
 

@@ -1,4 +1,4 @@
-//! What the saved list holds once decrypted: presets, as schema 3.
+//! What the saved list holds once decrypted: presets, as schema 4.
 
 use rand::RngCore;
 use serde::{Deserialize, Serialize};
@@ -10,7 +10,9 @@ use super::VaultError;
 
 /// Raise this with any change to the types below, also for a new field: an
 /// older app would drop the field without a word at its next save.
-const SCHEMA: u64 = 3;
+const SCHEMA: u64 = 4;
+/// Before the clipboard was an item. Nothing else differs.
+const SCHEMA_3: u64 = 3;
 /// Of 0.5.0 to 0.7.1: one list of files and folders.
 const SCHEMA_0_7: u64 = 2;
 /// What the list of 0.7.1 becomes.
@@ -51,6 +53,8 @@ pub enum Item {
     },
     /// The Recycle Bin, or the Trash.
     RecycleBin,
+    /// Emptied by the interface, which alone can reach it.
+    Clipboard,
 }
 
 /// The kinds that 0.7.1 saves, by the same names. The engine's own type has one
@@ -142,7 +146,7 @@ pub(super) fn decode(plaintext: &[u8]) -> Result<Decoded, VaultError> {
                 presets: preset.into_iter().collect(),
             })
         }
-        SCHEMA => Ok(Decoded {
+        SCHEMA_3 | SCHEMA => Ok(Decoded {
             presets: parse::<Current>(plaintext)?.presets,
             upgraded: false,
         }),

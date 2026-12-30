@@ -32,11 +32,16 @@ impl Shredder {
                     deletion.stopping,
                     deletion.progress.percent(),
                 );
-                let sub = format!(
-                    "{} of {}",
-                    format::count(deletion.progress.gone_over()),
-                    format::files(deletion.progress.total())
-                );
+                // The clipboard alone has no files to go over.
+                let sub = if deletion.progress.no_files_but_clipboard() {
+                    String::new()
+                } else {
+                    format!(
+                        "{} of {}",
+                        format::count(deletion.progress.gone_over()),
+                        format::files(deletion.progress.total())
+                    )
+                };
                 (heading, sub, false, true, false)
             } else if let Some(report) = deletion.and_then(|d| d.report.as_ref()) {
                 (
@@ -50,6 +55,8 @@ impl Shredder {
                 let selection = &self.selection;
                 let sub = if selection.entries.is_empty() {
                     String::new()
+                } else if selection.clipboard && selection.files == 0 {
+                    format::plural(selection.entries.len() as u64, "item")
                 } else {
                     format!(
                         "{}, {}, {}{}",

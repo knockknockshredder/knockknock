@@ -8,7 +8,7 @@
 
 > Prepare sensitive local data for deliberate, controlled deletion.
 
-KnockKnock is a cross-platform desktop application for overwriting and deleting user-selected local data. It uses a Rust deletion engine and a native Rust interface. It supports presets for files, folders, browser profiles, and the Recycle Bin or Trash, storage-aware deletion methods, final-state write checks, optional PIN protection, and an encrypted saved copy of presets when a PIN is on.
+KnockKnock is a cross-platform desktop application for overwriting and deleting user-selected local data. It uses a Rust deletion engine and a native Rust interface. It supports presets for files, folders, browser profiles, the clipboard, and the Recycle Bin or Trash, storage-aware deletion methods, final-state write checks, optional PIN protection, and an encrypted saved copy of presets when a PIN is on.
 
 ---
 
@@ -59,11 +59,12 @@ This distinction matters:
 
 ## Features
 
-- **Presets** — keep named presets containing files, folders, browser profiles, and the Recycle Bin or Trash; an item in several presets is deleted once.
+- **Presets** — keep named presets containing files, folders, browser profiles, the Recycle Bin or Trash, and the clipboard; an item in several presets is deleted once.
 - **Files and folders** — add individual files or directory targets to a preset for deletion.
 - **Deletion methods** — Automatic (one logical overwrite pass) and Legacy 3-pass (HDD-only compatibility), selected in Settings.
 - **Write checks** — off, spot, or full final-state read-back after the overwrite, selected in Settings.
 - **Recycle Bin / Trash** — a preset can include the current user's bin on local drives, deleted the same way as selected files. No system "empty bin" call is used. See [LIMITATIONS.md](LIMITATIONS.md#recycle-bin-and-trash).
+- **Clipboard** — a preset can include the clipboard, which is emptied when the deletion starts. Clipboard history, synced copies, and copies held by other programs are not cleared.
 - **Browser cleanup** — detects supported browser profiles, closes the selected browser and its other profiles, then deletes the local browser data.
 - **Per-item results** — each item is processed on its own; one failure does not stop the rest, and failures stay listed with a path and reason.
 - **Review before deletion** — the confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
@@ -175,7 +176,7 @@ chmod +x KnockKnock-Shredder-linux-x64.AppImage
 
 1. **Launch KnockKnock.**
 2. **Create or open a preset.**
-3. **Add items** — files, folders, browser profiles, or the Recycle Bin / Trash. Files and folders can also be dragged into the window.
+3. **Add items** — files, folders, browser profiles, the Recycle Bin / Trash, or the clipboard. Files and folders can also be dragged into the window.
 4. **Review the preset.**
 5. **Choose deletion method and write check in Settings if needed.**
 6. **Confirm the destructive operation.** The confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.

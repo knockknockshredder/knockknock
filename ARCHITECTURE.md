@@ -342,6 +342,10 @@ A review holds only drive and item ids. The run lists the bins again and deletes
 
 Each item runs through the same root execution as a selected file. A link that is itself a bin item is removed, never followed; this target kind cannot come from a preset. An item's record (`$I…`, `info/*.trashinfo`) is deleted in a second run only after its content is gone, so a failed or stopped item keeps its record. Stop does not apply to that second run. Result paths follow the log masking setting; free-space cleanup takes the real paths first. The bin folders and `desktop.ini` stay. `directorysizes` on Linux is deleted when anything was; `.DS_Store` on macOS only once nothing else is left in that folder.
 
+## Clipboard
+
+A preset can hold the clipboard. Its content is never read by the scan or the review. The interface empties it and reads it back once the core has started the run (`RunEvent::Started`), so a later Stop does not restore it. Clipboard history, synced copies, and copies held by other programs are not cleared.
+
 ## Single-File Deletion Pipeline
 
 At a high level, a normal file operation performs:

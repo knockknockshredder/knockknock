@@ -912,3 +912,22 @@ fn a_network_path_is_refused() {
     assert_eq!(added, []);
     assert_eq!(refused[0].reason, FailureReason::Network);
 }
+
+/// Its content is never read, so nothing is said about how much it holds.
+#[test]
+fn a_clipboard_is_found_with_nothing_counted() {
+    let scan = scan_one(&Item::Clipboard, &places());
+
+    assert_eq!(scan.state, State::Found);
+    assert_eq!(scan.tally, tally(0, 0));
+}
+
+#[test]
+fn the_clipboard_of_two_presets_counts_once() {
+    let items = [Item::Clipboard];
+
+    assert_eq!(
+        shares(&[&items, &items]),
+        [vec![Share::Counts], vec![Share::SameAs(at(0, 0))]]
+    );
+}

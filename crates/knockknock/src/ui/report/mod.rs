@@ -13,6 +13,7 @@ use crate::core::vault::{Item, SaveOutcome};
 use super::format;
 use super::gate::submit::MAY_REMAIN;
 use super::model::{reason_text, recoverable_text, trash_name};
+use super::shell::copy;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -71,6 +72,8 @@ pub struct Report {
     /// How many of the lines each group has. The page asks in every frame.
     held: [usize; 4],
     pub stopped: bool,
+    /// Whether the clipboard was emptied; None when the run had none.
+    pub clipboard: Option<bool>,
 }
 
 const FILE_VAULT_ON: &str =
@@ -86,8 +89,9 @@ impl Report {
         self.notes.push(note.into());
     }
 
-    pub fn broke_off() -> Self {
-        Self {
+    /// `clipboard`: whether it was emptied, when the run held it.
+    pub fn broke_off(clipboard: Option<bool>) -> Self {
+        let mut report = Self {
             heading: "Not everything was deleted".to_owned(),
             alarm: true,
             sub: String::new(),
@@ -97,10 +101,25 @@ impl Report {
             counts: [0; 4],
             held: [0; 4],
             stopped: false,
+            clipboard,
+        };
+        match clipboard {
+            Some(true) => report.notes.push(copy::CLIPBOARD_CLEARED.into()),
+            Some(false) => report.add_lines(vec![clipboard_stayed()]),
+            None => {}
         }
+        report
     }
 
-    pub fn new(finished: &Finished) -> Self {
+    fn add_lines(&mut self, lines: Vec<Line>) {
+        for line in lines {
+            self.held[line.group.index()] += 1;
+            self.lines.push(line);
+        }
+        self.lines.sort_by_key(|line| line.group.index());
+    }
+
+    pub fn new(finished: &Finished, clipboard: Option<bool>) -> Self {
         let mut lines = Vec::new();
         let mut counts = [0u64; 4];
         let mut saw_broke = false;
@@ -190,37 +209,73 @@ impl Report {
             lines.extend(own.into_iter().filter(|l| l.group != Group::Overwritten));
         }
 
-        lines.sort_by_key(|line| line.group.index());
-
-        let notes = build_notes(finished);
+        // Nothing but the clipboard ran: there is no file to speak of.
+        let only_clipboard =
+            clipboard.is_some() && items.is_empty() && unknown.is_empty() && !saw_broke;
+        let mut notes = build_notes(finished);
         let stopped = finished.stopped;
         let mut held = [0; 4];
         for line in &lines {
             held[line.group.index()] += 1;
         }
         let has_not_started = held[Group::NotStarted.index()] > 0;
-        let (heading, alarm) = heading(
-            stopped,
-            &counts,
-            held[Group::NotDeleted.index()] as u64,
-            has_not_started,
-            saw_broke,
-            lines.is_empty(),
-        );
-        let sub = build_sub(&counts, stopped, items);
-        let log_line = build_log_line(&counts, &held, stopped);
+        let not_deleted = held[Group::NotDeleted.index()] as u64;
+        let (heading, alarm) = match clipboard {
+            Some(true) if only_clipboard && !stopped => (copy::CLIPBOARD_CLEARED.to_owned(), false),
+            // Not a file, so never counted as one.
+            Some(false)
+                if !stopped
+                    && !saw_broke
+                    && !has_not_started
+                    && counts[Group::NotDeleted.index()] == 0
+                    && not_deleted == 0 =>
+            {
+                ("1 item is still here".to_owned(), true)
+            }
+            _ => heading(
+                stopped,
+                &counts,
+                not_deleted + u64::from(clipboard == Some(false)),
+                has_not_started,
+                saw_broke,
+                lines.is_empty() && clipboard.is_none(),
+            ),
+        };
+        let sub = if only_clipboard {
+            String::new()
+        } else {
+            build_sub(&counts, stopped, items)
+        };
+        let log_line = build_log_line(&counts, &held, stopped, clipboard, only_clipboard);
+        // A heading that already says it needs no note.
+        if clipboard == Some(true) && heading != copy::CLIPBOARD_CLEARED {
+            notes.push(copy::CLIPBOARD_CLEARED.into());
+        }
 
-        Self {
+        let mut report = Self {
             heading,
             alarm,
             sub,
             log_line,
             notes,
-            lines,
+            lines: Vec::new(),
             counts,
-            held,
+            held: [0; 4],
             stopped,
+            clipboard,
+        };
+        if clipboard == Some(false) {
+            lines.push(clipboard_stayed());
         }
+        report.add_lines(lines);
+        report
+    }
+
+    /// Items that stayed, without the clipboard: it is no file.
+    pub fn files_stayed(&self) -> u64 {
+        let held = self.held[Group::NotDeleted.index()] as u64;
+        let held = held - u64::from(self.clipboard == Some(false));
+        held.max(self.files(Group::NotDeleted))
     }
 
     pub fn files(&self, group: Group) -> u64 {
@@ -360,13 +415,32 @@ fn build_sub(counts: &[u64; 4], stopped: bool, items: &[RootResultDto]) -> Strin
     out
 }
 
-fn build_log_line(counts: &[u64; 4], held: &[usize; 4], stopped: bool) -> String {
+fn clipboard_stayed() -> Line {
+    Line {
+        group: Group::NotDeleted,
+        icon: "icons/clipboard.svg",
+        name: "Clipboard".into(),
+        folder: "".into(),
+        note: "Couldn't be cleared".into(),
+        search: "clipboard".to_owned(),
+    }
+}
+
+fn build_log_line(
+    counts: &[u64; 4],
+    held: &[usize; 4],
+    stopped: bool,
+    clipboard: Option<bool>,
+    only_clipboard: bool,
+) -> String {
     let overwritten = counts[Group::Overwritten.index()];
     let recoverable = counts[Group::MayBeRecoverable.index()];
     let not_deleted = counts[Group::NotDeleted.index()];
     let not_started = counts[Group::NotStarted.index()];
     let mut parts = Vec::new();
-    parts.push(format!("{} overwritten", format::files(overwritten)));
+    if !only_clipboard {
+        parts.push(format!("{} overwritten", format::files(overwritten)));
+    }
     if recoverable > 0 {
         parts.push(format!("{} may be recoverable", format::count(recoverable)));
     }
@@ -379,6 +453,10 @@ fn build_log_line(counts: &[u64; 4], held: &[usize; 4], stopped: bool) -> String
     }
     if not_started > 0 {
         parts.push(format!("{} not started", format::count(not_started)));
+    }
+    if let Some(cleared) = clipboard {
+        let what = if cleared { "cleared" } else { "not cleared" };
+        parts.push(format!("clipboard {what}"));
     }
     let prefix = if stopped { "Stopped" } else { "Finished" };
     format!("{prefix}: {}", parts.join(", "))
@@ -574,6 +652,7 @@ fn build_notes(finished: &Finished) -> Vec<SharedString> {
             Item::Path { path, .. } => path,
             Item::BrowserProfile { profile_path, .. } => profile_path,
             Item::RecycleBin => trash_name(),
+            Item::Clipboard => "Clipboard",
         };
         let why = match left.reason {
             LeftOutReason::Removed => "no longer in the presets",

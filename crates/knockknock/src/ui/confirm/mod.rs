@@ -125,7 +125,7 @@ fn item_path(item: &Item) -> Option<PathBuf> {
     match item {
         Item::Path { path, .. } => Some(path.into()),
         Item::BrowserProfile { profile_path, .. } => Some(profile_path.into()),
-        Item::RecycleBin => None,
+        Item::RecycleBin | Item::Clipboard => None,
     }
 }
 

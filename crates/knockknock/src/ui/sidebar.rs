@@ -71,7 +71,13 @@ impl Shredder {
         let checked = self.selected.contains(&p);
         let open = !short && self.unfolded.contains(&p);
         let name = self.preset_name(p);
-        let files = self.presets[p].files;
+        let preset = &self.presets[p];
+        // The clipboard holds no files to count.
+        let amount = if preset.files == 0 && preset.items.contains(&Item::Clipboard) {
+            format::plural(preset.items.len() as u64, "item")
+        } else {
+            format::files(preset.files)
+        };
         let view = cx.entity();
         div()
             .flex_none()
@@ -127,7 +133,7 @@ impl Shredder {
                                             .gap(px(6.))
                                             .text_size(px(13.))
                                             .text_color(theme::MUTED)
-                                            .child(format::files(files))
+                                            .child(amount)
                                             .when(self.counting_preset(p), |this| {
                                                 this.child(counting_spinner())
                                             }),

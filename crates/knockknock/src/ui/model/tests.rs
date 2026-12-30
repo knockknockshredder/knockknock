@@ -232,3 +232,16 @@ fn the_checked_presets_stay_checked_by_identity() {
     assert_eq!(keep_selected(&[], false, &presets), [0]);
     assert!(keep_selected(&[], true, &presets).is_empty());
 }
+
+#[test]
+fn a_clipboard_row_says_no_amount_and_does_not_expand() {
+    let several = std::collections::HashSet::new();
+    let mut entry = Entry::new(0, 0, &Item::Clipboard, &several, None);
+
+    entry.counted(&found(ScanKind::Clipboard, 0, 0), true);
+
+    assert_eq!(entry.name, "Clipboard");
+    assert_eq!((entry.place.as_str(), entry.files), ("", 0));
+    assert_eq!((entry.count_text(), entry.size_text()), Default::default());
+    assert!(!entry.expands() && !entry.to_check());
+}

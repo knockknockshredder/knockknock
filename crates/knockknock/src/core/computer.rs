@@ -95,6 +95,12 @@ impl Computer {
         })
     }
 
+    /// Whether a folder stands in for this computer.
+    #[cfg(all(feature = "driver", not(test)))]
+    pub fn is_stand_in(&self) -> bool {
+        self.stand_ins.is_some()
+    }
+
     /// Makes a run of this stand-in computer wait before its first file.
     #[cfg(test)]
     pub fn hold_runs(&self) -> std::sync::MutexGuard<'_, ()> {

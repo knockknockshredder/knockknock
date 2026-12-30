@@ -129,7 +129,7 @@ impl Shredder {
                     }
                 })
             }
-            Item::RecycleBin => return,
+            Item::RecycleBin | Item::Clipboard => return,
         };
         cx.spawn(async move |this, cx| {
             let content = reading.await;

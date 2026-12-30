@@ -34,6 +34,7 @@ enum Key {
     /// folder.
     Profile(Vec<OsString>),
     Trash,
+    Clipboard,
 }
 
 fn key(item: &Item) -> Key {
@@ -43,6 +44,7 @@ fn key(item: &Item) -> Key {
             Key::Profile(folded_path_key(Path::new(profile_path)))
         }
         Item::RecycleBin => Key::Trash,
+        Item::Clipboard => Key::Clipboard,
     }
 }
 
@@ -50,7 +52,7 @@ fn path(item: &Item) -> &Path {
     match item {
         Item::Path { path, .. } => Path::new(path),
         Item::BrowserProfile { profile_path, .. } => Path::new(profile_path),
-        Item::RecycleBin => Path::new(""),
+        Item::RecycleBin | Item::Clipboard => Path::new(""),
     }
 }
 
@@ -141,7 +143,7 @@ pub fn overlap(presets: &[&[Item]], usable: impl Fn(Place) -> bool) -> Vec<Vec<S
                 let above: PathBuf = path(item).components().take(length).collect();
                 find(named, &above)
             }),
-            Key::Trash => None,
+            Key::Trash | Key::Clipboard => None,
         };
         let share = match (
             outer,

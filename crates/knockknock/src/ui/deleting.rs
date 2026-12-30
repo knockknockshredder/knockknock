@@ -15,6 +15,7 @@ use super::modal::Modal;
 use super::pin_entry::{PinEntry, Submitted};
 use super::progress::{Counts as FileCounts, DoneState, RunProgress};
 use super::report::Report;
+use super::shell::tray::empty_clipboard;
 use super::stop_dialog::StopDialog;
 use super::theme;
 use super::work::POLL;
@@ -34,6 +35,8 @@ pub struct Deletion {
     /// The core has not yet said whether this Stop needs the PIN.
     stop_asked: bool,
     pub(super) stop_note: Option<SharedString>,
+    /// Whether the clipboard of this run was emptied; None when it has none.
+    pub(super) clipboard: Option<bool>,
     /// The end report. None while the run goes on.
     pub report: Option<Report>,
     /// What was not deleted, for a new review.
@@ -64,6 +67,7 @@ impl Deletion {
             stopping: false,
             stop_asked: false,
             stop_note: None,
+            clipboard: None,
             report: None,
             retry: None,
             admin: Offer::default(),
@@ -101,6 +105,7 @@ pub fn step_label(step: Step) -> &'static str {
 pub fn done_label(state: DoneState, counts: FileCounts) -> String {
     match state {
         DoneState::Unknown => "Unknown".into(),
+        DoneState::Cleared => "Cleared".into(),
         DoneState::Overwritten => headline(
             RootStatus::Overwritten,
             counts.overwritten,
@@ -215,15 +220,19 @@ impl Shredder {
         };
         for event in events.try_iter() {
             let mut started = false;
+            let mut clear = false;
             {
                 let Some(deletion) = &mut self.deletion else {
                     return false;
                 };
                 deletion.progress.apply(&event);
                 match &event {
-                    RunEvent::Started { .. } => {
+                    RunEvent::Started { clipboard, .. } => {
                         deletion.started = true;
                         started = true;
+                        // The core has taken the start, so a later Stop does
+                        // not bring the content back.
+                        clear = *clipboard;
                     }
                     RunEvent::Stopping => deletion.stopping = true,
                     RunEvent::Finished(_)
@@ -236,6 +245,9 @@ impl Shredder {
                 }
             }
             self.log.apply(&event);
+            if clear {
+                self.clear_clipboard_of_run(cx);
+            }
             if started {
                 // The dialog has done its part.
                 self.close_modal(window, cx);
@@ -265,11 +277,33 @@ impl Shredder {
                     if matches!(self.modal, Some(Modal::Stop(_) | Modal::Confirm(_))) {
                         self.close_modal(window, cx);
                     }
-                    self.show_report(Report::broke_off(), window, cx);
+                    let clipboard = self.deletion.as_ref().and_then(|d| d.clipboard);
+                    self.show_report(Report::broke_off(clipboard), window, cx);
                 }
                 false
             }
         }
+    }
+
+    fn clear_clipboard_of_run(&mut self, cx: &mut Context<Self>) {
+        let cleared = self.empty_clipboard_of_run(cx);
+        if let Some(deletion) = &mut self.deletion {
+            deletion.clipboard = Some(cleared);
+            deletion.progress.clipboard_done(cleared);
+        }
+    }
+
+    fn empty_clipboard_of_run(&self, cx: &mut Context<Self>) -> bool {
+        // A demo must not empty the user's clipboard; its stand-in is done.
+        #[cfg(all(feature = "driver", not(test)))]
+        if self
+            .session
+            .as_ref()
+            .is_some_and(|session| session.computer.is_stand_in())
+        {
+            return true;
+        }
+        empty_clipboard(cx)
     }
 
     pub(super) fn finish_deletion(
@@ -278,7 +312,9 @@ impl Shredder {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        let clipboard = self.deletion.as_ref().and_then(|d| d.clipboard);
         let clean = !finished.stopped
+            && clipboard != Some(false)
             && matches!(finished.end, End::Reported { .. })
             && finished.totals.is_some_and(|t| {
                 t.files.not_deleted == 0
@@ -292,7 +328,7 @@ impl Shredder {
             ListUpdate::Saved(_) => self.save_failed = false,
             ListUpdate::Unchanged | ListUpdate::Broke => {}
         }
-        self.show_report(Report::new(&finished), window, cx);
+        self.show_report(Report::new(&finished, clipboard), window, cx);
         if let Some(deletion) = &mut self.deletion {
             deletion.retry = retry;
         }
@@ -307,7 +343,7 @@ impl Shredder {
         if auto_clear && clean {
             self.log.clear();
         }
-        super::shell::notify::notify_end_if_background(&finished, window, cx);
+        super::shell::notify::notify_end_if_background(&finished, clipboard, window, cx);
         self.ask_about_file_vault(&finished.end, cx);
         self.ask_about_admin(finished.end, cx);
         cx.notify();

@@ -42,6 +42,8 @@ pub enum DoneState {
     MayBeRecoverable,
     NotDeleted,
     NotStarted,
+    /// Of the clipboard: emptied, which is nothing overwritten.
+    Cleared,
     /// The run broke off before this item reported.
     Unknown,
 }
@@ -178,15 +180,19 @@ impl RunProgress {
     /// For a new try: an item outside it keeps the end it had and does not
     /// count. Matched by path, as the presets may have changed since.
     pub fn again(items: impl IntoIterator<Item = ProgressItem>, again: &Again, old: &Self) -> Self {
+        // The clipboard and the Trash both have no path.
         let ended: HashMap<_, _> = old
             .items
             .iter()
             .filter(|slot| !slot.covered)
-            .map(|slot| (&slot.path, slot))
+            .map(|slot| ((slot.kind == Kind::Clipboard, &slot.path), slot))
             .collect();
         let slot = |mut item: ProgressItem| {
-            let ended = ended.get(&item.path);
-            if let Some(&files) = again.get(&item.path) {
+            let clipboard = item.kind == Kind::Clipboard;
+            let path = item.path.clone();
+            let ended = ended.get(&(clipboard, &path));
+            // Never part of a new try.
+            if let Some(&files) = again.get(&item.path).filter(|_| !clipboard) {
                 item.files = files;
                 let mut slot = ItemSlot::new(item);
                 if let Some(ended) = ended {
@@ -218,6 +224,8 @@ impl RunProgress {
                 total_files += item.total_files;
             }
             match &item.path {
+                // It has no path either, and is not the Trash.
+                None if item.kind == Kind::Clipboard => {}
                 Some(path) => {
                     if !item.covered && !item.excluded {
                         exact.insert(path.clone(), index);
@@ -280,6 +288,26 @@ impl RunProgress {
                 self.finish(finished);
             }
         }
+    }
+
+    /// What became of the clipboard, which the interface empties itself.
+    pub fn clipboard_done(&mut self, cleared: bool) {
+        for item in &mut self.items {
+            if item.kind == Kind::Clipboard {
+                item.state = ItemState::Done(if cleared {
+                    DoneState::Cleared
+                } else {
+                    DoneState::NotDeleted
+                });
+                item.has_result = true;
+            }
+        }
+    }
+
+    /// Whether the run holds the clipboard and no file to count.
+    pub fn no_files_but_clipboard(&self) -> bool {
+        let clipboard = |item: &ItemSlot| item.kind == Kind::Clipboard && !item.excluded;
+        self.total_files == 0 && self.items.iter().any(clipboard)
     }
 
     pub fn phase(&self) -> Phase {

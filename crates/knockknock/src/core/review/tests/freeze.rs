@@ -25,7 +25,8 @@ fn each_thing_is_in_the_review_once_with_where_it_is_listed() {
             files: 1,
             folders: 1,
             profiles: 1,
-            trash: 0
+            trash: 0,
+            clipboard: false
         }
     );
     assert_eq!(review.blocker(), None);

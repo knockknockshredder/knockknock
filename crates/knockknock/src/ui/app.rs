@@ -243,6 +243,8 @@ impl Shredder {
     fn render_files(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let report_shown = self.shown_deletion().is_some_and(|d| d.report.is_some());
         let empty = self.selection.entries.is_empty() && !report_shown;
+        // The clipboard alone has nothing to draw.
+        let mapped = self.selection.files > 0 || !self.selection.clipboard;
         let stop_line = self
             .shown_deletion()
             .filter(|d| d.running())
@@ -259,11 +261,11 @@ impl Shredder {
                 if empty {
                     this.child(self.render_empty(cx))
                 } else if report_shown {
-                    this.child(self.render_map(short, cx))
+                    this.when(mapped, |this| this.child(self.render_map(short, cx)))
                         .child(self.render_filter_bar(cx))
                         .child(self.render_report_list(cx))
                 } else {
-                    this.child(self.render_map(short, cx))
+                    this.when(mapped, |this| this.child(self.render_map(short, cx)))
                         .child(self.render_filter_bar(cx))
                         .child(self.render_list(cx))
                 }

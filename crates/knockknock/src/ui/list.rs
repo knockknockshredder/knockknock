@@ -110,6 +110,7 @@ pub fn icon_path(kind: Kind) -> &'static str {
         Kind::Profile(Browser::Brave) => "browsers/brave.svg",
         Kind::Profile(Browser::Other) => "icons/folder.svg",
         Kind::Bin => "icons/trash.svg",
+        Kind::Clipboard => "icons/clipboard.svg",
         Kind::Folder => "icons/folder.svg",
         Kind::File => "icons/file.svg",
     }
@@ -172,7 +173,9 @@ impl Shredder {
             ItemState::Done(done) => Status::Done {
                 text: done_label(done, view.counts).into(),
                 outcome: match done {
-                    super::progress::DoneState::Overwritten => DoneOutcome::Overwritten,
+                    // Gone, like an overwritten item.
+                    super::progress::DoneState::Overwritten
+                    | super::progress::DoneState::Cleared => DoneOutcome::Overwritten,
                     super::progress::DoneState::MayBeRecoverable => DoneOutcome::MayBeRecoverable,
                     super::progress::DoneState::NotDeleted => DoneOutcome::NotDeleted,
                     super::progress::DoneState::NotStarted => DoneOutcome::NotStarted,

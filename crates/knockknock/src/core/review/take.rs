@@ -70,6 +70,9 @@ pub(in crate::core) struct Run {
     /// The reviewed entries not known to be deleted: all of them until the
     /// deletion reports.
     pub trash_unfinished: Vec<BinSelection>,
+    /// The interface empties it once it hears that the run has started. It has
+    /// no result here, so it is never retried and stays in its presets.
+    pub clipboard: bool,
     pub policy: DeletionPolicy,
     pub free_space_offered: bool,
     pub protection: Protection,
@@ -175,6 +178,7 @@ impl Reviews {
             trash_target: None,
             trash_holders: Vec::new(),
             trash_unfinished: Vec::new(),
+            clipboard: false,
             policy: frozen.policy,
             free_space_offered: frozen.free_space,
             protection: protection_from(
@@ -226,11 +230,15 @@ impl Reviews {
                     run.trash_holders = entry.holders.clone();
                     run.trash_unfinished = run.bins.clone();
                 }
+                Item::Clipboard => {
+                    run.clipboard = true;
+                    continue;
+                }
             }
             let listed = entry.holders.iter().chain(&entry.covered).cloned();
             run.listed.push((target_id, listed.collect()));
         }
-        if run.listed.is_empty() {
+        if run.listed.is_empty() && !run.clipboard {
             return Err(TakeError::NothingLeft);
         }
         Ok(run)

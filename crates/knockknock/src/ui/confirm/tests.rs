@@ -21,6 +21,8 @@ use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
 use crate::core::DataDir;
 
+mod clipboard;
+
 const PIN: &str = "135790";
 
 /// A preset "Sources" of two files beside a file that is in no preset.
@@ -318,7 +320,9 @@ async fn a_running_deletion_shows_progress_then_the_plain_result(cx: &mut TestAp
                     crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
                         Some(std::path::PathBuf::from(profile_path))
                     }
-                    crate::core::vault::Item::RecycleBin => None,
+                    crate::core::vault::Item::RecycleBin | crate::core::vault::Item::Clipboard => {
+                        None
+                    }
                 },
                 kind: entry.kind,
                 files: entry.files,
@@ -330,6 +334,7 @@ async fn a_running_deletion_shows_progress_then_the_plain_result(cx: &mut TestAp
             folders: 0,
             profiles: 0,
             trash: 0,
+            clipboard: false,
         });
         let mut deletion = super::super::deleting::Deletion::new(runner, progress);
         deletion.started = true;
@@ -351,7 +356,10 @@ async fn a_running_deletion_shows_progress_then_the_plain_result(cx: &mut TestAp
     // Finish the run by hand: the plain result page appears.
     app.update(cx, |view, _, cx| {
         let deletion = view.deletion.as_mut().unwrap();
-        deletion.report = Some(Report::new(&reported(vec![item_result(), item_result()])));
+        deletion.report = Some(Report::new(
+            &reported(vec![item_result(), item_result()]),
+            None,
+        ));
         cx.notify();
     });
     assert!(on_screen(&app, cx, "run-heading"));
@@ -749,6 +757,7 @@ async fn real_run_rows_show_status_per_item(cx: &mut TestAppContext) {
             folders: 0,
             profiles: 0,
             trash: 0,
+            clipboard: false,
         });
         let mut deletion = super::super::deleting::Deletion::new(runner, progress);
         deletion.started = true;
@@ -869,6 +878,7 @@ async fn stopped_folder_row_shows_counts(cx: &mut TestAppContext) {
             folders: 1,
             profiles: 0,
             trash: 0,
+            clipboard: false,
         });
         // 1 overwritten, 4 not started => stopped mid folder.
         progress.apply(&RunEvent::File {
@@ -938,7 +948,9 @@ async fn no_remove_button_during_run_and_back_after_report_closed(cx: &mut TestA
                     crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
                         Some(std::path::PathBuf::from(profile_path))
                     }
-                    crate::core::vault::Item::RecycleBin => None,
+                    crate::core::vault::Item::RecycleBin | crate::core::vault::Item::Clipboard => {
+                        None
+                    }
                 },
                 kind: entry.kind,
                 files: entry.files,
@@ -950,6 +962,7 @@ async fn no_remove_button_during_run_and_back_after_report_closed(cx: &mut TestA
             folders: 0,
             profiles: 0,
             trash: 0,
+            clipboard: false,
         });
         let mut deletion = super::super::deleting::Deletion::new(runner, progress);
         deletion.started = true;
@@ -966,7 +979,7 @@ async fn no_remove_button_during_run_and_back_after_report_closed(cx: &mut TestA
     // Finish -> report shown (no list). Close report -> remove button returns.
     app.update(cx, |view, _, cx| {
         let d = view.deletion.as_mut().unwrap();
-        d.report = Some(Report::new(&reported(vec![item_result()])));
+        d.report = Some(Report::new(&reported(vec![item_result()]), None));
         cx.notify();
     });
     app.click(cx, "close-report");
@@ -1023,6 +1036,7 @@ async fn following_stops_after_scroll(cx: &mut TestAppContext) {
             folders: 0,
             profiles: 0,
             trash: 0,
+            clipboard: false,
         });
         let mut deletion = super::super::deleting::Deletion::new(runner, progress);
         deletion.started = true;

@@ -294,3 +294,52 @@ fn an_item_that_changed_its_kind_since_the_review_is_refused_not_deleted() {
     assert_eq!(fs::read(path_of(&inside)).unwrap(), b"content");
     assert_eq!(fs::read(path_of(&kept)).unwrap(), b"content");
 }
+
+#[test]
+fn the_clipboard_of_two_presets_is_reviewed_once_and_needs_nothing_else() {
+    let fixture = Fixture::new();
+    let first = fixture.preset("first", &[Item::Clipboard]);
+    let second = fixture.preset("second", &[Item::Clipboard]);
+
+    let review = fixture.review(&[&first, &second]);
+
+    assert!(review.counts().clipboard);
+    assert_eq!(review.items().len(), 1);
+    assert_eq!(review.blocker(), None);
+    // Nothing about drives, overwriting or older copies applies to it.
+    assert!(!review.free_space_cleanup_offered());
+    assert!(!review.restart_to_finish());
+    assert!(!review.shadow_copies_possible());
+    assert!(!review.legacy_replaced());
+    let run = fixture.take(&review, &[&first, &second]).unwrap();
+    assert!(run.clipboard);
+    assert!(run.roots.roots.is_empty() && run.profiles.is_empty() && run.bins.is_empty());
+}
+
+#[test]
+fn a_clipboard_taken_out_after_the_review_is_left_alone() {
+    let fixture = Fixture::new();
+    let file = fixture.file("a.txt");
+    let id = fixture.preset("one", &[file.clone(), Item::Clipboard]);
+    let review = fixture.review(&[&id]);
+
+    fixture.remove(&id, &[Item::Clipboard]);
+
+    let run = fixture.take(&review, &[&id]).unwrap();
+    assert!(!run.clipboard);
+    assert_eq!(left(&run), [(&Item::Clipboard, LeftOutReason::Removed)]);
+}
+
+#[test]
+fn nothing_is_left_when_the_only_clipboard_was_taken_out() {
+    let fixture = Fixture::new();
+    let id = fixture.preset("one", &[Item::Clipboard]);
+    let review = fixture.review(&[&id]);
+
+    fixture.remove(&id, &[Item::Clipboard]);
+
+    assert_eq!(
+        fixture.take(&review, &[&id]).unwrap_err(),
+        TakeError::NothingLeft
+    );
+}

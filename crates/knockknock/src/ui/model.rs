@@ -31,6 +31,7 @@ pub enum Browser {
 pub enum Kind {
     Profile(Browser),
     Bin,
+    Clipboard,
     Folder,
     File,
 }
@@ -159,6 +160,7 @@ pub enum Key {
     Path(String, u8),
     Profile(String, String),
     Trash,
+    Clipboard,
 }
 
 pub fn key(item: &Item) -> Key {
@@ -169,6 +171,7 @@ pub fn key(item: &Item) -> Key {
             profile_path,
         } => Key::Profile(browser_id.clone(), profile_path.clone()),
         Item::RecycleBin => Key::Trash,
+        Item::Clipboard => Key::Clipboard,
     }
 }
 
@@ -344,6 +347,7 @@ impl Entry {
                 (Kind::Profile(mark), name, "Browser profile".to_owned())
             }
             Item::RecycleBin => (Kind::Bin, trash_name().to_owned(), String::new()),
+            Item::Clipboard => (Kind::Clipboard, "Clipboard".to_owned(), String::new()),
         };
         let haystack = format!("{name} {place}").to_lowercase();
         Self {
@@ -373,6 +377,8 @@ impl Entry {
         }
         self.files = result.tally.files;
         self.bytes = match result.state {
+            // What it holds is never measured.
+            State::Found | State::Partial if self.kind == Kind::Clipboard => None,
             State::Found | State::Partial => Some(result.tally.bytes),
             State::Missing | State::Refused(_) => None,
         };
@@ -404,7 +410,7 @@ impl Entry {
             Kind::Folder => self.folders.is_some(),
             Kind::Profile(_) => self.bytes.is_some(),
             Kind::Bin => self.bins.is_some(),
-            Kind::File => false,
+            Kind::File | Kind::Clipboard => false,
         }
     }
 
@@ -420,7 +426,7 @@ impl Entry {
     pub fn count_text(&self) -> String {
         match self.kind {
             _ if self.inside.is_some() => String::new(),
-            Kind::File => String::new(),
+            Kind::File | Kind::Clipboard => String::new(),
             _ if self.bytes.is_none() => String::new(),
             // An entry of the Trash may be a folder.
             Kind::Bin => format::plural(self.files, "item"),
@@ -436,7 +442,7 @@ impl Entry {
     #[allow(dead_code)]
     pub fn path(&self) -> String {
         match self.kind {
-            Kind::Profile(_) | Kind::Bin => self.name.clone(),
+            Kind::Profile(_) | Kind::Bin | Kind::Clipboard => self.name.clone(),
             Kind::Folder | Kind::File => Path::new(&self.place)
                 .join(&self.name)
                 .to_string_lossy()
@@ -464,6 +470,7 @@ pub struct Selection {
     pub files: u64,
     pub bytes: u64,
     pub noted: u64,
+    pub clipboard: bool,
     at: HashMap<Key, Vec<usize>>,
     /// The keys of items that stand for others.
     holders: HashSet<Key>,
@@ -558,6 +565,10 @@ impl Selection {
         self.squares.clear();
         self.before.clear();
         (self.files, self.bytes, self.noted) = (0, 0, 0);
+        self.clipboard = self
+            .entries
+            .iter()
+            .any(|entry| entry.kind == Kind::Clipboard);
         for part in &mut self.parts {
             (part.files, part.bytes) = (0, 0);
             for entry in &self.entries[part.items.clone()] {

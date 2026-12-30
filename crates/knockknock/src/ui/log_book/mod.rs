@@ -243,11 +243,14 @@ impl LogBook {
                 folders,
                 profiles,
                 trash,
+                clipboard,
             } => {
                 self.working = None;
                 self.pending_removal.clear();
                 self.stopped = false;
-                self.push_text(started_text(*files, *folders, *profiles, *trash));
+                self.push_text(started_text(
+                    *files, *folders, *profiles, *trash, *clipboard,
+                ));
             }
             RunEvent::Step { path, step } => {
                 if let Some(&index) = self.open.get(path.as_ref()) {
@@ -471,7 +474,13 @@ impl LogBook {
     }
 }
 
-fn started_text(files: usize, folders: usize, profiles: usize, trash: usize) -> String {
+fn started_text(
+    files: usize,
+    folders: usize,
+    profiles: usize,
+    trash: usize,
+    clipboard: bool,
+) -> String {
     let mut parts = Vec::new();
     if files > 0 {
         parts.push(format::plural(files as u64, "file"));
@@ -484,6 +493,9 @@ fn started_text(files: usize, folders: usize, profiles: usize, trash: usize) -> 
     }
     if trash > 0 {
         parts.push(format!("{} bin entries", format::count(trash as u64)));
+    }
+    if clipboard {
+        parts.push("clipboard".to_owned());
     }
     if parts.is_empty() {
         "Started".to_owned()

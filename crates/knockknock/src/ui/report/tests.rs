@@ -76,7 +76,7 @@ fn all_overwritten() {
     a.files_overwritten = 1;
     let mut b = folder_result();
     b.files_overwritten = 49;
-    let report = Report::new(&reported(vec![a, b]));
+    let report = Report::new(&reported(vec![a, b]), None);
     assert_eq!(report.heading, "Deleted");
     assert!(!report.alarm);
     assert_eq!(
@@ -107,7 +107,7 @@ fn one_locked_file_in_a_folder() {
         content_overwritten: false,
         detail: String::new(),
     });
-    let report = Report::new(&reported(vec![r]));
+    let report = Report::new(&reported(vec![r]), None);
     assert_eq!(report.heading, "1 file is still here");
     assert!(report.alarm);
     let not_deleted: Vec<_> = report
@@ -133,7 +133,7 @@ fn folder_could_not_be_removed_but_no_file_failed() {
     r.files_overwritten = 10;
     r.files_failed = 0;
     r.failures.clear();
-    let report = Report::new(&reported(vec![r]));
+    let report = Report::new(&reported(vec![r]), None);
     assert_eq!(report.heading, "Not everything was deleted");
     assert!(report.alarm);
     let not_deleted: Vec<_> = report
@@ -155,7 +155,7 @@ fn stopped_in_the_middle_of_a_folder() {
     r.files_not_started = 71;
     let mut f = reported(vec![r]);
     f.stopped = true;
-    let report = Report::new(&f);
+    let report = Report::new(&f, None);
     assert_eq!(report.heading, "Stopped");
     assert!(report.alarm);
     assert_eq!(report.first_tab(), Some(Group::NotStarted));
@@ -184,7 +184,7 @@ fn only_may_be_recoverable() {
         reason: RecoverableReason::FilesystemUnknown,
         count: 1,
     });
-    let report = Report::new(&reported(vec![r]));
+    let report = Report::new(&reported(vec![r]), None);
     assert_eq!(report.heading, "Deleted");
     assert!(!report.alarm);
     let rec: Vec<_> = report
@@ -213,7 +213,7 @@ fn broke_with_unknown_items() {
         items: vec![],
         unknown,
     });
-    let report = Report::new(&f);
+    let report = Report::new(&f, None);
     assert_eq!(report.heading, "Not everything was deleted");
     assert!(report.alarm);
     let not_deleted: Vec<_> = report
@@ -239,7 +239,7 @@ fn whole_trash(status: RootStatus) -> RootResultDto {
 
 #[test]
 fn an_emptied_trash_is_reported_as_overwritten() {
-    let report = Report::new(&reported(vec![whole_trash(RootStatus::Overwritten)]));
+    let report = Report::new(&reported(vec![whole_trash(RootStatus::Overwritten)]), None);
 
     assert_eq!(report.heading, "Deleted");
     assert_eq!(report.files(Group::Overwritten), 10);
@@ -272,7 +272,7 @@ fn what_stays_in_the_trash_is_listed_by_its_old_name_and_counted_once() {
             left,
             result: kept.clone(),
         }];
-        let report = Report::new(&finished);
+        let report = Report::new(&finished, None);
 
         assert_eq!(report.heading, "1 file is still here");
         assert_eq!(report.files(Group::Overwritten), 9);
@@ -306,7 +306,7 @@ fn a_trash_that_could_not_be_listed_is_not_deleted() {
         content_overwritten: false,
         detail: String::new(),
     }];
-    let report = Report::new(&reported(vec![whole]));
+    let report = Report::new(&reported(vec![whole]), None);
 
     assert_eq!(report.heading, "Not everything was deleted");
     assert_eq!(report.lines.len(), 1);
@@ -319,7 +319,7 @@ fn a_folder_not_looked_into_does_not_say_zero_files() {
     folder.status = RootStatus::NotStarted;
     folder.files_overwritten = 0;
     folder.directories_removed = 0;
-    let report = Report::new(&reported(vec![folder]));
+    let report = Report::new(&reported(vec![folder]), None);
 
     assert_eq!(report.lines[0].note.as_ref(), "Not started");
 }
@@ -331,7 +331,7 @@ fn empty_folder() {
     r.status = RootStatus::Overwritten;
     r.root_removed = true;
     r.directories_removed = 1;
-    let report = Report::new(&reported(vec![r]));
+    let report = Report::new(&reported(vec![r]), None);
     let over: Vec<_> = report
         .lines
         .iter()
@@ -353,7 +353,7 @@ fn singular_and_plural() {
         content_overwritten: true,
         detail: String::new(),
     });
-    let report = Report::new(&reported(vec![one]));
+    let report = Report::new(&reported(vec![one]), None);
     assert_eq!(report.heading, "1 file is still here");
     let line = report
         .lines
@@ -371,7 +371,7 @@ fn singular_and_plural() {
         reason: RecoverableReason::Sparse,
         count: 12,
     });
-    let report = Report::new(&reported(vec![many]));
+    let report = Report::new(&reported(vec![many]), None);
     let line = report
         .lines
         .iter()
@@ -399,7 +399,7 @@ fn nothing_lost_failures_match_not_deleted_lines() {
         detail: String::new(),
     });
     let failure_count = r.failures.len();
-    let report = Report::new(&reported(vec![r]));
+    let report = Report::new(&reported(vec![r]), None);
     let not_deleted = report
         .lines
         .iter()
@@ -425,7 +425,7 @@ fn hundred_thousand_failures_fast() {
         .collect();
     let f = reported(vec![r]);
     let started = std::time::Instant::now();
-    let report = Report::new(&f);
+    let report = Report::new(&f, None);
     let took = started.elapsed();
     assert!(took.as_secs() < 2, "too slow: {took:?}");
     assert_eq!(
@@ -454,7 +454,7 @@ fn notes_include_left_out_cleanup_and_unsaved_list() {
         detail: String::new(),
     }]);
     f.list = ListUpdate::Broke;
-    let report = Report::new(&f);
+    let report = Report::new(&f, None);
     assert_eq!(report.notes.len(), 3);
     assert_eq!(
         report.notes[0].as_ref(),
@@ -467,9 +467,9 @@ fn notes_include_left_out_cleanup_and_unsaved_list() {
     );
 
     f.list = ListUpdate::Saved(SaveOutcome::Saved { old_erased: false });
-    assert_eq!(Report::new(&f).notes[2].as_ref(), MAY_REMAIN);
+    assert_eq!(Report::new(&f, None).notes[2].as_ref(), MAY_REMAIN);
     f.list = ListUpdate::Saved(SaveOutcome::Saved { old_erased: true });
-    assert_eq!(Report::new(&f).notes.len(), 2);
+    assert_eq!(Report::new(&f, None).notes.len(), 2);
 }
 
 /// "Cleaned" would claim more than the engine knows.
@@ -482,7 +482,7 @@ fn free_space_cleanup_claims_only_what_was_confirmed() {
             status,
             detail: String::new(),
         }]);
-        Report::new(&f).notes[0].to_string()
+        Report::new(&f, None).notes[0].to_string()
     };
     assert_eq!(
         note(CleanupStatus::Done),
@@ -506,7 +506,7 @@ fn the_summary_says_how_the_write_check_went() {
             write_check,
             ..item_result()
         });
-        Report::new(&reported(items.collect())).sub
+        Report::new(&reported(items.collect()), None).sub
     };
     let cached = "Write check passed, but read from memory, not from the drive.";
     for (outcomes, text) in [
@@ -524,7 +524,7 @@ fn the_summary_says_how_the_write_check_went() {
     failed.status = RootStatus::Failed;
     failed.files_overwritten = 0;
     failed.files_failed = 1;
-    let sub = Report::new(&reported(vec![failed])).sub;
+    let sub = Report::new(&reported(vec![failed]), None).sub;
     assert!(
         !sub.contains("Write check"),
         "nothing was overwritten: {sub}"
@@ -535,7 +535,7 @@ fn the_summary_says_how_the_write_check_went() {
 fn older_copies_on_an_ssd_are_named_only_for_an_overwritten_file() {
     let mut item = item_result();
     item.on_ssd = true;
-    let sub = Report::new(&reported(vec![item.clone()])).sub;
+    let sub = Report::new(&reported(vec![item.clone()]), None).sub;
     assert!(
         sub.ends_with("disk records, older copies on the SSD."),
         "{sub}"
@@ -543,7 +543,7 @@ fn older_copies_on_an_ssd_are_named_only_for_an_overwritten_file() {
     item.files_overwritten = 0;
     item.files_may_be_recoverable = 1;
     item.status = RootStatus::MayBeRecoverable;
-    let sub = Report::new(&reported(vec![item])).sub;
+    let sub = Report::new(&reported(vec![item]), None).sub;
     assert!(!sub.contains("SSD"), "{sub}");
 }
 
@@ -559,7 +559,7 @@ fn every_reason_why_data_may_be_recoverable_is_named() {
         item.files_may_be_recoverable = 2;
         item.recoverable_reasons
             .extend(reasons.map(|(reason, count)| ReasonCountDto { reason, count }));
-        let report = Report::new(&reported(vec![item]));
+        let report = Report::new(&reported(vec![item]), None);
         let notes = report.lines.iter().map(|line| line.note.to_string());
         notes.collect::<Vec<_>>()
     };
@@ -583,7 +583,7 @@ fn log_line_names_a_stayed_folder_that_is_not_a_file_count() {
     folder.links_removed = 0;
     folder.bytes_overwritten = 0;
     folder.failures.clear();
-    let report = Report::new(&reported(vec![folder]));
+    let report = Report::new(&reported(vec![folder]), None);
     assert_eq!(report.files(Group::NotDeleted), 0);
     assert!(report.has(Group::NotDeleted));
     assert!(
@@ -601,7 +601,7 @@ fn failed_folder_and_trash_rows_keep_their_icons() {
     folder.files_overwritten = 0;
     folder.files_failed = 0;
     folder.failures.clear();
-    let report = Report::new(&reported(vec![folder]));
+    let report = Report::new(&reported(vec![folder]), None);
     let line = report
         .lines
         .iter()
@@ -616,7 +616,7 @@ fn failed_folder_and_trash_rows_keep_their_icons() {
     trash.root_removed = false;
     trash.files_overwritten = 0;
     trash.files_failed = 0;
-    let report = Report::new(&reported(vec![trash]));
+    let report = Report::new(&reported(vec![trash]), None);
     let line = report
         .lines
         .iter()
@@ -639,8 +639,78 @@ fn a_folder_that_stayed_counts_beside_the_files_that_stayed() {
             detail: String::new(),
         });
     }
-    let report = Report::new(&reported(vec![folder]));
+    let report = Report::new(&reported(vec![folder]), None);
     assert_eq!(report.heading, "2 items are still here");
     assert!(report.log_line.ends_with("2 items not deleted"));
     assert_eq!(report.stayed(), 2);
+}
+
+#[test]
+fn a_cleared_clipboard_alone_is_the_whole_result() {
+    let report = Report::new(&reported(Vec::new()), Some(true));
+
+    assert_eq!(report.heading, "Clipboard cleared");
+    assert!(!report.alarm);
+    // No file count, and nothing about old names or write checks.
+    assert_eq!(report.sub, "");
+    assert_eq!(report.log_line, "Finished: clipboard cleared");
+    assert!(report.lines.is_empty() && report.notes.is_empty());
+}
+
+#[test]
+fn a_clipboard_that_stayed_is_an_item_and_not_a_file() {
+    let report = Report::new(&reported(Vec::new()), Some(false));
+
+    assert_eq!(report.heading, "1 item is still here");
+    assert!(report.alarm);
+    assert_eq!(report.sub, "");
+    assert_eq!(report.log_line, "Finished: clipboard not cleared");
+    assert_eq!(
+        report.tabs(),
+        [(Group::NotDeleted, "Not deleted 1".to_owned())]
+    );
+    let line = &report.lines[0];
+    assert_eq!(
+        (line.group, line.name.as_ref(), line.note.as_ref()),
+        (Group::NotDeleted, "Clipboard", "Couldn't be cleared")
+    );
+}
+
+#[test]
+fn a_cleared_clipboard_beside_files_is_one_note() {
+    let report = Report::new(&reported(vec![item_result()]), Some(true));
+
+    assert_eq!(report.heading, "Deleted");
+    assert_eq!(report.notes, ["Clipboard cleared"]);
+    assert_eq!(
+        report.log_line,
+        "Finished: 1 file overwritten, clipboard cleared"
+    );
+}
+
+#[test]
+fn a_clipboard_that_stayed_beside_overwritten_files_is_not_hidden() {
+    let report = Report::new(&reported(vec![item_result()]), Some(false));
+
+    assert_eq!(report.heading, "1 item is still here");
+    assert!(report.alarm);
+    assert!(
+        report.sub.starts_with("1 file overwritten"),
+        "{}",
+        report.sub
+    );
+    assert_eq!(
+        report.log_line,
+        "Finished: 1 file overwritten, clipboard not cleared"
+    );
+}
+
+#[test]
+fn a_broken_off_run_still_says_what_became_of_the_clipboard() {
+    let cleared = Report::broke_off(Some(true));
+    assert_eq!(cleared.notes[1].as_ref(), "Clipboard cleared");
+
+    let stayed = Report::broke_off(Some(false));
+    assert_eq!(stayed.lines[0].name.as_ref(), "Clipboard");
+    assert!(stayed.has(Group::NotDeleted));
 }

@@ -261,7 +261,8 @@ fn the_trash_goes_last_and_only_what_was_reviewed() {
             files: 1,
             folders: 0,
             profiles: 0,
-            trash: 4
+            trash: 4,
+            clipboard: false,
         }
     ));
     // The file first, the Trash after it.

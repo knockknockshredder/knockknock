@@ -416,7 +416,8 @@ fn a_run_deletes_what_was_reviewed_and_reports_each_step() {
             files: 1,
             folders: 1,
             profiles: 0,
-            trash: 0
+            trash: 0,
+            clipboard: false,
         }
     ));
     let steps: Vec<Step> = events
@@ -707,4 +708,31 @@ fn a_run_refuses_while_another_is_active() {
         fixture.run(&second, None);
         assert!(!later.exists());
     });
+}
+
+/// The interface empties the clipboard when it hears of the start, so the start
+/// has to say it, and a refused start has to say nothing.
+#[test]
+fn a_run_of_the_clipboard_alone_starts_finishes_and_keeps_it_in_the_preset() {
+    let fixture = Fixture::protected();
+    fixture.add(Item::Clipboard);
+    let review = fixture.review();
+    let (refused, events) = fixture.start(&review, pin(WRONG));
+    assert!(refused.is_err());
+    assert_eq!(events.try_iter().count(), 0);
+
+    let events = fixture.run(&review, pin(PIN));
+
+    assert!(matches!(
+        events[0],
+        RunEvent::Started {
+            clipboard: true,
+            ..
+        }
+    ));
+    let finished = finished(&events);
+    assert!(reported(finished).is_empty());
+    assert!(finished.left_out.is_empty());
+    assert!(finished.retry.is_none());
+    assert_eq!(fixture.presets.presets()[0].items, [Item::Clipboard]);
 }

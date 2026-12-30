@@ -122,6 +122,7 @@ fn order_kept_with_interleaved_plain_lines() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     book.apply(&step("C:/a.txt", Step::Overwriting { size: 10 }));
     book.say("middle");
@@ -289,6 +290,7 @@ fn stopped_flag_resets_on_next_started() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     book.apply(&file("C:/a.txt", FileOutcome::Overwritten, None, None));
     book.apply(&RunEvent::Finished(Box::new(finished(1, 0, 0, 0, false))));
@@ -306,6 +308,7 @@ fn finished_closes_open_lines() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     book.apply(&step("C:/a.txt", Step::Overwriting { size: 10 }));
     book.apply(&progress("C:/a.txt", 1, 1, 5, 10));
@@ -323,6 +326,7 @@ fn finished_closes_open_lines() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     book.apply(&step("C:/a.txt", Step::Overwriting { size: 10 }));
     book.apply(&file("C:/a.txt", FileOutcome::Overwritten, None, None));
@@ -437,6 +441,7 @@ fn started_cleaning_and_finished_counts() {
         folders: 5,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     book.apply(&RunEvent::CleaningUp);
     book.apply(&RunEvent::Finished(Box::new(finished(
@@ -802,6 +807,7 @@ fn working_index_tracks_overwrite_all_then_remove_all() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let names: Vec<String> = (1..=5).map(|n| format!("C:/f{n}.txt")).collect();
 
@@ -850,6 +856,7 @@ fn finished_clears_working_and_new_run_resets() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     book.apply(&step("C:/a.txt", Step::Overwriting { size: 10 }));
     assert_one_working(&book, "C:/a.txt");
@@ -863,6 +870,7 @@ fn finished_clears_working_and_new_run_resets() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     book.apply(&step("C:/b.txt", Step::Overwriting { size: 10 }));
     assert_one_working(&book, "C:/b.txt");

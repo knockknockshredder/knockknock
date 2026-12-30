@@ -24,6 +24,8 @@ pub struct EndCounts {
     pub not_started: u64,
     pub may_be_recoverable: u64,
     pub unknown: u64,
+    /// Whether the clipboard was emptied; None when the run had none.
+    pub clipboard: Option<bool>,
     pub stopped: bool,
 }
 
@@ -33,6 +35,7 @@ impl EndCounts {
             || self.not_started > 0
             || self.may_be_recoverable > 0
             || self.unknown > 0
+            || self.clipboard == Some(false)
     }
 }
 
@@ -50,6 +53,14 @@ pub fn notification_title(counts: EndCounts) -> &'static str {
 /// system's history).
 pub fn notification_body(counts: EndCounts) -> String {
     let mut parts = Vec::new();
+    if let Some(cleared) = counts.clipboard {
+        let text = if cleared {
+            CLIPBOARD_CLEARED
+        } else {
+            CLIPBOARD_NOT_CLEARED
+        };
+        parts.push(text.to_owned());
+    }
     if counts.overwritten > 0 {
         parts.push(files(counts.overwritten, "overwritten"));
     }
@@ -87,6 +98,7 @@ mod tests {
             not_started: 0,
             may_be_recoverable: 0,
             unknown: 0,
+            clipboard: None,
             stopped: false,
         }
     }
@@ -161,6 +173,7 @@ mod tests {
             not_deleted: 3,
             not_started: 4,
             unknown: 5,
+            clipboard: None,
             stopped: false,
         };
         assert_eq!(
@@ -168,6 +181,26 @@ mod tests {
             "1 file overwritten, 2 files may be recoverable, 3 files not deleted, 4 files not started, 5 files unknown"
         );
         assert!(c.has_problems());
+    }
+
+    #[test]
+    fn a_clipboard_alone_is_never_zero_files() {
+        let cleared = EndCounts {
+            clipboard: Some(true),
+            ..counts()
+        };
+        assert_eq!(notification_title(cleared), "Deletion finished");
+        assert_eq!(notification_body(cleared), "Clipboard cleared");
+
+        let stayed = EndCounts {
+            clipboard: Some(false),
+            ..counts()
+        };
+        assert_eq!(
+            notification_title(stayed),
+            "Deletion finished with problems"
+        );
+        assert_eq!(notification_body(stayed), "Couldn't clear the clipboard");
     }
 
     #[test]

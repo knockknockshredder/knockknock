@@ -205,7 +205,7 @@ fn schema_1_is_refused_and_kept() {
 #[test]
 fn a_newer_list_is_refused_and_kept() {
     let (f, _) = Fixture::with_list();
-    write_payload(&f, br#"{"schema_version":4,"presets":{}}"#);
+    write_payload(&f, br#"{"schema_version":5,"presets":{}}"#);
     assert_refused(&f, |error| matches!(error, VaultError::TooNew));
 
     let (f, _) = Fixture::with_list();
@@ -249,6 +249,21 @@ fn errors_do_not_quote_the_list() {
     assert!(!format!("{error} {error:?}").contains("SECRET"));
 }
 
+/// Lists saved before the clipboard was an item are read as they are.
+#[test]
+fn a_schema_3_list_is_read() {
+    let (f, _) = Fixture::with_list();
+    write_payload(
+        &f,
+        br#"{"schema_version":3,"presets":[{"id":"a","name":"Old","items":[{"type":"recycle_bin"}]}]}"#,
+    );
+
+    let presets = f.unlocked(PIN).presets();
+
+    assert_eq!(names(&presets), ["Old"]);
+    assert_eq!(presets[0].items, [Item::RecycleBin]);
+}
+
 #[test]
 fn every_kind_of_item_comes_back() {
     let (f, store) = Fixture::with_list();
@@ -259,6 +274,7 @@ fn every_kind_of_item_comes_back() {
         profile_path: "/profiles/a.default".into(),
     });
     items.push(Item::RecycleBin);
+    items.push(Item::Clipboard);
 
     store.add(&id, items.clone()).unwrap().save().unwrap();
 

@@ -114,6 +114,11 @@ pub(super) fn build(shared: &Shared, id: ReviewId, source: Source) -> Result<Fro
         None
     };
 
+    // Emptying the clipboard frees no space on any drive.
+    let on_drive = items
+        .iter()
+        .any(|entry| entry.status == Status::Included && entry.item != Item::Clipboard);
+
     // An entry of a bin is refused when the engine will not delete it.
     let trash_refused = engine
         .blocked
@@ -145,7 +150,7 @@ pub(super) fn build(shared: &Shared, id: ReviewId, source: Source) -> Result<Fro
         trash_refused,
         read_only,
         browsers_to_close,
-        free_space: engine.cleanup.free_space,
+        free_space: engine.cleanup.free_space && on_drive,
         restart_to_finish: engine.cleanup.restart_to_finish,
         shadow_copies_possible: engine.shadow_copies_possible,
         blocker,
@@ -183,7 +188,7 @@ fn announce(shared: &Shared, items: &mut [ReviewItem], close: &mut Vec<BrowserTo
                     .browser_data
                     .extend(browser_by_id(browser_id).map(|browser| browser.id));
             }
-            Item::RecycleBin => {}
+            Item::RecycleBin | Item::Clipboard => {}
         }
     }
 }
@@ -352,6 +357,7 @@ impl<'a> Verdicts<'a> {
                 .map_or_else(|| Ok(item.clone()), |reason| Err(Excluded::Refused(reason))),
             Item::RecycleBin if self.trash_empty => Err(Excluded::TrashEmpty),
             Item::RecycleBin => Ok(Item::RecycleBin),
+            Item::Clipboard => Ok(Item::Clipboard),
         }
     }
 
@@ -520,5 +526,7 @@ fn all_magnetic(shared: &Shared, items: &[ReviewItem], bins: &[BinSelection]) ->
             Item::Path { path, .. } => magnetic(path),
             Item::BrowserProfile { profile_path, .. } => magnetic(profile_path),
             Item::RecycleBin => bins.iter().all(|bin| magnetic(&bin.drive)),
+            // On no drive.
+            Item::Clipboard => true,
         })
 }

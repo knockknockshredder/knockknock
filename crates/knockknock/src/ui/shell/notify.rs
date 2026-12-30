@@ -8,21 +8,27 @@ use crate::core::run::{End, Finished};
 
 /// Tells the end of a deletion when the window is not active. Counts only, never
 /// a path or file name: notifications stay in the system's history.
-pub fn notify_end_if_background(finished: &Finished, window: &Window, cx: &mut Context<Shredder>) {
+pub fn notify_end_if_background(
+    finished: &Finished,
+    clipboard: Option<bool>,
+    window: &Window,
+    cx: &mut Context<Shredder>,
+) {
     if window.is_window_active() {
         return;
     }
-    let report = Report::new(finished);
+    let report = Report::new(finished, clipboard);
     let unknown = match &finished.end {
         End::Broke { unknown, .. } => unknown.len() as u64,
         _ => 0,
     };
     let counts = EndCounts {
         overwritten: report.files(Group::Overwritten),
-        not_deleted: report.stayed().saturating_sub(unknown),
+        not_deleted: report.files_stayed().saturating_sub(unknown),
         not_started: report.files(Group::NotStarted),
         may_be_recoverable: report.files(Group::MayBeRecoverable),
         unknown,
+        clipboard,
         stopped: report.stopped,
     };
     cx.show_system_notification(SystemNotification {

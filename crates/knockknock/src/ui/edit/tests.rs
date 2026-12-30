@@ -75,7 +75,7 @@ pub(in crate::ui) fn running_deletion(view: &Shredder) -> Deletion {
             path: match item {
                 Item::Path { path, .. } => Some(PathBuf::from(path)),
                 Item::BrowserProfile { profile_path, .. } => Some(PathBuf::from(profile_path)),
-                Item::RecycleBin => None,
+                Item::RecycleBin | Item::Clipboard => None,
             },
             kind: entry.kind,
             files: entry.files,
@@ -87,6 +87,7 @@ pub(in crate::ui) fn running_deletion(view: &Shredder) -> Deletion {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let runner = view.session.as_ref().unwrap().runner.clone();
     let mut deletion = Deletion::new(runner, progress);

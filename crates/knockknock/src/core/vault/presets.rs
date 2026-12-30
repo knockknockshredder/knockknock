@@ -139,5 +139,6 @@ fn name(item: &Item) -> (u8, &str, &str) {
             profile_path,
         } => (1, browser_id, profile_path),
         Item::RecycleBin => (2, "", ""),
+        Item::Clipboard => (3, "", ""),
     }
 }

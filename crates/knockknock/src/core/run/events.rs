@@ -43,6 +43,8 @@ pub enum RunEvent {
         profiles: usize,
         /// Entries of the bins.
         trash: usize,
+        /// The run includes the clipboard, which the receiver has to empty now.
+        clipboard: bool,
     },
     Step {
         path: Arc<Path>,

@@ -237,6 +237,8 @@ This is particularly important for SSDs.
 
 The Recycle Bin / Trash is deleted by id: the core looks every item up again in the current user's own bins, so the interface cannot name a path this way, and another user's bin is not reachable through it.
 
+Clearing the clipboard empties its current content only; clipboard history, synced copies, and copies held by other programs are outside its reach.
+
 | Threat                                                  | Current mitigation                                                |
 | ------------------------------------------------------- | ----------------------------------------------------------------- |
 | Path points to an unsafe or protected target            | Path validation in the engine; protection setting on by default (running system and other accounts, not another system on another drive); protection rechecked in the deletion path; app program and data folder always refused; exact places in [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) |

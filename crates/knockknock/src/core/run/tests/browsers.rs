@@ -148,7 +148,8 @@ fn profiles_are_deleted_after_the_files_and_only_of_the_chosen_parts() {
             files: 1,
             folders: 0,
             profiles: 1,
-            trash: 0
+            trash: 0,
+            clipboard: false,
         }
     ));
     let order: Vec<bool> = events

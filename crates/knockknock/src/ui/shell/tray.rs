@@ -2,7 +2,7 @@ use std::sync::Arc;
 
 use futures::{channel::mpsc, StreamExt as _};
 use gpui::ClipboardItem;
-use gpui_kit::{Context, SharedString, SystemNotification, Window};
+use gpui_kit::{App, Context, SharedString, SystemNotification, Window};
 use tray_icon::menu::{Menu, MenuEvent, MenuItem, PredefinedMenuItem};
 use tray_icon::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
 
@@ -171,30 +171,10 @@ impl Shredder {
     }
 
     pub(crate) fn clear_clipboard(&mut self, cx: &mut Context<Self>) {
-        cx.write_to_clipboard(ClipboardItem {
-            entries: Vec::new(),
-        });
-        let cleared = match cx.read_from_clipboard() {
-            None => true,
-            Some(item) => item.entries().is_empty(),
-        };
-        let text = if cleared {
+        let text = if empty_clipboard(cx) {
             copy::CLIPBOARD_CLEARED
         } else {
-            // A system that did not empty the clipboard may still accept an
-            // explicit empty string.
-            cx.write_to_clipboard(ClipboardItem::new_string(String::new()));
-            let now_empty = match cx.read_from_clipboard() {
-                None => true,
-                Some(item) => {
-                    item.entries().is_empty() || item.text().is_some_and(|t| t.is_empty())
-                }
-            };
-            if now_empty {
-                copy::CLIPBOARD_CLEARED
-            } else {
-                copy::CLIPBOARD_NOT_CLEARED
-            }
+            copy::CLIPBOARD_NOT_CLEARED
         };
         cx.show_system_notification(SystemNotification {
             tag: SharedString::from("clipboard"),
@@ -203,6 +183,44 @@ impl Shredder {
             actions: Vec::new(),
         });
         self.say(text, cx);
+    }
+}
+
+/// Empties the clipboard and looks again. `true` only when nothing is left.
+pub(crate) fn empty_clipboard(cx: &mut App) -> bool {
+    let nothing = || ClipboardItem {
+        entries: Vec::new(),
+    };
+    cx.write_to_clipboard(nothing());
+    if clipboard_is_empty(cx) {
+        return true;
+    }
+    cx.write_to_clipboard(if cfg!(windows) {
+        nothing()
+    } else {
+        // A system that did not empty the clipboard may still accept an
+        // explicit empty string.
+        ClipboardItem::new_string(String::new())
+    });
+    clipboard_is_empty(cx)
+}
+
+/// GPUI reads nothing both from an empty clipboard and from one that another
+/// program holds open or that has a format it does not know, so Windows itself
+/// is asked.
+#[cfg(all(windows, not(test)))]
+fn clipboard_is_empty(_: &App) -> bool {
+    // SAFETY: takes no arguments and needs no open clipboard.
+    unsafe { windows_sys::Win32::System::DataExchange::CountClipboardFormats() == 0 }
+}
+
+#[cfg(not(all(windows, not(test))))]
+fn clipboard_is_empty(cx: &App) -> bool {
+    match cx.read_from_clipboard() {
+        Some(item) => item.entries().is_empty() || item.text().is_some_and(|t| t.is_empty()),
+        // GPUI always clears it on macOS. Elsewhere it gives back what it has
+        // written, so nothing at all means that the write did not arrive.
+        None => cfg!(target_os = "macos"),
     }
 }
 

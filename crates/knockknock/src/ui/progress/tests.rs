@@ -124,6 +124,7 @@ fn retry_progress_counts_only_review_items() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     for i in 0..99 {
         let path = format!("C:/a/f{i}");
@@ -197,6 +198,7 @@ fn retry_progress_counts_only_review_items() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     retry.apply(&RunEvent::Step {
         path: Arc::from(Path::new("C:/b")),
@@ -238,6 +240,7 @@ fn a_new_try_in_a_folder_adds_to_what_was_deleted_before() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     old.apply(&file_event("C:/a/1", FileOutcome::Overwritten));
     old.apply(&file_event("C:/a/2", FileOutcome::MayBeRecoverable));
@@ -254,6 +257,7 @@ fn a_new_try_in_a_folder_adds_to_what_was_deleted_before() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     retry.apply(&file_event("C:/a/3", FileOutcome::Overwritten));
     let end = retry.item(0).unwrap();
@@ -273,6 +277,7 @@ fn files_arrive_in_other_order_than_list() {
         folders: 2,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     p.apply(&file_event("C:/b/one.txt", FileOutcome::Overwritten));
     p.apply(&file_event("C:/a/two.txt", FileOutcome::Overwritten));
@@ -301,6 +306,7 @@ fn file_item_inside_folder_item_nearest_wins() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     p.apply(&file_event("C:/root/inside.txt", FileOutcome::Overwritten));
     p.apply(&file_event("C:/root/other.txt", FileOutcome::Overwritten));
@@ -320,6 +326,7 @@ fn trash_entry_counts_go_to_trash_item() {
         folders: 0,
         profiles: 0,
         trash: 2,
+        clipboard: false,
     });
     p.apply(&file_event(
         "C:/$Recycle.Bin/S-1-5-21/file1",
@@ -344,6 +351,7 @@ fn unplaced_path_counted_separately_without_trash() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     p.apply(&file_event(
         "C:/other/mystery.txt",
@@ -363,6 +371,7 @@ fn failed_and_recoverable_file_outcomes_counted() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     p.apply(&file_event("C:/a/bad.txt", FileOutcome::Failed));
     p.apply(&file_event("C:/a/maybe.txt", FileOutcome::MayBeRecoverable));
@@ -381,6 +390,7 @@ fn item_result_replaces_file_counts() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     p.apply(&file_event("C:/a/one.txt", FileOutcome::Overwritten));
     p.apply(&file_event("C:/a/two.txt", FileOutcome::Failed));
@@ -415,6 +425,7 @@ fn stop_in_middle_of_folder() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     p.apply(&file_event("C:/a/one.txt", FileOutcome::Overwritten));
     p.apply(&RunEvent::Stopping);
@@ -449,6 +460,7 @@ fn broke_end_marks_unknown_items() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     p.apply(&RunEvent::Item(Box::new(root(
         "C:/a",
@@ -484,6 +496,7 @@ fn percent_with_more_files_than_counted_and_zero() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     assert_eq!(p.percent(), 0);
     p.apply(&file_event("C:/a/1", FileOutcome::Overwritten));
@@ -502,6 +515,7 @@ fn percent_with_more_files_than_counted_and_zero() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     assert_eq!(zero.percent(), 0);
     zero.apply(&RunEvent::Finished(Box::new(finished_reported(
@@ -522,6 +536,7 @@ fn covered_item_follows_outer_folder() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     p.apply(&file_event("C:/root/inside.txt", FileOutcome::Overwritten));
     p.apply(&file_event("C:/root/other.txt", FileOutcome::Overwritten));
@@ -558,6 +573,7 @@ fn case_difference_keeps_separate_counts() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     p.apply(&file_event("C:/a/File.txt", FileOutcome::Overwritten));
     p.apply(&file_event("C:/a/file.txt", FileOutcome::Failed));
@@ -575,6 +591,7 @@ fn not_started_files_are_not_processed() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     for n in 0..3 {
         p.apply(&file_event(
@@ -616,6 +633,7 @@ fn current_tracks_step_and_bytes() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     assert_eq!(p.phase(), Phase::Deleting);
     let path: Arc<Path> = Arc::from(Path::new("C:/a"));
@@ -782,6 +800,7 @@ fn hundred_thousand_items_million_file_events() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let t = Instant::now();
     for i in 0..1_000_000u32 {
@@ -816,6 +835,7 @@ fn folder_files_await_before_results() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let mut last_percent = 0u8;
     let mut last_gone = 0u64;
@@ -909,6 +929,7 @@ fn repeated_step_and_streams_do_not_double_count() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let path: Arc<Path> = Arc::from(Path::new("C:/a/f.bin"));
     p.apply(&RunEvent::Step {
@@ -975,6 +996,7 @@ fn file_failing_during_overwriting_counts_once() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let p1: Arc<Path> = Arc::from(Path::new("C:/a/bad.bin"));
     let p2: Arc<Path> = Arc::from(Path::new("C:/a/good.bin"));
@@ -1030,6 +1052,7 @@ fn item_result_clears_awaiting() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let p1: Arc<Path> = Arc::from(Path::new("C:/a/one"));
     let p2: Arc<Path> = Arc::from(Path::new("C:/a/two"));
@@ -1091,6 +1114,7 @@ fn trash_and_unplaced_awaiting() {
         folders: 0,
         profiles: 0,
         trash: 2,
+        clipboard: false,
     });
     let t1: Arc<Path> = Arc::from(Path::new("C:/$Recycle.Bin/S-1/x"));
     let t2: Arc<Path> = Arc::from(Path::new("C:/$Recycle.Bin/S-1/y"));
@@ -1126,6 +1150,7 @@ fn trash_and_unplaced_awaiting() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let u: Arc<Path> = Arc::from(Path::new("C:/other/u"));
     p2.apply(&RunEvent::Step {
@@ -1158,6 +1183,7 @@ fn folder_removal_not_counted() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let dir: Arc<Path> = Arc::from(Path::new("C:/folder"));
     // folder/link removal: first step is Removing -> must not become awaiting
@@ -1182,6 +1208,7 @@ fn awaiting_cleared_on_finish() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let p1: Arc<Path> = Arc::from(Path::new("C:/a/one"));
     let p2: Arc<Path> = Arc::from(Path::new("C:/a/two"));
@@ -1221,6 +1248,7 @@ fn hundred_thousand_files_awaiting_stays_fast() {
         folders: 0,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let t = Instant::now();
     let mut last: Arc<Path> = Arc::from(Path::new("C:/root/item0"));
@@ -1266,6 +1294,7 @@ fn an_item_shows_its_awaiting_files() {
         folders: 1,
         profiles: 0,
         trash: 0,
+        clipboard: false,
     });
     let p1: Arc<Path> = Arc::from(Path::new("C:/a/one"));
     let p2: Arc<Path> = Arc::from(Path::new("C:/a/two"));

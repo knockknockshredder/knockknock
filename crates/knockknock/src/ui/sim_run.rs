@@ -34,7 +34,7 @@ impl Shredder {
     /// Starts a made-up run that goes through the real event path and touches
     /// no file.
     pub(super) fn start_run(&mut self, window: &mut Window, cx: &mut Context<Self>) {
-        if self.selection.files == 0 || self.running() {
+        if (self.selection.files == 0 && !self.selection.clipboard) || self.running() {
             return;
         }
         let Some(session) = &self.session else {
@@ -77,6 +77,11 @@ impl Shredder {
                 super::model::Kind::File => counts.files += 1,
                 super::model::Kind::Profile(_) => counts.profiles += 1,
                 super::model::Kind::Bin => counts.trash += 1,
+                // Its end comes with the start, as in a real run.
+                super::model::Kind::Clipboard => {
+                    counts.clipboard = true;
+                    continue;
+                }
             }
             let item = &self.presets[entry.preset].items[entry.item];
             let (path, requested_path) = match item {
@@ -86,13 +91,16 @@ impl Shredder {
                 crate::core::vault::Item::BrowserProfile { profile_path, .. } => {
                     (Some(PathBuf::from(profile_path)), profile_path.clone())
                 }
-                crate::core::vault::Item::RecycleBin => (None, String::new()),
+                crate::core::vault::Item::RecycleBin | crate::core::vault::Item::Clipboard => {
+                    (None, String::new())
+                }
             };
             let kind = match entry.kind {
                 super::model::Kind::File => TargetKind::File,
                 super::model::Kind::Folder
                 | super::model::Kind::Profile(_)
-                | super::model::Kind::Bin => TargetKind::Directory,
+                | super::model::Kind::Bin
+                | super::model::Kind::Clipboard => TargetKind::Directory,
             };
             items.push(SimItem {
                 path,
@@ -122,6 +130,7 @@ fn send_made_up_run(
         folders: counts.folders,
         profiles: counts.profiles,
         trash: counts.trash,
+        clipboard: counts.clipboard,
     });
 
     let mut sent_in_batch: u64 = 0;

@@ -1,5 +1,5 @@
 //! The panel that adds to a preset, or makes a new one: files and folders,
-//! browser profiles and the Trash.
+//! browser profiles, the Trash and the clipboard.
 
 use std::collections::HashSet;
 use std::ops::Range;
@@ -135,7 +135,7 @@ fn lines(choices: Vec<Choice>) -> Vec<Line> {
         let own = match choice.item {
             Item::Path { .. } => None,
             Item::BrowserProfile { .. } => Some("Browsers"),
-            Item::RecycleBin => Some("System"),
+            Item::RecycleBin | Item::Clipboard => Some("System"),
         };
         if own != group {
             lines.extend(own.map(Line::Heading));
@@ -242,8 +242,8 @@ impl Shredder {
         }
     }
 
-    /// The items that can be ticked: what was picked, every browser profile and
-    /// the Trash.
+    /// The items that can be ticked: what was picked, every browser profile, the
+    /// Trash and the clipboard.
     fn choices(&self, panel: &AddPanel) -> Vec<Choice> {
         let plain = |item: Item| Choice {
             item,
@@ -260,6 +260,7 @@ impl Shredder {
             }));
         }
         choices.push(plain(Item::RecycleBin));
+        choices.push(plain(Item::Clipboard));
         choices
     }
 
@@ -681,6 +682,10 @@ fn render_heading(text: &'static str) -> AnyElement {
 
 /// The size once counted, or why there is none.
 fn size_text(scans: &Scans, item: &Item) -> String {
+    // What it holds is never measured.
+    if *item == Item::Clipboard {
+        return String::new();
+    }
     let key = key(item);
     let Some(result) = scans.get(&key).filter(|_| scans.done(&key)) else {
         return String::new();

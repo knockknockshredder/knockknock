@@ -27,7 +27,7 @@ fn mixed(failed: usize) -> Report {
             detail: String::new(),
         })
         .collect();
-    Report::new(&reported(vec![folder, item_result()]))
+    Report::new(&reported(vec![folder, item_result()]), None)
 }
 
 /// The page after a made-up deletion with this report.
@@ -94,7 +94,7 @@ async fn tabs_and_find_choose_the_lines(cx: &mut TestAppContext) {
 
 #[gpui_kit::test]
 async fn a_deletion_that_broke_off_never_says_nothing_is_left(cx: &mut TestAppContext) {
-    let (_dir, app) = shown(Report::broke_off(), cx).await;
+    let (_dir, app) = shown(Report::broke_off(None), cx).await;
 
     app.read(cx, |view| assert_ne!(view.hint(), "Nothing left"));
 }
@@ -128,7 +128,7 @@ async fn legend_names_only_colors_with_files_of_that_kind(cx: &mut TestAppContex
     folder.links_removed = 0;
     folder.bytes_overwritten = 0;
     folder.failures.clear();
-    let report = Report::new(&reported(vec![folder]));
+    let report = Report::new(&reported(vec![folder]), None);
     assert!(report.has(Group::NotDeleted));
     assert_eq!(report.files(Group::NotDeleted), 0);
 

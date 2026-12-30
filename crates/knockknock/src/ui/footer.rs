@@ -42,19 +42,24 @@ impl Shredder {
                 Some(button.disabled(deletion.stopping))
             }
             Some(_) => None,
-            None if self.selection.files > 0 => {
+            None if self.selection.files > 0 || self.selection.clipboard => {
                 let label = match self.selected.as_slice() {
                     [one] => format!("Delete {}", self.preset_name(*one)),
                     several => {
                         format!("Delete {}", format::plural(several.len() as u64, "preset"))
                     }
                 };
-                let count = format::files(self.selection.files);
-                counts = Some(SharedString::from(count.clone()));
                 let button = ShimmerButton::new(label, self.light, move |_, window, cx| {
                     view.update(cx, |this, cx| this.ask_to_delete(window, cx));
                 });
-                Some(button.described(count))
+                // The clipboard alone has no files to count.
+                Some(if self.selection.files > 0 {
+                    let count = format::files(self.selection.files);
+                    counts = Some(SharedString::from(count.clone()));
+                    button.described(count)
+                } else {
+                    button
+                })
             }
             None => None,
         };

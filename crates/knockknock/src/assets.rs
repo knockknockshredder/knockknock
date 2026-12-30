@@ -14,6 +14,7 @@ icon_assets!(
         ChevronDown,
         ChevronRight,
         ChevronUp,
+        Clipboard,
         File,
         Folder,
         Globe,
