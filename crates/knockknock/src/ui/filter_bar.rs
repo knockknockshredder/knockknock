@@ -76,7 +76,8 @@ impl Shredder {
             .border_b_1()
             .border_color(theme::HAIRLINE)
             .child(
-                div().flex_1().min_w_0().child(
+                // The bar's own line lies on the full-width one.
+                div().flex_1().min_w_0().mb(px(-1.)).child(
                     TabBar::new("tabs")
                         .underline()
                         .selected_index(current.unwrap_or(0))
