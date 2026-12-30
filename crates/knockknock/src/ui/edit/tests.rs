@@ -19,7 +19,7 @@ use super::super::modal::Modal;
 use super::super::progress::{ProgressItem, RunProgress};
 use super::super::session::Session;
 use super::super::theme;
-use super::{Dest, Refused};
+use super::{Dest, Refused, UNNAMED};
 use crate::core::computer::{Browser, Computer, Profile, Running};
 use crate::core::pin::{NoPinConfirmed, Pin};
 use crate::core::run::RunEvent;
@@ -707,5 +707,63 @@ async fn hidden_names_apply_to_the_log_and_not_to_the_window(cx: &mut TestAppCon
         assert!(view.notice.as_deref().unwrap().contains("gone.txt"));
         assert!(!view.log.last_text(PathDisplay::Numbered).contains("gone"));
         assert!(view.log.last_text(PathDisplay::Full).contains("gone.txt"));
+    });
+}
+
+#[gpui_kit::test]
+async fn every_preset_can_be_unchecked_and_stays_so(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let kept = path_item(&file(dir.path(), "court.txt"), PathKind::File);
+    let session = session(dir.path(), empty_computer(dir.path()));
+    preset(&session, "Sources", vec![kept]);
+    let app = open(session, cx).await;
+    app.read(cx, |view| {
+        assert_eq!(view.selected, [0]);
+        assert_eq!(view.selection_heading(), "1 Preset");
+    });
+
+    app.update(cx, |view, _, cx| view.toggle_preset(0, cx));
+    app.update(cx, |view, _, cx| view.reload(cx));
+    app.read(cx, |view| {
+        assert!(view.selected.is_empty());
+        assert_eq!(view.selection_heading(), "Add files to delete");
+    });
+
+    // What is dropped now goes into a preset of its own, never a hidden one.
+    let dropped = [file(dir.path(), "other.txt")];
+    app.update(cx, |view, _, cx| view.dropped(&dropped, cx));
+    app.read(cx, |view| {
+        assert_eq!(view.presets[0].items.len(), 1);
+        assert_eq!(view.presets[1].name, UNNAMED);
+        assert_eq!(view.selected, [1]);
+    });
+}
+
+#[gpui_kit::test]
+async fn the_whole_zone_of_a_preset_on_the_map_means_that_preset(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let one = path_item(&file(dir.path(), "court.txt"), PathKind::File);
+    let other = path_item(&file(dir.path(), "other.txt"), PathKind::File);
+    let session = session(dir.path(), empty_computer(dir.path()));
+    preset(&session, "Sources", vec![one]);
+    preset(&session, "Empty", Vec::new());
+    preset(&session, "Archive", vec![other]);
+    let app = open(session, cx).await;
+    app.update(cx, |view, _, cx| {
+        view.toggle_preset(1, cx);
+        view.toggle_preset(2, cx);
+    });
+    app.wait(cx, |view| {
+        view.counting.is_none() && view.selection.files == 2
+    });
+    app.update(cx, |view, _, _| view.hovered_panel = Some(1));
+    app.read(cx, |view| {
+        // The empty preset has no zone.
+        assert_eq!(view.hovered_part().map(|part| part.preset), Some(2));
+        assert!(
+            view.hint().starts_with("Archive, 1 file"),
+            "{}",
+            view.hint()
+        );
     });
 }

@@ -4,9 +4,9 @@
 use gpui_kit::base::{A11yDisabledExt as _, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::{
-    canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, App, Bounds, BoxShadow,
-    ClickEvent, ElementId, FocusHandle, FontWeight, HighlightStyle, Pixels, Role, SharedString,
-    StyledText, Window,
+    canvas, div, linear_color_stop, linear_gradient, prelude::*, px, App, Bounds, ClickEvent,
+    ElementId, FocusHandle, FontWeight, HighlightStyle, Pixels, Role, SharedString, StyledText,
+    Window,
 };
 
 use super::shimmer::{self, Light};
@@ -167,17 +167,6 @@ impl RenderOnce for ShimmerButton {
                 (start..start + c.len_utf8(), style)
             })
             .collect();
-        let glow = |color: gpui_kit::Rgba, x: f32| BoxShadow {
-            color: gpui_kit::Rgba {
-                a: color.a * strength,
-                ..color
-            }
-            .into(),
-            offset: point(px(x), px(10.)),
-            blur_radius: px(34.),
-            spread_radius: px(-14.),
-            inset: false,
-        };
 
         div()
             .id("main-button")
@@ -206,10 +195,6 @@ impl RenderOnce for ShimmerButton {
                 linear_color_stop(theme::BUTTON_TOP, 0.),
                 linear_color_stop(theme::BUTTON_BOTTOM, 1.),
             ))
-            .shadow(vec![
-                glow(theme::GLOW_CYAN, -14.),
-                glow(theme::GLOW_PINK, 14.),
-            ])
             .text_size(px(19.))
             .font_weight(FontWeight::SEMIBOLD)
             .focus_visible(|style| style.border_2().border_color(theme::WHITE))

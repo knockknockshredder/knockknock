@@ -5,6 +5,7 @@ use std::collections::VecDeque;
 use std::path::Path;
 use std::sync::{Arc, Mutex};
 
+use gpui_kit::component::link::Link;
 use gpui_kit::component::FocusTrapElement as _;
 use gpui_kit::{
     div, prelude::*, px, AnyElement, App, Context, FontWeight, IntoElement, KeyDownEvent, Role,
@@ -19,6 +20,7 @@ use super::log_book::paths::display;
 use super::modal::Modal;
 use super::segmented::Segmented;
 use super::theme;
+use crate::core::elevation::may_be_admin;
 use crate::core::settings::{PathDisplay, ProtectionOffConfirmed, Settings, SettingsStore};
 use crate::core::{DataDir, DeletionMethod, WriteCheck};
 
@@ -26,7 +28,8 @@ pub(super) use pin::PinDialog;
 
 mod pin;
 
-const EXAMPLE_PATH: &str = r"C:\Users\anna\Documents\notes.txt";
+const EXAMPLE_PATH: &str = r"C:\Users\User\Documents\notes.txt";
+const SOURCE_URL: &str = env!("CARGO_PKG_REPOSITORY");
 const DELETING: &str = "Can be changed after the deletion";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -91,6 +94,20 @@ pub(super) struct State {
     error: [bool; 5],
     /// What the last PIN change left to say.
     pin_note: Option<&'static str>,
+}
+
+/// Opens the project's page in the browser, only on a click. Not with
+/// administrator rights, which the browser would get as well.
+fn source_link() -> AnyElement {
+    const TEXT: &str = "open source";
+    if may_be_admin() {
+        return TEXT.into_any_element();
+    }
+    Link::new("source")
+        .href(SOURCE_URL)
+        .text_color(theme::TEXT)
+        .child(TEXT)
+        .into_any_element()
 }
 
 impl State {
@@ -348,10 +365,12 @@ impl Shredder {
                             .mb(px(8.))
                             .text_size(px(14.))
                             .text_color(theme::MUTED)
-                            .child(format!(
-                                "KnockKnock {}, open source. You are responsible for what you delete.",
-                                env!("CARGO_PKG_VERSION")
-                            )),
+                            .flex()
+                            .flex_wrap()
+                            .items_center()
+                            .child(concat!("KnockKnock ", env!("CARGO_PKG_VERSION"), ", "))
+                            .child(source_link())
+                            .child(". You are responsible for what you delete."),
                     ),
             );
         content

@@ -287,6 +287,14 @@ impl Layout {
         panel.cells.contains(&index).then(|| self.cells[index].item)
     }
 
+    /// The panel under a point, wherever in its zone: its name, its frame or
+    /// the room that its squares leave.
+    pub fn panel_at(&self, x: f32) -> Option<usize> {
+        self.panels
+            .iter()
+            .position(|p| x >= p.x && x < p.x + p.width)
+    }
+
     fn cell_origin(&self, panel: &Panel, index: usize) -> (f32, f32) {
         let n = index - panel.cells.start;
         (
@@ -751,5 +759,20 @@ mod tests {
     fn working_front_includes_awaiting() {
         let fate = fate_awaiting(3, 0, 0, 2, true);
         assert_eq!(working_front_offset(10, &fate), 15);
+    }
+
+    #[test]
+    fn a_zone_reaches_beyond_its_squares_but_not_into_the_gap() {
+        let squares = [Square {
+            files: 3,
+            single_file: false,
+        }; 2];
+        let layout = layout(&squares, &[0..1, 1..2], 600., 150., true);
+        let first = &layout.panels[0];
+        let last = first.x + first.width - 1.;
+        assert_eq!(layout.item_at(last, 1.), None);
+        assert_eq!(layout.panel_at(last), Some(0));
+        assert_eq!(layout.panel_at(last + GAP / 2.), None);
+        assert_eq!(layout.panel_at(layout.panels[1].x), Some(1));
     }
 }

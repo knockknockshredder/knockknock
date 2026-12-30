@@ -10,6 +10,7 @@ use gpui_kit::{
 use super::app::Shredder;
 use super::format;
 use super::map;
+use super::model::Part;
 use super::report::Group;
 use super::theme;
 
@@ -54,6 +55,20 @@ impl Shredder {
         .absolute()
         .size_0()
     }
+    /// The preset whose zone of the map is under the pointer, when there are
+    /// several to tell apart.
+    pub(super) fn hovered_part(&self) -> Option<&Part> {
+        if self.selected.len() < 2 {
+            return None;
+        }
+        let mut shown = self.selection.parts.iter().filter(|part| part.files > 0);
+        shown.nth(self.hovered_panel?)
+    }
+    fn map_panel_at(&self, at: Point<Pixels>) -> Option<usize> {
+        let cache = self.map.borrow();
+        let cache = cache.as_ref()?;
+        cache.layout.panel_at((at.x - cache.bounds.origin.x).into())
+    }
     fn map_item_at(&self, at: Point<Pixels>) -> Option<usize> {
         let cache = self.map.borrow();
         let cache = cache.as_ref()?;
@@ -88,10 +103,14 @@ impl Shredder {
                 parts.join(". ")
             };
         }
-        match self.map.borrow().as_ref().map(|c| c.layout.files_per_cell) {
-            Some(n) if n > 1 => format!("Each square is {}", format::files(n)),
-            _ => "Each square is a file".into(),
-        }
+        self.hovered_part().map_or_else(String::new, |part| {
+            format!(
+                "{}, {}, {}",
+                self.presets[part.preset].name,
+                format::files(part.files),
+                format::size(part.bytes)
+            )
+        })
     }
     pub(super) fn render_map(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let multi = self.selected.len() > 1;
@@ -128,10 +147,8 @@ impl Shredder {
                 })
                 .collect()
         });
-        let view = cx.entity().entity_id();
-
         let squares = canvas(
-            move |bounds, _, cx| {
+            move |bounds, _, _| {
                 let width = f32::from(bounds.size.width);
                 let height = f32::from(bounds.size.height);
                 let mut cache = cache.borrow_mut();
@@ -141,13 +158,6 @@ impl Shredder {
                 if !fresh {
                     let parts: Vec<_> = selection.parts.iter().map(|p| p.items.clone()).collect();
                     let layout = map::layout(&selection.squares, &parts, width, height, multi);
-                    // The hint above was built from the old layout.
-                    if cache
-                        .as_ref()
-                        .is_none_or(|c| c.layout.files_per_cell != layout.files_per_cell)
-                    {
-                        cx.defer(move |cx| cx.notify(view));
-                    }
                     *cache = Some(MapCache {
                         bounds,
                         layout: Rc::new(layout),
@@ -193,13 +203,7 @@ impl Shredder {
                             return;
                         }
                         let item = this.map_item_at(event.position);
-                        let panel = item.and_then(|i| {
-                            this.selection
-                                .parts
-                                .iter()
-                                .filter(|p| p.files > 0)
-                                .position(|p| p.items.contains(&i))
-                        });
+                        let panel = this.map_panel_at(event.position);
                         if (item, panel) != (this.hovered, this.hovered_panel) {
                             (this.hovered, this.hovered_panel) = (item, panel);
                             cx.notify();

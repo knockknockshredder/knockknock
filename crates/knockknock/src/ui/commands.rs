@@ -27,10 +27,9 @@ impl Shredder {
             self.close_report(cx);
         }
         match self.selected.binary_search(&preset) {
-            Ok(at) if self.selected.len() > 1 => {
+            Ok(at) => {
                 self.selected.remove(at);
             }
-            Ok(_) => return,
             Err(at) => self.selected.insert(at, preset),
         }
         self.reselect(cx);

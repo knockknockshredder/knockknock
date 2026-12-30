@@ -225,6 +225,10 @@ fn the_checked_presets_stay_checked_by_identity() {
     let lists = [("A", Vec::new()), ("B", Vec::new())];
     let presets = shown(&lists, &Scans::default());
     let b = presets[1].id.clone();
-    assert_eq!(keep_selected(std::slice::from_ref(&b), &presets), [1]);
-    assert_eq!(keep_selected(&[], &presets), [0]);
+    assert_eq!(
+        keep_selected(std::slice::from_ref(&b), false, &presets),
+        [1]
+    );
+    assert_eq!(keep_selected(&[], false, &presets), [0]);
+    assert!(keep_selected(&[], true, &presets).is_empty());
 }

@@ -1,6 +1,7 @@
 //! The presets column.
 
-use gpui_kit::component::Icon;
+use gpui_kit::component::spinner::Spinner;
+use gpui_kit::component::{Icon, Sizable as _};
 use gpui_kit::{div, prelude::*, px, Context, FontWeight, IntoElement, Role, SharedString};
 
 use super::app::{Page, Shredder};
@@ -11,8 +12,18 @@ use super::model::{several_profiles, Entry};
 use super::theme;
 use crate::core::vault::{Item, PathKind};
 
+/// Stands beside a number that still grows.
+pub(super) fn counting_spinner() -> Spinner {
+    Spinner::new().with_size(px(12.)).color(theme::MUTED.into())
+}
+
 impl Shredder {
     // Drawing.
+
+    /// Whether files of this preset are still being counted.
+    pub(super) fn counting_preset(&self, p: usize) -> bool {
+        self.counting.is_some() && self.presets[p].keys.iter().any(|key| !self.scans.done(key))
+    }
 
     pub(super) fn render_sidebar(&self, short: bool, cx: &mut Context<Self>) -> impl IntoElement {
         let presets = (0..self.presets.len()).map(|p| self.render_preset(p, short, cx));
@@ -111,9 +122,15 @@ impl Shredder {
                                     )
                                     .child(
                                         div()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(6.))
                                             .text_size(px(13.))
                                             .text_color(theme::MUTED)
-                                            .child(format::files(files)),
+                                            .child(format::files(files))
+                                            .when(self.counting_preset(p), |this| {
+                                                this.child(counting_spinner())
+                                            }),
                                     ),
                             )
                             .on_click(cx.listener(move |this, _, _, cx| this.select_only(p, cx))),

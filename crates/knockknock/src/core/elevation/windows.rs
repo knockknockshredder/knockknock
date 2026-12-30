@@ -47,10 +47,15 @@ pub(super) fn hold(program: &Path) -> io::Result<File> {
         .open(program)
 }
 
+/// Whether this process has administrator rights; `None` if that cannot be read.
+pub(super) fn elevated() -> Option<bool> {
+    token_value::<TOKEN_ELEVATION>(TokenElevation).map(|token| token.TokenIsElevated != 0)
+}
+
 impl System for Windows {
     fn may_restart(&self) -> Result<(), Unavailable> {
         may_restart(
-            token_value::<TOKEN_ELEVATION>(TokenElevation).map(|token| token.TokenIsElevated != 0),
+            elevated(),
             token_value::<TOKEN_ELEVATION_TYPE>(TokenElevationType),
             administrator_protection(),
         )

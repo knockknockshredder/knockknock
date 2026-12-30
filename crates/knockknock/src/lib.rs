@@ -12,7 +12,12 @@ use gpui_kit::component::TitleBar;
 use gpui_kit::{px, size, App, AppContext as _, Bounds, WindowBounds, WindowOptions};
 
 /// The identifier of the 0.7 app, kept so the system treats both as one app.
+#[cfg(not(windows))]
 const APP_ID: &str = "org.knockknockapp.shredder";
+/// Not that of the 0.7 app: where that one ran, Windows remembers its identifier
+/// without a name and shows the bare identifier above every notification.
+#[cfg(windows)]
+const APP_ID: &str = "KnockKnock.Shredder";
 
 fn portable_start() -> Result<Session, Failure> {
     DataDir::portable().map(Session::new).map_err(Failure::from)
@@ -74,7 +79,9 @@ pub fn run() {
             gpui_kit::init(cx);
             cx.set_quit_mode(gpui::QuitMode::LastWindowClosed);
             // The notification system needs the app identity before any window or
-            // notification. The id matches the 0.7 app so both are one app.
+            // notification.
+            #[cfg(windows)]
+            system::register_name(APP_ID, "KnockKnock");
             cx.set_app_identity(APP_ID, "KnockKnock");
             if let Err(error) = assets::load_fonts(cx) {
                 eprintln!("fonts: {error:#}");

@@ -460,7 +460,7 @@ fn notes_include_left_out_cleanup_and_unsaved_list() {
         report.notes[0].as_ref(),
         "Kept: C:/tmp/gone.txt (no longer in the presets)"
     );
-    assert_eq!(report.notes[1].as_ref(), "Free space on C: failed");
+    assert_eq!(report.notes[1].as_ref(), "Free space cleanup on C: failed");
     assert_eq!(
         report.notes[2].as_ref(),
         "The saved list was not updated. Deleted items may still be listed"
@@ -484,13 +484,16 @@ fn free_space_cleanup_claims_only_what_was_confirmed() {
         }]);
         Report::new(&f).notes[0].to_string()
     };
-    assert_eq!(note(CleanupStatus::Done), "Free space on C: trimmed");
+    assert_eq!(
+        note(CleanupStatus::Done),
+        "Free space cleanup on C: trimmed"
+    );
     assert_eq!(
         note(CleanupStatus::NotChecked),
         if cfg!(windows) {
-            "Free space on C: Windows does not confirm whether it worked"
+            "Free space cleanup on C: requested, Windows does not report the result"
         } else {
-            "Free space on C: could not confirm whether it was trimmed"
+            "Free space cleanup on C: requested, no result reported"
         }
     );
 }
@@ -505,7 +508,7 @@ fn the_summary_says_how_the_write_check_went() {
         });
         Report::new(&reported(items.collect())).sub
     };
-    let cached = "Write check passed from the system cache, not read from the drive.";
+    let cached = "Write check passed, but read from memory, not from the drive.";
     for (outcomes, text) in [
         (&[Passed, Passed][..], "Write check passed."),
         (&[Passed, PassedCached], cached),

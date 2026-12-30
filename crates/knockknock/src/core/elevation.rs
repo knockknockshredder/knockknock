@@ -17,6 +17,15 @@ mod windows;
 #[cfg(windows)]
 pub(crate) use windows::hold_program;
 
+/// Whether what this app starts could get administrator rights with it. True
+/// also when that cannot be read.
+pub fn may_be_admin() -> bool {
+    #[cfg(windows)]
+    return windows::elevated() != Some(false);
+    #[cfg(not(windows))]
+    false
+}
+
 use std::io;
 use std::path::Path;
 

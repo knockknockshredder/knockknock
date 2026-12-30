@@ -113,10 +113,37 @@ impl AddPanel {
     }
 }
 
-/// One line of the panel's list.
+/// Something that can be ticked.
 struct Choice {
     item: Item,
     running: Running,
+}
+
+/// One line of the panel's list.
+enum Line {
+    Heading(&'static str),
+    /// With its number among the choices.
+    Choice(usize, Choice),
+}
+
+/// The choices under a heading for each group. What was picked comes first and
+/// needs none.
+fn lines(choices: Vec<Choice>) -> Vec<Line> {
+    let mut lines = Vec::with_capacity(choices.len() + 2);
+    let mut group = None;
+    for (n, choice) in choices.into_iter().enumerate() {
+        let own = match choice.item {
+            Item::Path { .. } => None,
+            Item::BrowserProfile { .. } => Some("Browsers"),
+            Item::RecycleBin => Some("System"),
+        };
+        if own != group {
+            lines.extend(own.map(Line::Heading));
+            group = own;
+        }
+        lines.push(Line::Choice(n, choice));
+    }
+    lines
 }
 
 impl Shredder {
@@ -394,7 +421,7 @@ impl Shredder {
         cx: &mut Context<Self>,
     ) -> AnyElement {
         let new = matches!(panel.target, Target::New { .. });
-        let count = self.choices(panel).len();
+        let count = lines(self.choices(panel)).len();
         let pick = |id: &'static str, label: &'static str, icon: &'static str, folders: bool| {
             let button = framed(id, cx)
                 .w_full()
@@ -480,9 +507,14 @@ impl Shredder {
             .child(
                 div()
                     .flex_none()
+                    .flex()
+                    .items_center()
+                    .gap(px(12.))
                     .text_size(px(14.))
                     .text_color(theme::MUTED)
-                    .child("Or drop them anywhere in the window"),
+                    .child(div().flex_1().h(px(1.)).bg(theme::HAIRLINE))
+                    .child("or drop them anywhere")
+                    .child(div().flex_1().h(px(1.)).bg(theme::HAIRLINE)),
             )
             .when_some(panel.notice.clone(), |this, notice| {
                 this.child(
@@ -534,7 +566,7 @@ impl Shredder {
         let Some(Modal::Add(panel)) = &self.modal else {
             return Vec::new();
         };
-        let choices = self.choices(panel);
+        let lines = lines(self.choices(panel));
         let several: HashSet<String> = self
             .browsers
             .iter()
@@ -543,8 +575,12 @@ impl Shredder {
             .map(|browser| browser.id.clone())
             .collect();
         range
-            .filter_map(|n| choices.get(n).map(|choice| (n, choice)))
-            .map(|(n, choice)| {
+            .filter_map(|at| lines.get(at))
+            .map(|line| {
+                let (n, choice) = match line {
+                    Line::Heading(text) => return render_heading(text),
+                    Line::Choice(n, choice) => (*n, choice),
+                };
                 let entry = Entry::new(0, 0, &choice.item, &several, None);
                 let name = if entry.kind == Kind::Bin {
                     trash_name().to_owned()
@@ -627,6 +663,20 @@ impl Shredder {
             })
             .collect()
     }
+}
+
+fn render_heading(text: &'static str) -> AnyElement {
+    div()
+        .w_full()
+        .h(px(CHOICE_HEIGHT))
+        .flex()
+        .items_end()
+        .pb(px(8.))
+        .text_size(px(14.))
+        .font_weight(FontWeight::SEMIBOLD)
+        .text_color(theme::MUTED)
+        .child(text)
+        .into_any_element()
 }
 
 /// The size once counted, or why there is none.

@@ -43,9 +43,11 @@ impl Shredder {
             }
             Some(_) => None,
             None if self.selection.files > 0 => {
-                let label = match self.selected.len() {
-                    1 => format!("Delete {}", self.selected_names()),
-                    n => format!("Delete {}", format::plural(n as u64, "preset")),
+                let label = match self.selected.as_slice() {
+                    [one] => format!("Delete {}", self.preset_name(*one)),
+                    several => {
+                        format!("Delete {}", format::plural(several.len() as u64, "preset"))
+                    }
                 };
                 let count = format::files(self.selection.files);
                 counts = Some(SharedString::from(count.clone()));

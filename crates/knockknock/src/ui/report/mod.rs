@@ -323,7 +323,7 @@ fn check_text(items: &[RootResultDto]) -> Option<&'static str> {
             "Write check not run for some"
         })
     } else if any(WriteCheckOutcome::PassedCached) {
-        Some("Write check passed from the system cache, not read from the drive")
+        Some("Write check passed, but read from memory, not from the drive")
     } else {
         any(WriteCheckOutcome::Passed).then_some("Write check passed")
     }
@@ -591,15 +591,17 @@ fn build_notes(finished: &Finished) -> Vec<SharedString> {
                 let status = match step.status {
                     CleanupStatus::Done => "trimmed",
                     CleanupStatus::NotChecked if cfg!(windows) => {
-                        "Windows does not confirm whether it worked"
+                        "requested, Windows does not report the result"
                     }
-                    CleanupStatus::NotChecked => "could not confirm whether it was trimmed",
+                    CleanupStatus::NotChecked => "requested, no result reported",
                     CleanupStatus::Declined => "declined",
                     CleanupStatus::Unsupported => "not supported",
                     CleanupStatus::Failed => "failed",
                     CleanupStatus::NotStarted => "not started",
                 };
-                format!("Free space on {}: {status}", step.volume).into()
+                // A drive letter brings a colon of its own.
+                let volume = step.volume.trim_end_matches(':');
+                format!("Free space cleanup on {volume}: {status}").into()
             }));
         }
     }

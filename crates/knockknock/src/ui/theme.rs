@@ -26,6 +26,7 @@ pub const HAIRLINE: Rgba = hex(0x1C1C1C);
 pub const ROW_LINE: Rgba = hex(0x151515);
 pub const ROW_HOVER: Rgba = hex(0x161616);
 pub const SECTION: Rgba = hex(0x141414);
+pub const SECTION_HOVER: Rgba = hex(0x2A2A2A);
 pub const SELECTED: Rgba = hex(0x1C1C1C);
 pub const DIM: Rgba = hex(0x171717);
 pub const DIM_HOVER: Rgba = hex(0x343434);
@@ -71,10 +72,6 @@ pub const PEACH: Rgba = hex(0xFFC98A);
 pub const CHECK_COOL: Rgba = hex(0x9FB4CC);
 /// Warm stop in the check mark gradient.
 pub const CHECK_WARM: Rgba = hex(0xCBBBAA);
-
-/// The two halves of the main button's glow.
-pub const GLOW_CYAN: Rgba = alpha(MUTED, 0.2);
-pub const GLOW_PINK: Rgba = alpha(MUTED, 0.2);
 
 pub const FONT: &str = "Geist";
 pub const MONO: &str = "Geist Mono";

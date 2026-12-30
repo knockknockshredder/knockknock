@@ -293,7 +293,7 @@ async fn the_consent_to_clean_free_space_is_off_until_ticked(cx: &mut TestAppCon
     assert!(
         notes
             .iter()
-            .any(|line| line.starts_with("Free space on Demo")),
+            .any(|line| line.starts_with("Free space cleanup on Demo")),
         "{notes:?}"
     );
 }

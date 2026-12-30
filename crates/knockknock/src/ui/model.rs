@@ -579,9 +579,12 @@ impl Selection {
     }
 }
 
-/// The preset to check after the list of presets changed: the one that was, else
-/// the first.
-pub fn keep_selected(old: &[PresetId], presets: &[Shown]) -> Vec<usize> {
+/// The presets to check after the list of presets changed: those that were, else
+/// the first. `cleared` says that the user had unchecked them all.
+pub fn keep_selected(old: &[PresetId], cleared: bool, presets: &[Shown]) -> Vec<usize> {
+    if cleared {
+        return Vec::new();
+    }
     let mut kept: Vec<usize> = (0..presets.len())
         .filter(|&p| old.contains(&presets[p].id))
         .collect();

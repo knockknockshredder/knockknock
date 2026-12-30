@@ -56,6 +56,7 @@ impl Shredder {
             list.iter().map(|&p| self.presets[p].id.clone()).collect()
         };
         let (checked, unfolded) = (ids(&self.selected), ids(&self.unfolded));
+        let cleared = !self.presets.is_empty() && self.selected.is_empty();
         self.presets = session
             .presets
             .presets()
@@ -66,7 +67,7 @@ impl Shredder {
         for preset in &self.presets {
             preset.holders(&mut self.holders);
         }
-        self.selected = keep_selected(&checked, &self.presets);
+        self.selected = keep_selected(&checked, cleared, &self.presets);
         self.unfolded = (0..self.presets.len())
             .filter(|&p| unfolded.contains(&self.presets[p].id))
             .collect();

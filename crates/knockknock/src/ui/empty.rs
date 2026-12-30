@@ -1,4 +1,4 @@
-//! What a preset with nothing in it shows: where to drop and what to add.
+//! What shows when there is nothing to delete yet: where to drop and what to add.
 
 use gpui_kit::component::Icon;
 use gpui_kit::{
@@ -9,16 +9,21 @@ use gpui_kit::{
 use super::app::Shredder;
 use super::button::framed;
 use super::edit::Dest;
+use super::shimmer::{self, Light};
 use super::theme;
 
-/// The squares behind the text, as in the map: they fade out towards it.
-fn paint_squares(window: &mut Window, bounds: Bounds<Pixels>) {
-    const STEP: f32 = 8.;
+/// How bright the squares get, so that they stay behind the text.
+const DIMMED: f32 = 0.3;
+
+/// The squares behind the text, with the light of the map: they fade out
+/// towards the middle.
+fn paint_squares(window: &mut Window, bounds: Bounds<Pixels>, light: Light) {
+    const STEP: f32 = 12.;
     let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let (columns, rows) = ((width / STEP) as usize, (height / STEP) as usize);
     for row in 0..rows {
         for column in 0..columns {
-            let (x, y) = (column as f32 * STEP + 4., row as f32 * STEP + 4.);
+            let (x, y) = ((column as f32 + 0.5) * STEP, (row as f32 + 0.5) * STEP);
             // 0 in the middle, 1 at the edges.
             let across = (x / width - 0.5).abs() * 2.;
             let down = (y / height - 0.5).abs() * 2.;
@@ -27,14 +32,17 @@ fn paint_squares(window: &mut Window, bounds: Bounds<Pixels>) {
             if strength == 0. {
                 continue;
             }
+            // As `map::paint` reads the bands.
+            let u = x / width * 1.15 + y / height * 0.34 - light.position * 0.7
+                + 0.045 * (x * 0.021 + y * 0.045).sin();
             window.paint_quad(fill(
                 Bounds::new(
-                    bounds.origin + point(px(x - 3.), px(y - 3.)),
-                    size(px(6.), px(6.)),
+                    bounds.origin + point(px(x - 5.), px(y - 5.)),
+                    size(px(10.), px(10.)),
                 ),
                 Rgba {
-                    a: strength,
-                    ..theme::DIM
+                    a: strength * DIMMED,
+                    ..shimmer::split_color(u, shimmer::SPLIT, 1., 0.)
                 },
             ));
         }
@@ -45,8 +53,11 @@ impl Shredder {
     pub(super) fn render_empty(&self, cx: &mut Context<Self>) -> impl IntoElement {
         // With several presets selected there is no one to add to.
         let adds = self.selected.len() <= 1;
+        let light = self.light;
         let button = |id: &'static str, label: &'static str, icon: &'static str| {
             framed(id, cx)
+                .bg(theme::BLACK)
+                .border_color(theme::SOFT)
                 .pl(px(15.))
                 .pr(px(18.))
                 .accessibility_label(label)
@@ -87,7 +98,7 @@ impl Shredder {
             .child(
                 canvas(
                     |_, _, _| (),
-                    |bounds, _, window, _| paint_squares(window, bounds),
+                    move |bounds, _, window, _| paint_squares(window, bounds, light),
                 )
                 .absolute()
                 .top_0()
@@ -99,7 +110,11 @@ impl Shredder {
                     .relative()
                     .text_size(px(22.))
                     .font_weight(FontWeight::SEMIBOLD)
-                    .child("Drop files or folders here"),
+                    .child(if adds {
+                        "Drop files or folders here"
+                    } else {
+                        "Select one preset to add files"
+                    }),
             )
             .when(adds, |this| {
                 this.child(

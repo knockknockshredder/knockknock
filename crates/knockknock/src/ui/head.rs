@@ -8,6 +8,7 @@ use super::app::Shredder;
 use super::button::{framed, solid};
 use super::format;
 use super::progress::Phase;
+use super::sidebar::counting_spinner;
 use super::theme;
 
 fn run_heading(phase: Phase, stopping: bool, percent: u8) -> String {
@@ -47,10 +48,8 @@ impl Shredder {
                 )
             } else {
                 let selection = &self.selection;
-                let sub = if self.presets.is_empty() {
-                    "Choose what to delete".into()
-                } else if selection.entries.is_empty() {
-                    "This preset is empty".into()
+                let sub = if selection.entries.is_empty() {
+                    String::new()
                 } else {
                     format!(
                         "{}, {}, {}{}",
@@ -65,8 +64,10 @@ impl Shredder {
                         }
                     )
                 };
-                (self.selected_names(), sub, false, false, false)
+                (self.selection_heading(), sub, false, false, false)
             };
+        let counting =
+            deletion.is_none() && self.counting.is_some() && !self.selection.entries.is_empty();
         let tabular = FontFeatures(std::sync::Arc::new(vec![("tnum".into(), 1)]));
 
         div()
@@ -104,7 +105,18 @@ impl Shredder {
                             base.into_any_element()
                         }
                     })
-                    .child(div().mt(px(6.)).text_color(theme::MUTED).child(sub)),
+                    .when(!sub.is_empty(), |this| {
+                        this.child(
+                            div()
+                                .mt(px(6.))
+                                .flex()
+                                .items_center()
+                                .gap(px(8.))
+                                .text_color(theme::MUTED)
+                                .child(sub)
+                                .when(counting, |this| this.child(counting_spinner())),
+                        )
+                    }),
             )
             .map(|this| {
                 if show_report_close {

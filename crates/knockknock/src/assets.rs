@@ -18,6 +18,7 @@ icon_assets!(
         Folder,
         Globe,
         House,
+        Loader,
         Minus,
         Pencil,
         Plus,

@@ -246,8 +246,13 @@ impl Shredder {
             .find(|part| part.preset == preset)
             .map_or((0, 0), |part| (part.files, part.bytes));
         let label = format!("{} {name}", if open { "Collapse" } else { "Expand" });
+        let hovered = self.hovered_part().is_some_and(|p| p.preset == preset);
         row_shell(0.)
-            .bg(theme::SECTION)
+            .bg(if hovered {
+                theme::SECTION_HOVER
+            } else {
+                theme::SECTION
+            })
             .child(
                 self.chevron(usize::MAX - preset, open, label, cx, move |this, cx| {
                     if !this.filter.folded.remove(&preset) {
@@ -340,13 +345,20 @@ impl Shredder {
         }
 
         let calm = self.deletion.is_none();
+        // Between the squares of a preset's zone all of its rows are meant.
+        let hovered = match self.hovered {
+            Some(at) => at == i,
+            None => self
+                .hovered_part()
+                .is_some_and(|part| part.items.contains(&i)),
+        };
         let bytes = item.size_text();
         let count = item.count_text();
         let expands = item.expands();
 
         row_shell(0.)
             .id(("row", i))
-            .when(self.hovered == Some(i), |this| this.bg(theme::ROW_HOVER))
+            .when(hovered, |this| this.bg(theme::ROW_HOVER))
             .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
                 if *inside && this.hovered != Some(i) && !this.running() {
                     this.hovered = Some(i);

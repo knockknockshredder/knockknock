@@ -47,7 +47,7 @@ pub struct Shredder {
     pub(super) counting: Option<Task<()>>,
     /// Keys that items of any preset stand for; see [`Shown::holders`].
     pub(super) holders: HashSet<Key>,
-    /// Indexes of the checked presets, in order. Never empty while presets exist.
+    /// Indexes of the checked presets, in order. May be empty.
     pub(super) selected: Vec<usize>,
     /// Presets whose parts show in the sidebar.
     pub(super) unfolded: Vec<usize>,
@@ -231,14 +231,12 @@ impl Shredder {
         SharedString::from(&self.presets[preset].name)
     }
 
-    pub(super) fn selected_names(&self) -> String {
-        match self.selected.as_slice() {
-            [] => "Nothing to delete yet".into(),
-            [one] => self.presets[*one].name.clone(),
-            [most @ .., last] => {
-                let most: Vec<&str> = most.iter().map(|&i| &*self.presets[i].name).collect();
-                format!("{} + {}", most.join(", "), self.presets[*last].name)
-            }
+    /// The heading while nothing runs.
+    pub(super) fn selection_heading(&self) -> String {
+        match self.selected.len() {
+            n if n > 1 => format!("{n} Presets"),
+            _ if self.selection.entries.is_empty() => "Add files to delete".into(),
+            _ => "1 Preset".into(),
         }
     }
 
