@@ -21,9 +21,14 @@ fn paint_squares(window: &mut Window, bounds: Bounds<Pixels>, light: Light) {
     const STEP: f32 = 12.;
     let (width, height) = (f32::from(bounds.size.width), f32::from(bounds.size.height));
     let (columns, rows) = ((width / STEP) as usize, (height / STEP) as usize);
+    // What is left over is shared by both sides.
+    let (left, top) = (width % STEP / 2., height % STEP / 2.);
     for row in 0..rows {
         for column in 0..columns {
-            let (x, y) = ((column as f32 + 0.5) * STEP, (row as f32 + 0.5) * STEP);
+            let (x, y) = (
+                left + (column as f32 + 0.5) * STEP,
+                top + (row as f32 + 0.5) * STEP,
+            );
             // 0 in the middle, 1 at the edges.
             let across = (x / width - 0.5).abs() * 2.;
             let down = (y / height - 0.5).abs() * 2.;
