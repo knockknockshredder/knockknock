@@ -7,11 +7,12 @@ use std::sync::{Arc, Mutex};
 
 use gpui_kit::component::FocusTrapElement as _;
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, App, Context, FontWeight,
-    IntoElement, KeyDownEvent, Role, SharedString, Window,
+    div, prelude::*, px, AnyElement, App, Context, FontWeight, IntoElement, KeyDownEvent, Role,
+    SharedString, Window,
 };
 
 use super::app::Shredder;
+use super::button::red;
 use super::check::ShimmerCheck;
 use super::confirm::view::action;
 use super::log_book::paths::display;
@@ -503,13 +504,7 @@ impl Shredder {
                                     &dialog.confirm_focus,
                                 )
                                 .flex_grow(1.)
-                                .border_2()
-                                .border_color(theme::RED_LINE)
-                                .bg(linear_gradient(
-                                    180.,
-                                    linear_color_stop(theme::RED_TOP, 0.),
-                                    linear_color_stop(theme::RED_BOTTOM, 1.),
-                                ))
+                                .map(|this| red(this, self.light, true))
                                 .on_click(cx.listener(
                                     |this, _, window, cx| {
                                         this.confirm_protection_off(window, cx);

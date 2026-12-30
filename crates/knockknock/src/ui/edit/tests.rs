@@ -7,8 +7,8 @@ use std::time::{Duration, Instant};
 
 use gpui_kit::test::TestWindowExt as _;
 use gpui_kit::{
-    px, size, AnyWindowHandle, App, AppContext as _, Bounds, Entity, TestAppContext, Window,
-    WindowBounds, WindowOptions,
+    point, px, size, AnyWindowHandle, App, AppContext as _, Bounds, Entity, ExternalPaths,
+    FileDropEvent, PlatformInput, TestAppContext, Window, WindowBounds, WindowOptions,
 };
 
 use super::super::app::Shredder;
@@ -200,6 +200,14 @@ impl App_ {
         }
     }
 
+    fn center_x(&self, cx: &mut TestAppContext, id: &'static str) -> f32 {
+        let mut x = 0.;
+        self.act(cx, |window, _| {
+            x = window.find(id).bounds().center().x.into()
+        });
+        x
+    }
+
     fn type_name(&self, cx: &mut TestAppContext, name: &str) {
         let name = name.to_owned();
         self.act(cx, |window, cx| window.input(&name, cx));
@@ -311,6 +319,89 @@ async fn a_drop_goes_into_the_shown_preset_and_a_refusal_is_said(cx: &mut TestAp
     app.click(cx, "rename");
     app.update(cx, |view, _, cx| view.dropped(&again, cx));
     app.read(cx, |view| assert_eq!(view.presets[0].items.len(), 1));
+}
+
+/// Drops `path` at `at` the way the system reports it.
+fn drop_at(app: &App_, cx: &mut TestAppContext, path: &Path, at: (f32, f32)) {
+    let position = point(px(at.0), px(at.1));
+    let paths = ExternalPaths([path.to_owned()].into_iter().collect());
+    app.act(cx, |window, cx| {
+        let entered = FileDropEvent::Entered { position, paths };
+        window.dispatch_event(PlatformInput::FileDrop(entered), cx);
+        window.render_frame(cx);
+        let submit = FileDropEvent::Submit { position };
+        window.dispatch_event(PlatformInput::FileDrop(submit), cx);
+    });
+}
+
+#[gpui_kit::test]
+async fn a_drop_on_the_panel_goes_where_the_panel_adds(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let session = session(dir.path(), empty_computer(dir.path()));
+    preset(&session, "Sources", Vec::new());
+    let app = open(session, cx).await;
+    let on_card = file(dir.path(), "on card.txt");
+    let beside = file(dir.path(), "beside.txt");
+    let chosen = |view: &Shredder| match &view.modal {
+        Some(Modal::Add(panel)) => match &panel.target {
+            super::super::add_panel::Target::New { chosen, .. } => chosen.len(),
+            super::super::add_panel::Target::Preset(_) => 0,
+        },
+        _ => 0,
+    };
+
+    app.update(cx, |view, window, cx| view.open_new(window, cx));
+    drop_at(&app, cx, &on_card, (600., 150.));
+    app.wait(cx, |view| chosen(view) == 1);
+    drop_at(&app, cx, &beside, (60., 600.));
+    app.wait(cx, |view| chosen(view) == 2);
+    app.read(cx, |view| {
+        assert!(view.presets[0].items.is_empty(), "the preset behind it");
+    });
+    app.type_name(cx, "Dropped");
+    app.click(cx, "create");
+    assert_eq!(app.names(cx), ["Sources", "Dropped"]);
+    app.read(cx, |view| assert_eq!(view.presets[1].items.len(), 2));
+
+    app.update(cx, |view, window, cx| view.open_add(window, cx));
+    let later = file(dir.path(), "later.txt");
+    drop_at(&app, cx, &later, (600., 150.));
+    app.wait(cx, |view| view.presets[1].items.len() == 3);
+}
+
+#[gpui_kit::test]
+async fn other_dialogs_take_no_drop(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let session = session(dir.path(), empty_computer(dir.path()));
+    preset(&session, "Sources", Vec::new());
+    let app = open(session, cx).await;
+    let dropped = file(dir.path(), "court.txt");
+
+    app.update(cx, |view, window, cx| view.open_rename(window, cx));
+    drop_at(&app, cx, &dropped, (600., 150.));
+    drop_at(&app, cx, &dropped, (60., 600.));
+
+    app.read(cx, |view| {
+        assert!(matches!(view.modal, Some(Modal::Rename(_))));
+        assert!(view.presets[0].items.is_empty());
+    });
+}
+
+#[gpui_kit::test]
+async fn the_light_follows_the_pointer_over_a_dialog(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let session = session(dir.path(), empty_computer(dir.path()));
+    let app = open(session, cx).await;
+    app.update(cx, |view, window, cx| view.open_new(window, cx));
+
+    app.act(cx, |window, cx| window.hover("create", cx));
+
+    let create = app.center_x(cx, "create");
+    app.read(cx, |view| {
+        assert!((view.light.aim - create / 1200.).abs() < 0.001);
+        // The map behind the dialog does not react.
+        assert!(view.pointer.is_none());
+    });
 }
 
 #[gpui_kit::test]

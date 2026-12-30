@@ -14,7 +14,7 @@ use gpui_kit::{
 };
 
 use super::app::Shredder;
-use super::button::{framed, solid};
+use super::button::{framed, rim, solid};
 use super::check::ShimmerCheck;
 use super::edit::{Dest, UNNAMED};
 use super::format;
@@ -396,8 +396,8 @@ impl Shredder {
         let new = matches!(panel.target, Target::New { .. });
         let count = self.choices(panel).len();
         let pick = |id: &'static str, label: &'static str, icon: &'static str, folders: bool| {
-            framed(id, cx)
-                .flex_1()
+            let button = framed(id, cx)
+                .w_full()
                 .h(px(52.))
                 .accessibility_label(label)
                 .child(
@@ -415,7 +415,12 @@ impl Shredder {
                     };
                     let dest = panel.dest();
                     this.pick(folders, dest, cx);
-                }))
+                }));
+            div()
+                .relative()
+                .flex_1()
+                .child(button)
+                .child(rim(8., 1.5, self.light, 1.))
         };
         let buttons = div()
             .flex_none()
@@ -472,6 +477,13 @@ impl Shredder {
                 Target::Preset(_) => this,
             })
             .child(buttons)
+            .child(
+                div()
+                    .flex_none()
+                    .text_size(px(14.))
+                    .text_color(theme::MUTED)
+                    .child("Or drop them anywhere in the window"),
+            )
             .when_some(panel.notice.clone(), |this, notice| {
                 this.child(
                     div()

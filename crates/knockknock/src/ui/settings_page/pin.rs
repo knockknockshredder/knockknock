@@ -4,12 +4,12 @@
 use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::{Disableable as _, FocusTrapElement as _};
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, Context, Entity,
-    FocusHandle, FontWeight, IntoElement, KeyDownEvent, Role, Subscription, Window,
+    div, prelude::*, px, AnyElement, Context, Entity, FocusHandle, FontWeight, IntoElement,
+    KeyDownEvent, Role, Subscription, Window,
 };
 
 use super::super::app::Shredder;
-use super::super::button::framed;
+use super::super::button::{framed, red};
 use super::super::check::ShimmerCheck;
 use super::super::confirm::view::action;
 use super::super::gate::submit::{self, Notes, Problem};
@@ -323,13 +323,7 @@ impl Shredder {
             .flex_grow(2.2)
             .map(|this| {
                 if dialog.action == PinAction::TurnOff {
-                    this.border_2()
-                        .border_color(theme::RED_LINE)
-                        .bg(linear_gradient(
-                            180.,
-                            linear_color_stop(theme::RED_TOP, 0.),
-                            linear_color_stop(theme::RED_BOTTOM, 1.),
-                        ))
+                    red(this, self.light, ready)
                 } else {
                     this.border_1()
                         .border_color(theme::BUTTON_LINE)

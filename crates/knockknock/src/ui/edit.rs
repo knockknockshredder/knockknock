@@ -144,11 +144,21 @@ impl Shredder {
         }
     }
 
-    /// Files dropped on the window go into the preset that is shown.
+    /// Files dropped on the window go where the open panel adds, or into the
+    /// preset that is shown.
     pub(super) fn dropped(&mut self, paths: &[PathBuf], cx: &mut Context<Self>) {
-        // A dialog, a run and another page take nothing.
-        if self.gate != Gate::Open || self.modal.is_some() || self.running() {
+        // A run, another dialog and another page take nothing.
+        if self.gate != Gate::Open || self.running() {
             return;
+        }
+        match &self.modal {
+            Some(Modal::Add(panel)) => {
+                let dest = panel.dest();
+                self.add_paths(paths, dest, cx);
+                return;
+            }
+            Some(_) => return,
+            None => {}
         }
         if self.page != Page::Files {
             return;

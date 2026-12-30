@@ -9,11 +9,12 @@ use std::sync::Arc;
 use gpui_kit::base::A11yDisabledExt as _;
 use gpui_kit::component::FocusTrapElement as _;
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, ClickEvent, Context,
-    FocusHandle, FontWeight, KeyDownEvent, Role, SharedString, Task, Window,
+    div, prelude::*, px, AnyElement, ClickEvent, Context, FocusHandle, FontWeight, KeyDownEvent,
+    Role, SharedString, Task, Window,
 };
 
 use super::app::Shredder;
+use super::button::red;
 use super::confirm::view::action;
 use super::modal::Modal;
 use super::theme;
@@ -262,16 +263,12 @@ impl Shredder {
                             .child(
                                 action("elevate-confirm", confirm.into(), &dialog.confirm_focus)
                                     .flex_grow(1.6)
-                                    .border_1()
                                     .map(|this| {
                                         if dialog.loses {
-                                            this.border_color(theme::RED_LINE).bg(linear_gradient(
-                                                180.,
-                                                linear_color_stop(theme::RED_TOP, 0.),
-                                                linear_color_stop(theme::RED_BOTTOM, 1.),
-                                            ))
+                                            red(this, self.light, !busy)
                                         } else {
-                                            this.border_color(theme::BUTTON_LINE)
+                                            this.border_1()
+                                                .border_color(theme::BUTTON_LINE)
                                                 .bg(theme::WHITE)
                                                 .text_color(theme::BLACK)
                                         }

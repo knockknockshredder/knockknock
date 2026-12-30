@@ -10,14 +10,13 @@ use gpui_kit::component::button::Button;
 use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::component::Disableable as _;
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, AnyElement, AsyncWindowContext,
-    Context, Entity, FontWeight, IntoElement, KeyDownEvent, SharedString, Subscription, WeakEntity,
-    Window,
+    div, prelude::*, px, AnyElement, AsyncWindowContext, Context, Entity, FontWeight, IntoElement,
+    KeyDownEvent, SharedString, Subscription, WeakEntity, Window,
 };
 
 use self::submit::{Notes, Problem};
 use super::app::Shredder;
-use super::button::{focus_of, framed, ghost, ShimmerButton};
+use super::button::{focus_of, framed, ghost, red, ShimmerButton};
 use super::pin_entry::{PinEntry, Submitted};
 use super::session::{self, Failure, Gate};
 use super::theme;
@@ -615,13 +614,7 @@ impl Shredder {
             .items_center()
             .justify_center()
             .rounded(px(8.))
-            .border_2()
-            .border_color(theme::RED_LINE)
-            .bg(linear_gradient(
-                180.,
-                linear_color_stop(theme::RED_TOP, 0.),
-                linear_color_stop(theme::RED_BOTTOM, 1.),
-            ))
+            .map(|this| red(this, self.light, ready))
             .text_size(px(17.))
             .font_weight(FontWeight::BOLD)
             .focus_visible(|style| style.border_color(theme::WHITE))

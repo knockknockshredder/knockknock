@@ -4,9 +4,9 @@
 use gpui_kit::base::{A11yDisabledExt as _, TestSupportExt as _};
 use gpui_kit::component::button::{Button, ButtonCustomVariant, ButtonVariants as _};
 use gpui_kit::{
-    canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, App, BoxShadow,
-    ClickEvent, ElementId, FocusHandle, FontWeight, HighlightStyle, Role, SharedString, StyledText,
-    Window,
+    canvas, div, linear_color_stop, linear_gradient, point, prelude::*, px, App, Bounds, BoxShadow,
+    ClickEvent, ElementId, FocusHandle, FontWeight, HighlightStyle, Pixels, Role, SharedString,
+    StyledText, Window,
 };
 
 use super::shimmer::{self, Light};
@@ -55,6 +55,41 @@ pub fn solid(id: impl Into<ElementId>, label: &'static str, cx: &App) -> Button 
         .font_weight(FontWeight::BOLD)
         .accessibility_label(label)
         .child(label)
+}
+
+/// Paints over the whole of its parent.
+fn over(paint: impl Fn(&mut Window, Bounds<Pixels>) + 'static) -> impl IntoElement {
+    canvas(
+        |_, _, _| (),
+        move |bounds, _, window, _| paint(window, bounds),
+    )
+    .absolute()
+    .top_0()
+    .left_0()
+    .size_full()
+}
+
+/// The shimmering rim of its parent.
+pub fn rim(radius: f32, width: f32, light: Light, strength: f32) -> impl IntoElement {
+    over(move |window, bounds| {
+        shimmer::paint_rim(window, bounds, radius, width, light, strength);
+    })
+}
+
+/// The look of a button that destroys something. While it cannot be pressed
+/// its rim is plain: dimming the shimmer would show its joints.
+pub fn red<E: Styled + ParentElement>(button: E, light: Light, ready: bool) -> E {
+    let button = button.relative().bg(linear_gradient(
+        180.,
+        linear_color_stop(theme::RED_TOP, 0.),
+        linear_color_stop(theme::RED_BOTTOM, 1.),
+    ));
+    if !ready {
+        return button.border_2().border_color(theme::RED_LINE);
+    }
+    button.child(over(move |window, bounds| {
+        shimmer::paint_red_rim(window, bounds, 8., 2., light);
+    }))
 }
 
 /// The focus of a hand-made button, kept between frames.
@@ -178,18 +213,7 @@ impl RenderOnce for ShimmerButton {
             .text_size(px(19.))
             .font_weight(FontWeight::SEMIBOLD)
             .focus_visible(|style| style.border_2().border_color(theme::WHITE))
-            .child(
-                canvas(
-                    |_, _, _| (),
-                    move |bounds, _, window, _| {
-                        shimmer::paint_rim(window, bounds, 10., 2., light, strength);
-                    },
-                )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            )
+            .child(rim(10., 2., light, strength))
             // One line, however long the preset's name is.
             .child(
                 div()

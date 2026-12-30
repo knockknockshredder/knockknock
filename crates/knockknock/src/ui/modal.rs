@@ -4,8 +4,8 @@
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::component::FocusTrapElement as _;
 use gpui_kit::{
-    div, prelude::*, px, AnyElement, Context, Entity, Focusable as _, FontWeight, IntoElement,
-    KeyDownEvent, Role, SharedString, Window,
+    div, prelude::*, px, AnyElement, Context, Entity, ExternalPaths, Focusable as _, FontWeight,
+    IntoElement, KeyDownEvent, Role, SharedString, Window,
 };
 
 use super::add_panel::AddPanel;
@@ -180,6 +180,7 @@ impl Shredder {
                 self.render_rename(rename, window, cx),
             ),
         };
+        let takes_files = matches!(self.modal, Some(Modal::Add(_)));
         let card = div()
             .id("dialog-card")
             .role(Role::Dialog)
@@ -201,6 +202,11 @@ impl Shredder {
             .border_1()
             .border_color(theme::FRAME_LINE)
             .bg(theme::RESET_PANEL)
+            .when(takes_files, |this| {
+                this.group_drag_over::<ExternalPaths>("overlay", |style| {
+                    style.border_color(theme::WHITE)
+                })
+            })
             .child(content)
             .focus_trap("dialog", &self.modal_focus);
         Some(
@@ -212,6 +218,11 @@ impl Shredder {
                 .right_0()
                 .bottom_0()
                 .occlude()
+                .when(takes_files, |this| {
+                    this.group("overlay").on_drop(cx.listener(
+                        |this, paths: &ExternalPaths, _, cx| this.dropped(paths.paths(), cx),
+                    ))
+                })
                 .flex()
                 .justify_center()
                 .items_start()

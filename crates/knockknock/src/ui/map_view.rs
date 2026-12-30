@@ -3,8 +3,8 @@
 use std::rc::Rc;
 
 use gpui_kit::{
-    canvas, div, prelude::*, px, Bounds, ClickEvent, Context, IntoElement, MouseMoveEvent, Pixels,
-    Point, Role, SharedString, Window,
+    canvas, div, prelude::*, px, Bounds, ClickEvent, Context, DispatchPhase, IntoElement,
+    MouseMoveEvent, Pixels, Point, Role, SharedString, Window,
 };
 
 use super::app::Shredder;
@@ -27,10 +27,32 @@ impl Shredder {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        let width = f32::from(window.viewport_size().width).max(1.);
-        self.light.aim = (f32::from(at.x) / width).clamp(0., 1.);
         self.pointer = Some(at);
         self.request_frame(window, cx);
+    }
+    /// Lets the light follow the pointer wherever it is. A dialog keeps the
+    /// pointer from the elements behind it, so none of them can do this.
+    pub(super) fn render_light_guide(&self, cx: &Context<Self>) -> impl IntoElement {
+        let view = cx.entity().downgrade();
+        canvas(
+            |_, _, _| (),
+            move |_, _, window, _| {
+                window.on_mouse_event(move |event: &MouseMoveEvent, phase, window, cx| {
+                    if phase != DispatchPhase::Capture {
+                        return;
+                    }
+                    let width = f32::from(window.viewport_size().width).max(1.);
+                    let aim = (f32::from(event.position.x) / width).clamp(0., 1.);
+                    // The view may be gone while its last frame still listens.
+                    let _ = view.update(cx, |this, cx| {
+                        this.light.aim = aim;
+                        this.request_frame(window, cx);
+                    });
+                });
+            },
+        )
+        .absolute()
+        .size_0()
     }
     fn map_item_at(&self, at: Point<Pixels>) -> Option<usize> {
         let cache = self.map.borrow();

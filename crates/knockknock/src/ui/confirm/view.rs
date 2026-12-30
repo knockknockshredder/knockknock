@@ -9,12 +9,12 @@ use gpui_kit::component::scroll::{Scrollbar, ScrollbarMode};
 use gpui_kit::component::tooltip::Tooltip;
 use gpui_kit::component::FocusTrapElement as _;
 use gpui_kit::{
-    div, linear_color_stop, linear_gradient, prelude::*, px, uniform_list, AnyElement, ClickEvent,
-    Context, FocusHandle, FontWeight, IntoElement, KeyDownEvent, Role, ScrollStrategy,
-    SharedString, Window,
+    div, prelude::*, px, uniform_list, AnyElement, ClickEvent, Context, FocusHandle, FontWeight,
+    IntoElement, KeyDownEvent, Role, ScrollStrategy, SharedString, Window,
 };
 
 use super::super::app::Shredder;
+use super::super::button::red;
 use super::super::check::ShimmerCheck;
 use super::super::format;
 use super::super::theme;
@@ -405,17 +405,9 @@ impl Shredder {
                 } else {
                     label.into()
                 };
-                let button = action("confirm-delete", label, &confirm.delete_focus)
-                    .flex_grow(2.2)
-                    .border_2()
-                    .border_color(theme::RED_LINE)
-                    .bg(linear_gradient(
-                        180.,
-                        linear_color_stop(theme::RED_TOP, 0.),
-                        linear_color_stop(theme::RED_BOTTOM, 1.),
-                    ));
+                let button = action("confirm-delete", label, &confirm.delete_focus).flex_grow(2.2);
                 this.child(
-                    button
+                    red(button, self.light, ready)
                         .map(|this| {
                             if ready {
                                 this.on_click(cx.listener(

@@ -1,5 +1,6 @@
-//! The split light that follows the pointer over the map, the main button and
-//! checked checkboxes. Values are those of the design's `cells()` and `draw()`.
+//! The split light that follows the pointer over the map, the main button, the
+//! red buttons, the buttons of the add panel and checked checkboxes. Values are
+//! those of the design's `cells()` and `draw()`.
 
 use std::f32::consts::TAU;
 
@@ -154,6 +155,33 @@ pub fn paint_rim(
     light: Light,
     strength: f32,
 ) {
+    paint_rim_on(window, bounds, radius, width, light, |band| {
+        mix(theme::BLACK, band, strength)
+    });
+}
+
+/// The rim of a red button. Its dark bands are the button's own red, because
+/// black ones would look like gaps in the edge.
+pub fn paint_red_rim(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    radius: f32,
+    width: f32,
+    light: Light,
+) {
+    paint_rim_on(window, bounds, radius, width, light, |band| {
+        mix(theme::RED_TOP, band, band.g)
+    });
+}
+
+fn paint_rim_on(
+    window: &mut Window,
+    bounds: Bounds<Pixels>,
+    radius: f32,
+    width: f32,
+    light: Light,
+    color: impl Fn(Rgba) -> Rgba,
+) {
     // The stroke is centered on its path, so pull the path in by half a width.
     let inner = bounds.dilate(px(-width / 2.));
     let points = outline(inner, radius - width / 2.);
@@ -176,12 +204,8 @@ pub fn paint_rim(
         path.line_to(point(px(b.0 + ux), px(b.1 + uy)));
         if let Ok(path) = path.build() {
             // Whole periods around the outline, so there is no seam.
-            let color = mix(
-                theme::BLACK,
-                split_color(along - offset, SPLIT, RIM_GAIN, 0.),
-                strength,
-            );
-            window.paint_path(path, color);
+            let band = split_color(along - offset, SPLIT, RIM_GAIN, 0.);
+            window.paint_path(path, color(band));
         }
     }
 }

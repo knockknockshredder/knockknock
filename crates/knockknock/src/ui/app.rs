@@ -284,13 +284,10 @@ impl Render for Shredder {
             .bg(theme::BLACK)
             .relative()
             .text_color(theme::TEXT)
-            .line_height(gpui_kit::relative(1.3));
+            .line_height(gpui_kit::relative(1.3))
+            .child(self.render_light_guide(cx));
         if self.gate != Gate::Open {
-            // The main button shimmers here too.
             return root
-                .on_mouse_move(cx.listener(|this, event: &MouseMoveEvent, window, cx| {
-                    this.pointer_moved(event.position, window, cx);
-                }))
                 .child(self.render_title_bar(window, cx))
                 .child(self.render_gate(window, cx));
         }
