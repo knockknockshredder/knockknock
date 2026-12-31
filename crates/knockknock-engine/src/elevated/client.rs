@@ -212,7 +212,7 @@ impl<R: Read, W: Write> HelperSession<R, W> {
                     item: answered,
                     outcome,
                 } if answered == number => {
-                    answer::check(item.kind, &outcome, &seen)
+                    answer::check(&item.path, item.kind, &outcome, &seen)
                         .map_err(|why| format!("its answer was refused: {why}"))?;
                     return Ok(outcome);
                 }
@@ -344,7 +344,6 @@ fn unanswered(item: &HelperItem, why: &str) -> RootResultDto {
 }
 
 fn from_outcome(item: &HelperItem, outcome: Outcome) -> RootResultDto {
-    let path = item.path.to_string_lossy().into_owned();
     RootResultDto {
         root_removed: outcome.root_removed,
         files_overwritten: outcome.files_overwritten,
@@ -363,7 +362,7 @@ fn from_outcome(item: &HelperItem, outcome: Outcome) -> RootResultDto {
             .failures
             .into_iter()
             .map(|failure| FileFailureDto {
-                path: path.clone(),
+                path: failure.path,
                 reason: failure.reason,
                 content_overwritten: failure.content_overwritten,
                 detail: failure.detail,

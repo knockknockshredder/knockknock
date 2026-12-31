@@ -2,7 +2,9 @@
 //! claim more than the messages before it showed.
 
 use super::wire::Outcome;
+use crate::shredder::journal;
 use crate::shredder::types::{RecoverableReason, RootStatus, TargetKind, WriteCheckOutcome};
+use std::path::Path;
 
 /// What the app saw while the item was handled.
 #[derive(Debug, Default)]
@@ -15,7 +17,31 @@ pub(super) struct Seen {
     pub record_refused: bool,
 }
 
-pub(super) fn check(kind: TargetKind, outcome: &Outcome, seen: &Seen) -> Result<(), &'static str> {
+/// Whether `path` is the item, or a name this program gives in its folder.
+fn names(item: &Path, path: &str) -> bool {
+    let shown = item.to_string_lossy();
+    let named = Path::new(path);
+    path == shown
+        || (named.parent() == Path::new(shown.as_ref()).parent()
+            && named
+                .file_name()
+                .and_then(journal::generated_number)
+                .is_some())
+}
+
+pub(super) fn check(
+    item: &Path,
+    kind: TargetKind,
+    outcome: &Outcome,
+    seen: &Seen,
+) -> Result<(), &'static str> {
+    if !outcome
+        .failures
+        .iter()
+        .all(|failure| names(item, &failure.path))
+    {
+        return Err("a failure for something else than the item");
+    }
     let file = kind == TargetKind::File;
     let files = [
         outcome.files_overwritten,

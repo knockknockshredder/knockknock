@@ -160,6 +160,8 @@ pub(super) struct Outcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Failure {
+    /// The item, or the name it was given before it was to be removed.
+    pub path: String,
     pub reason: FailureReason,
     pub content_overwritten: bool,
     pub detail: String,

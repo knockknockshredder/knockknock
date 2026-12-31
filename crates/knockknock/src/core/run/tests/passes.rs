@@ -152,3 +152,30 @@ fn a_failed_file_a_stopped_pass_did_not_reach_is_not_counted_as_not_started_too(
     assert_eq!(result.files_failed, 2, "{result:?}");
     assert_eq!(result.files_not_started, 1, "{result:?}");
 }
+
+/// The helper's failure can name the file by the name it was given.
+#[test]
+fn a_renamed_file_the_helper_and_a_normal_pass_failed_on_is_listed_once() {
+    let renamed = ".knockknock-000000000000000000000000000000ab";
+    let left = Left::with(&[renamed]);
+    let (item, renamed) = (left.path("a"), left.path(renamed));
+    let mut of_helper = left.pass(RootStatus::Failed, &[&renamed], 1);
+    of_helper.requested_path = item.to_string_lossy().into_owned();
+    of_helper.kind = TargetKind::File;
+    let first = left.pass(RootStatus::Failed, &[&renamed], 1);
+
+    let result = left.merged(vec![of_helper.clone()], first, None, known(&[&item], &[]));
+
+    assert_eq!(failed(&result), [renamed.clone()]);
+    assert_eq!(result.files_failed, 1, "{result:?}");
+
+    // A normal pass stopped before it got there counts it as left.
+    let mut stopped = left.pass(RootStatus::NotStarted, &[], 0);
+    stopped.files_not_started = 1;
+    let result = left.merged(vec![of_helper], stopped, None, known(&[&item], &[]));
+    assert_eq!(
+        (result.files_failed, result.files_not_started),
+        (1, 0),
+        "{result:?}"
+    );
+}

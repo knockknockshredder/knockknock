@@ -6,7 +6,9 @@ use crate::elevated::wire::{self, Outcome, Progress, Reply};
 use crate::elevated::{HelperSession, Prepared};
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::progress::NoopProgressReporter;
-use crate::shredder::types::{BatchRootResult, RootStatus, TargetKind, WriteCheckOutcome};
+use crate::shredder::types::{
+    BatchRootResult, FailureReason, RootStatus, TargetKind, WriteCheckOutcome,
+};
 
 /// A session with two files and a helper that only says `replies`, then ends.
 fn scripted(replies: Vec<Reply>) -> Session {
@@ -265,4 +267,47 @@ fn the_items_without_an_answer_are_named_and_the_answered_ones_are_not() {
 
     let second = made_up("b", TargetKind::File).path;
     assert_eq!(session.unanswered(), [second]);
+}
+
+/// A file whose removal and rename back both failed has another name now.
+fn failed_under(path: &std::path::Path) -> Vec<Reply> {
+    let outcome = Outcome {
+        status: RootStatus::Failed,
+        root_removed: false,
+        files_overwritten: 0,
+        files_failed: 1,
+        failures: vec![wire::Failure {
+            path: path.to_string_lossy().into_owned(),
+            reason: FailureReason::Io,
+            content_overwritten: true,
+            detail: "it keeps the new name".to_string(),
+        }],
+        ..success()
+    };
+    vec![Reply::Ready, Reply::Done { item: 0, outcome }]
+}
+
+#[test]
+fn a_failure_names_the_item_or_the_name_it_was_given_and_nothing_else() {
+    let item = made_up("a", TargetKind::File).path;
+    let renamed = item.with_file_name(".knockknock-000000000000000000000000000000ab");
+    for path in [&item, &renamed] {
+        let (result, _) = run(failed_under(path));
+        let failure = &super::by_id(&result, "a").failures[0];
+        assert_eq!(failure.path, path.to_string_lossy());
+        assert!(failure.content_overwritten);
+    }
+    for path in [
+        item.with_file_name("neighbour"),
+        renamed
+            .parent()
+            .unwrap()
+            .join("below")
+            .join(renamed.file_name().unwrap()),
+    ] {
+        let (result, _) = run(failed_under(&path));
+        unanswered(&result, "a");
+        let failure = &super::by_id(&result, "a").failures[0];
+        assert_eq!(failure.path, item.to_string_lossy(), "{path:?}");
+    }
 }

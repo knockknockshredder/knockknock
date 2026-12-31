@@ -258,6 +258,8 @@ fn failures(
         let folder = known.folder_items.contains(item);
         let silent = known.unanswered.contains(item);
         for failure in &result.failures {
+            // The item, or the name it was given before it was to be removed.
+            let failed = Path::new(&failure.path);
             let superseded = if silent {
                 folder && last_removed_root
             } else if folder {
@@ -265,7 +267,7 @@ fn failures(
                     || last_removed_root
                     || (failure.reason == FailureReason::NotFound && gone(item))
             } else {
-                names(item) || known.deleted.contains_key(item)
+                names(item) || names(failed) || known.deleted.contains_key(item)
             };
             if superseded {
                 continue;
@@ -275,7 +277,7 @@ fn failures(
             // it already.
             if !folder && !names(item) {
                 files_failed += 1;
-                added_and_there += u64::from(!gone(item));
+                added_and_there += u64::from(!gone(failed));
             }
         }
     }

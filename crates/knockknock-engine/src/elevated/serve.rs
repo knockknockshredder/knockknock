@@ -173,6 +173,7 @@ fn delete(run: &mut ExactRun<'_>, item: &Item, chosen: &Path) -> Outcome {
             .failures
             .into_iter()
             .map(|failure| wire::Failure {
+                path: failure.path,
                 reason: failure.reason,
                 content_overwritten: failure.content_overwritten,
                 detail: failure.detail,
