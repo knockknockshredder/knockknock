@@ -166,7 +166,7 @@ fn a_renamed_file_the_helper_and_a_normal_pass_failed_on_is_listed_once() {
 
     let result = left.merged(vec![of_helper.clone()], first, None, known(&[&item], &[]));
 
-    assert_eq!(failed(&result), [renamed.clone()]);
+    assert_eq!(failed(&result), std::slice::from_ref(&renamed));
     assert_eq!(result.files_failed, 1, "{result:?}");
 
     // A normal pass stopped before it got there counts it as left.
