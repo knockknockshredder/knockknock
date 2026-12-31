@@ -75,6 +75,10 @@ pub struct ProtectedLocations {
     pub app: Vec<PathBuf>,
     /// Folders for every account inside a protected users folder.
     pub shared: Vec<PathBuf>,
+    /// Folders that stay, with every folder above them, while their contents
+    /// are open to whatever the other rules allow. Unlike `home` they exempt
+    /// nothing, so they can come from someone else.
+    pub(crate) kept: Vec<PathBuf>,
     pub(crate) identities: HashMap<Identity, Marks>,
     /// The mount table; empty where paths are not views into a filesystem.
     pub(crate) mounts: Vec<Mount>,
@@ -217,7 +221,12 @@ impl ProtectedLocations {
         {
             return Some(Rule::MountRoot);
         }
-        if self.home.iter().any(|home| within(home, path, fold)) {
+        if self
+            .home
+            .iter()
+            .chain(&self.kept)
+            .any(|home| within(home, path, fold))
+        {
             return Some(Rule::Home);
         }
         // As in `Place::inside`, for text.
@@ -326,6 +335,11 @@ impl ProtectedLocations {
         for path in &self.app {
             mark(path, |marks| marks.app = true)?;
         }
+        for path in &self.kept {
+            for kept in path.ancestors() {
+                mark(kept, |marks| marks.above_home = true)?;
+            }
+        }
         for path in &self.shared {
             // Without its identity the folder only stays protected.
             let _ = mark(path, |marks| marks.shared = true);
@@ -391,6 +405,7 @@ impl ProtectedLocations {
         ProtectedLocations {
             system: positions(&self.system),
             app: positions(&self.app),
+            kept: positions(&self.kept),
             home,
             shared: self
                 .shared
@@ -502,9 +517,45 @@ impl ProtectedLocations {
             .map_err(detection_error)
     }
 
+    /// Also protect `homes` and everything above them, and `folders` with
+    /// their contents. Only ever refuses more. Call before the identities are
+    /// recorded.
+    pub(crate) fn with_kept(
+        mut self,
+        homes: &[PathBuf],
+        folders: &[PathBuf],
+    ) -> Result<Self, ShredError> {
+        self.kept
+            .extend(with_resolved(homes.to_vec(), resolve).map_err(detection_error)?);
+        self.app
+            .extend(with_resolved(folders.to_vec(), resolve).map_err(detection_error)?);
+        Ok(self)
+    }
+
     /// The protected locations of this computer.
     pub fn detect() -> Result<Self, ShredError> {
-        let home = account_home().map_err(detection_error)?;
+        Self::detect_for(None, &[], &[])
+    }
+
+    /// The protected locations as the account `user` has them, for a process
+    /// that runs as another one, together with `homes` and `folders` as in
+    /// `with_kept`. Windows has no user numbers and always takes its own.
+    pub(crate) fn detect_for(
+        user: Option<u32>,
+        homes: &[PathBuf],
+        folders: &[PathBuf],
+    ) -> Result<Self, ShredError> {
+        #[cfg(unix)]
+        let home = match user {
+            Some(user) => home_of(user),
+            None => account_home(),
+        };
+        #[cfg(windows)]
+        let home = {
+            let _ = user;
+            account_home()
+        };
+        let home = home.map_err(detection_error)?;
         let mounts = mounts().map_err(detection_error)?;
         let mut locations = Self::from_paths(
             system_paths(&home, &mounts.0).map_err(detection_error)?,
@@ -516,7 +567,7 @@ impl ProtectedLocations {
         if cfg!(target_os = "macos") {
             locations.shared = vec![PathBuf::from("/Users/Shared")];
         }
-        locations.recorded_on(mounts)
+        locations.with_kept(homes, folders)?.recorded_on(mounts)
     }
 
     /// The protected locations from the names the system reports. Each
@@ -1065,6 +1116,12 @@ pub(crate) fn account_home() -> io::Result<PathBuf> {
 /// The home of this account, from the account database rather than `HOME`.
 #[cfg(unix)]
 pub(crate) fn account_home() -> io::Result<PathBuf> {
+    // SAFETY: getuid takes no arguments and cannot fail.
+    home_of(unsafe { libc::getuid() })
+}
+
+#[cfg(unix)]
+fn home_of(user: u32) -> io::Result<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
 
@@ -1077,7 +1134,7 @@ pub(crate) fn account_home() -> io::Result<PathBuf> {
         // are all writable for the duration of the call.
         let status = unsafe {
             libc::getpwuid_r(
-                libc::getuid(),
+                user,
                 record.as_mut_ptr(),
                 buffer.as_mut_ptr().cast(),
                 buffer.len(),
