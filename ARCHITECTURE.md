@@ -96,11 +96,15 @@ crates/
 │       │   ├── work.rs
 │       │   └── mod.rs
 │       └── main.rs
+├── knockknock-helper/
+│   └── src/
+│       └── main.rs
 └── knockknock-engine/
     └── src/
         ├── browser/
         ├── cleanup/
         ├── drive/
+        ├── elevated/
         ├── erase/
         ├── shredder/
         ├── trash/
@@ -644,6 +648,17 @@ The rule follows what the engine opens each entry with:
 * **Linux and macOS** - folders on the way need read and search; a folder's entries need write on it (the engine first gives a folder it deletes the owner's write bit) and respect the sticky bit; a file needs read and write after the same change. Checked with `faccessat` for the effective user. What root could not delete either is left out: read-only file systems, immutable and append-only entries, System Integrity Protection, hard-linked and special files, and files without the owner's write bit that belong to neither this user nor root. Nothing is looked for when running as root.
 
 Links are not followed and other volumes are not entered. An entry whose permissions cannot be read is not counted, so the number can be too low. Being counted does not mean administrator rights are enough to delete it.
+
+### Administrator helper (not started by the application yet)
+
+`knockknock-engine::elevated` is the part of a one-time helper that deletes reviewed items with rights the application does not have. `knockknock-helper` is the same as a small program for Linux and macOS, on standard input and output. The application does not build, ship or start it yet.
+
+* One request per start, bound to it by its SHA-256. Unknown fields and versions, extra data and requests over the size and item limits are refused.
+* A request lists items with the volume and file number found for them. An item that is no longer that one is refused. A folder is never walked: it is removed only if it is empty.
+* Items run through the root execution path above with system protection always on. The application can add protected homes and folders, never remove one.
+* The helper writes no journal file. It sends each crash record to the application before the first byte of a file is written; without the acknowledgement the file is not touched. A file in a folder whose path is not text gets no record and is removed under its own name.
+* The application accepts a result only as far as the messages before it show it. An item without an accepted answer is reported as failed, with its content not known.
+* Stop is taken between items. A closed channel lets the current file finish and starts nothing more.
 
 ## Tray and Notifications
 

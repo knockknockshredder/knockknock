@@ -4262,10 +4262,20 @@ dependencies = [
  "rustix",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "tempfile",
  "thiserror 1.0.69",
  "windows 0.59.0",
  "windows-sys 0.59.0",
+]
+
+[[package]]
+name = "knockknock-helper"
+version = "0.8.0"
+dependencies = [
+ "knockknock-engine",
+ "libc",
+ "tempfile",
 ]
 
 [[package]]

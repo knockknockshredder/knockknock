@@ -2,7 +2,7 @@ use super::{OpenFileShredder, Removal, SecureTreeIo};
 use crate::shredder::cancel::CancellationToken;
 use crate::shredder::engine::OverwriteState;
 use crate::shredder::errors::ShredError;
-use crate::shredder::journal::{self, JournalEntry, JournalStore};
+use crate::shredder::journal::{self, JournalEntry, JournalStore, RenameRecords};
 use crate::shredder::policy::{Place, Protection};
 use crate::shredder::storage;
 use crate::shredder::traits::{FileStep, ProgressReporter};
@@ -192,6 +192,8 @@ pub(crate) fn execute_roots(
         parent: None,
         skip: HashSet::new(),
         skip_identities: HashSet::new(),
+        exact: false,
+        expected: None,
     };
     let mut results: Vec<Option<RootResultDto>> = roots.iter().map(|_| None).collect();
     let mut walked: Vec<Option<NodeIdentity>> = vec![None; roots.len()];
@@ -202,6 +204,7 @@ pub(crate) fn execute_roots(
             run.fail_root(
                 &mut tally,
                 request,
+                Path::new(&request.path),
                 &ShredError::refused(FailureReason::DuplicateTarget, "the same path twice"),
             );
             results[index] = Some(tally.finish(request, false, false, None));
@@ -224,7 +227,7 @@ pub(crate) fn execute_roots(
             .iter()
             .filter_map(|&nested| results[nested].as_ref().map(|result| result.status))
             .max();
-        let outcome = run.root(request, &mut tally);
+        let outcome = run.root(request, Path::new(&request.path), &mut tally);
         walked[index] = outcome.identity;
         results[index] =
             Some(tally.finish(request, outcome.root_removed, outcome.on_ssd, inherited));
@@ -237,9 +240,62 @@ pub(crate) fn execute_roots(
     }
 }
 
+/// Deletes reviewed items one at a time: each only while it is still the item
+/// with the expected identity, and a folder only when it is empty. Nothing is
+/// walked, and a file is not written before its crash record is stored.
+pub(crate) struct ExactRun<'a>(Run<'a>);
+
+impl<'a> ExactRun<'a> {
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) fn new(
+        policy: DeletionPolicy,
+        protection: &'a Protection,
+        io: &'a dyn SecureTreeIo,
+        file_shredder: &'a dyn OpenFileShredder,
+        journal: &'a dyn RenameRecords,
+        progress: &'a dyn ProgressReporter,
+        cancel: &'a CancellationToken,
+        classify_media: &'a dyn Fn(&Path) -> Result<MediaType, ShredError>,
+    ) -> Self {
+        Self(Run {
+            policy,
+            protection,
+            io,
+            file_shredder,
+            journal,
+            progress,
+            cancel,
+            classify_media,
+            media: HashMap::new(),
+            parent: None,
+            skip: HashSet::new(),
+            skip_identities: HashSet::new(),
+            exact: true,
+            expected: None,
+        })
+    }
+
+    /// `path` is what is opened; the request's own path only names the item in
+    /// the result. `expected` is its volume and file number.
+    pub(crate) fn delete(
+        &mut self,
+        request: &ExecuteRootRequest,
+        path: &Path,
+        expected: (u64, u128),
+    ) -> RootResultDto {
+        self.0.expected = Some(expected);
+        let mut tally = Tally::default();
+        let outcome = self.0.root(request, path, &mut tally);
+        // Someone else may delete the folder next, and an open handle can keep
+        // it there on Windows.
+        self.0.release_parent();
+        tally.finish(request, outcome.root_removed, outcome.on_ssd, None)
+    }
+}
+
 /// An identifier for one run. It only tells runs apart, so a failed random
 /// source leaves it zeroed instead of stopping the deletion.
-fn new_run_id() -> String {
+pub(crate) fn new_run_id() -> String {
     let mut bytes = [0u8; 16];
     let _ = getrandom::getrandom(&mut bytes);
     format!("{:032x}", u128::from_ne_bytes(bytes))
@@ -457,6 +513,9 @@ struct FailedRemoval {
     settled: bool,
 }
 
+/// The name a file gets before it is removed, and its crash record.
+type Record = (OsString, JournalEntry);
+
 /// An overwritten file that still has to be renamed and unlinked.
 struct Queued {
     path: PathBuf,
@@ -473,6 +532,8 @@ struct Queued {
     overwritten: bool,
     /// Why the content may be recoverable even after a confirmed removal.
     reason: Option<RecoverableReason>,
+    /// Stored before the overwrite, in an exact run.
+    record: Option<Record>,
 }
 
 /// What one selected root's run established.
@@ -522,7 +583,7 @@ struct Run<'a> {
     protection: &'a Protection,
     io: &'a dyn SecureTreeIo,
     file_shredder: &'a dyn OpenFileShredder,
-    journal: &'a JournalStore,
+    journal: &'a dyn RenameRecords,
     progress: &'a dyn ProgressReporter,
     cancel: &'a CancellationToken,
     classify_media: &'a dyn Fn(&Path) -> Result<MediaType, ShredError>,
@@ -534,6 +595,10 @@ struct Run<'a> {
     skip: HashSet<PathKey>,
     /// The same roots by item identity, for another spelling of the name.
     skip_identities: HashSet<NodeIdentity>,
+    /// Only the selected items themselves, as in [`ExactRun`].
+    exact: bool,
+    /// The identity the current root must have.
+    expected: Option<(u64, u128)>,
 }
 
 impl Run<'_> {
@@ -609,8 +674,13 @@ impl Run<'_> {
             .map_err(protected)
     }
 
-    fn fail_root(&self, tally: &mut Tally, request: &ExecuteRootRequest, error: &ShredError) {
-        let path = Path::new(&request.path);
+    fn fail_root(
+        &self,
+        tally: &mut Tally,
+        request: &ExecuteRootRequest,
+        path: &Path,
+        error: &ShredError,
+    ) {
         if request.kind == TargetKind::File {
             self.fail_file(tally, path, error, false);
         } else {
@@ -630,17 +700,21 @@ impl Run<'_> {
     }
 
     /// Open, check and delete one selected root.
-    fn root(&mut self, request: &ExecuteRootRequest, tally: &mut Tally) -> RootOutcome {
-        let path = PathBuf::from(&request.path);
-        if let Err(error) = validate_root_path(&path, self.protection) {
-            self.fail_root(tally, request, &error);
+    fn root(
+        &mut self,
+        request: &ExecuteRootRequest,
+        path: &Path,
+        tally: &mut Tally,
+    ) -> RootOutcome {
+        if let Err(error) = validate_root_path(path, self.protection) {
+            self.fail_root(tally, request, path, &error);
             return RootOutcome::not_walked();
         }
         // A filesystem root has no containing directory: it is opened itself
         // and, being a mount root, never renamed or removed.
         let (parent_path, name) = match (path.parent(), path.file_name()) {
             (Some(parent), Some(name)) => (parent, Some(name)),
-            _ => (path.as_path(), None),
+            _ => (path, None),
         };
         let (parent, parent_identity, place) = match self.open_parent(parent_path) {
             Ok(parent) => parent,
@@ -649,15 +723,18 @@ impl Run<'_> {
                 return RootOutcome::not_walked();
             }
             Err(error) => {
-                self.fail_root(tally, request, &error);
+                self.fail_root(tally, request, path, &error);
                 return RootOutcome::not_walked();
             }
         };
         // Walking a filesystem root counts what a cancellation leaves.
         if let (true, Some(name)) = (self.cancel.is_cancelled(), name) {
             tally.stopped = true;
-            tally.files_not_started +=
-                self.count(parent, parent_identity.mount_id(), name, &path, 0);
+            tally.files_not_started += if self.exact {
+                u64::from(request.kind == TargetKind::File)
+            } else {
+                self.count(parent, parent_identity.mount_id(), name, path, 0)
+            };
             return RootOutcome::not_walked();
         }
 
@@ -668,14 +745,14 @@ impl Run<'_> {
         let node = match inspected {
             Ok(node) => node,
             Err(error) => {
-                self.fail_root(tally, request, &error);
+                self.fail_root(tally, request, path, &error);
                 return RootOutcome::not_walked();
             }
         };
         let within = place;
         let checked = self.check_root(
             request,
-            &path,
+            path,
             &node,
             parent,
             parent_identity,
@@ -697,7 +774,7 @@ impl Run<'_> {
                         parent,
                         node,
                         identity,
-                        path: &path,
+                        path,
                         depth: 0,
                         stable_ids,
                         volume,
@@ -715,7 +792,7 @@ impl Run<'_> {
                 }
             }
             Err(error) => {
-                self.fail_root(tally, request, &error);
+                self.fail_root(tally, request, path, &error);
                 RootOutcome::not_walked()
             }
         };
@@ -738,6 +815,16 @@ impl Run<'_> {
         filesystem_root: bool,
     ) -> Result<(NodeIdentity, bool, bool, Place, bool), ShredError> {
         let identity = self.io.identity(node)?;
+        // On the handle every later step uses or is compared with.
+        if self
+            .expected
+            .is_some_and(|expected| expected != (identity.mount_id(), identity.id()))
+        {
+            return Err(ShredError::refused(
+                FailureReason::Changed,
+                "not the item that was reviewed",
+            ));
+        }
         validate_root_kind(request.kind, identity.kind())?;
         let mount_crossing = filesystem_root || identity.mount_id() != parent_identity.mount_id();
         let stable_ids = self.io.has_stable_ids(&parent)?;
@@ -902,6 +989,15 @@ impl Run<'_> {
                 return Presence::Left;
             }
         };
+
+        if self.exact && !names.is_empty() {
+            tally.fail(
+                item.path,
+                &ShredError::refused(FailureReason::FolderNotEmpty, "the folder is not empty"),
+                false,
+            );
+            return Presence::Left;
+        }
 
         let mut leftovers = false;
         // One journal write and two folder syncs serve all of its files.
@@ -1119,6 +1215,44 @@ impl Run<'_> {
             self.fail_file(tally, item.path, &error, false);
             return Presence::Left;
         }
+        let mut record = match self.reserve_record(item) {
+            Ok(record) => record,
+            Err(error) => {
+                self.fail_file(tally, item.path, &error, false);
+                return Presence::Left;
+            }
+        };
+        let presence = self.overwrite_file(item, queue, tally, &mut record);
+        // Never used: the file kept its name.
+        if let Some((_, entry)) = record {
+            if let Err(error) = self.journal.clear_all(&[entry]) {
+                self.progress.on_warning(item.path, &error.to_string());
+            }
+        }
+        presence
+    }
+
+    /// In an exact run the record is stored before the first byte is written,
+    /// so that a file whose record is not accepted stays untouched. A name that
+    /// is no text fits no record and is handled as in any run.
+    fn reserve_record(&self, item: &Item<'_>) -> Result<Option<Record>, ShredError> {
+        let folder = item.path.parent().unwrap_or(item.path);
+        if !self.exact || !item.stable_ids || folder.to_str().is_none() {
+            return Ok(None);
+        }
+        self.record_names(item.parent, folder, &[(item.path, item.identity)])
+            .map(|mut records| records.pop())
+            .map_err(|why| ShredError::refused(FailureReason::Io, why))
+    }
+
+    /// The rest of [`Run::file`], once nothing refuses the file up front.
+    fn overwrite_file(
+        &self,
+        item: &Item<'_>,
+        queue: Option<&mut Vec<Queued>>,
+        tally: &mut Tally,
+        record: &mut Option<Record>,
+    ) -> Presence {
         let read_only = match self.io.clear_read_only(&item.node) {
             Ok(cleared) => cleared,
             Err(error) => {
@@ -1182,6 +1316,7 @@ impl Run<'_> {
             read_only,
             overwritten,
             reason,
+            record: record.take(),
         };
         match queue {
             // Restoring a read-only state needs the handle that cleared it.
@@ -1301,7 +1436,18 @@ impl Run<'_> {
             return Presence::Gone;
         };
         let folder = first.path.parent().unwrap_or(&first.path);
-        let outcomes = match self.record_names(parent, folder, files) {
+        let reserved: Option<Vec<Record>> = files.iter().map(|file| file.record.clone()).collect();
+        let records = reserved.map_or_else(
+            || {
+                let named: Vec<_> = files
+                    .iter()
+                    .map(|file| (file.path.as_path(), file.identity))
+                    .collect();
+                self.record_names(parent, folder, &named)
+            },
+            Ok,
+        );
+        let outcomes = match records {
             Ok(records) => self.unlink_recorded(parent, files, &records),
             Err(why) => self.unlink_unrecorded(parent, files, &why),
         };
@@ -1341,18 +1487,17 @@ impl Run<'_> {
         &self,
         parent: DirHandle,
         folder: &Path,
-        files: &[Queued],
-    ) -> Result<Vec<(OsString, JournalEntry)>, String> {
+        files: &[(&Path, NodeIdentity)],
+    ) -> Result<Vec<Record>, String> {
         let parent_identity = self
             .io
             .identity(&parent.as_node())
             .map_err(|error| error.to_string())?;
         let records = files
             .iter()
-            .map(|file| {
+            .map(|&(path, identity)| {
                 // A leftover from an earlier run already has its generated name.
-                let name = file
-                    .path
+                let name = path
                     .file_name()
                     .filter(|name| journal::generated_number(name).is_some())
                     .map(OsStr::to_os_string)
@@ -1362,8 +1507,8 @@ impl Run<'_> {
                     folder,
                     parent_identity,
                     &name,
-                    file.identity,
-                    file.identity.kind(),
+                    identity,
+                    identity.kind(),
                 )
                 .map_err(|error| error.to_string())?;
                 Ok((name, entry))

@@ -13,6 +13,7 @@ disposable-tests = []
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
 thiserror = "1"
 getrandom = "0.2"
 chacha20 = "0.9"

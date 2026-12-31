@@ -207,6 +207,23 @@ impl JournalIo for FsJournalIo {
     }
 }
 
+/// Where the records of a rename are kept while it is under way.
+pub(crate) trait RenameRecords {
+    /// Make every record durable. Nothing may be renamed on an error.
+    fn append_all(&self, added: &[JournalEntry]) -> Result<(), JournalError>;
+    fn clear_all(&self, cleared: &[JournalEntry]) -> Result<(), JournalError>;
+}
+
+impl RenameRecords for JournalStore {
+    fn append_all(&self, added: &[JournalEntry]) -> Result<(), JournalError> {
+        JournalStore::append_all(self, added)
+    }
+
+    fn clear_all(&self, cleared: &[JournalEntry]) -> Result<(), JournalError> {
+        JournalStore::clear_all(self, cleared)
+    }
+}
+
 pub struct JournalStore {
     path: PathBuf,
     io: Arc<dyn JournalIo>,
