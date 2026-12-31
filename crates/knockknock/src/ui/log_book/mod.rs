@@ -322,6 +322,12 @@ impl LogBook {
             RunEvent::WithoutAdminRights(reason) => {
                 self.push_text(super::report::admin_rights_log_line(reason));
             }
+            RunEvent::AdminRightsGiven => {
+                self.push_text("Administrator rights given".to_owned());
+            }
+            RunEvent::DeletedWithAdminRights { files, folders } => {
+                self.push_text(with_admin_rights_text(*files, *folders));
+            }
             RunEvent::CleaningUp => {
                 self.push_text("Cleaning free space".to_owned());
             }
@@ -508,6 +514,18 @@ fn started_text(
     } else {
         format!("Started: {}", parts.join(", "))
     }
+}
+
+fn with_admin_rights_text(files: u64, folders: u64) -> String {
+    let mut parts = Vec::new();
+    // A count of 0 files is said when there is nothing else to say.
+    if files > 0 || folders == 0 {
+        parts.push(format::files(files));
+    }
+    if folders > 0 {
+        parts.push(format::plural(folders, "folder"));
+    }
+    format!("Deleted with administrator rights: {}", parts.join(", "))
 }
 
 fn finished_text(finished: &Finished, stopped: bool) -> String {

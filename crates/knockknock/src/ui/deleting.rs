@@ -249,6 +249,8 @@ impl Shredder {
                     | RunEvent::Progress { .. }
                     | RunEvent::Warning { .. }
                     | RunEvent::WaitingForPermission
+                    | RunEvent::AdminRightsGiven
+                    | RunEvent::DeletedWithAdminRights { .. }
                     | RunEvent::CleaningUp => {}
                 }
             }

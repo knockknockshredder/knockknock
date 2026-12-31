@@ -81,6 +81,14 @@ pub enum RunEvent {
     /// The helper was not started, or took no request: what needs the rights is
     /// left to the normal run.
     WithoutAdminRights(NoAdminRights),
+    /// The helper runs with administrator rights and took the request.
+    AdminRightsGiven,
+    /// The helper is done. Only what it confirmed is counted; the rest is
+    /// among the results like any other failure.
+    DeletedWithAdminRights {
+        files: u64,
+        folders: u64,
+    },
     /// A Stop was accepted.
     Stopping,
     /// The deletion is over and the free-space cleanup begins. An

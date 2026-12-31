@@ -982,6 +982,29 @@ fn last_paths(book: &LogBook) -> Vec<String> {
 }
 
 #[test]
+fn the_log_says_what_was_deleted_with_administrator_rights() {
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::AdminRightsGiven);
+    for (files, folders) in [(2, 1), (1, 0), (0, 3), (0, 0)] {
+        book.apply(&RunEvent::DeletedWithAdminRights { files, folders });
+    }
+    let lines: Vec<String> = plain_lines(&book)
+        .iter()
+        .map(|line| line.render(PathDisplay::Full))
+        .collect();
+    assert_eq!(
+        lines,
+        [
+            "Administrator rights given",
+            "Deleted with administrator rights: 2 files, 1 folder",
+            "Deleted with administrator rights: 1 file",
+            "Deleted with administrator rights: 3 folders",
+            "Deleted with administrator rights: 0 files",
+        ]
+    );
+}
+
+#[test]
 fn waiting_for_permission_and_without_admin_rights_lines() {
     use crate::core::admin_helper::Unavailable;
     use crate::core::elevation;

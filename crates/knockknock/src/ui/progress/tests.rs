@@ -1350,6 +1350,14 @@ fn waiting_for_permission_stays_stopping_after_stop() {
 }
 
 #[test]
+fn given_admin_rights_clear_waiting() {
+    let mut p = RunProgress::new(vec![item("C:/a", Kind::File, 1)]);
+    p.apply(&RunEvent::WaitingForPermission);
+    p.apply(&RunEvent::AdminRightsGiven);
+    assert!(!p.waiting_for_permission());
+}
+
+#[test]
 fn without_admin_rights_clears_waiting() {
     let mut p = RunProgress::new(vec![item("C:/a", Kind::File, 1)]);
     p.apply(&RunEvent::Started {

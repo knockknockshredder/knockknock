@@ -342,6 +342,24 @@ fn without_rights(events: &[RunEvent]) -> Vec<&NoStart> {
         .collect()
 }
 
+/// The files and folders said to be deleted with the rights, once for each time
+/// they were given.
+fn with_rights(events: &[RunEvent]) -> Vec<(u64, u64)> {
+    let said: Vec<_> = events
+        .iter()
+        .filter_map(|event| match event {
+            RunEvent::DeletedWithAdminRights { files, folders } => Some((*files, *folders)),
+            _ => None,
+        })
+        .collect();
+    let given = events
+        .iter()
+        .filter(|event| matches!(event, RunEvent::AdminRightsGiven))
+        .count();
+    assert_eq!(given, said.len());
+    said
+}
+
 /// The one result of a chosen item.
 fn result_of<'a>(finished: &'a Finished, path: &Path) -> &'a RootResultDto {
     let found: Vec<_> = reported(finished)
@@ -466,6 +484,7 @@ fn a_declined_or_failed_start_is_said_and_the_normal_run_goes_on() {
         let events = fixture.run_with_rights();
 
         assert_eq!((fixture.helper().started, waited(&events)), (1, 1));
+        assert!(with_rights(&events).is_empty());
         let reasons: Vec<String> = without_rights(&events)
             .iter()
             .map(|why| format!("{why:?}"))
@@ -513,6 +532,7 @@ fn a_chosen_file_is_deleted_by_the_helper() {
 
     assert!(!needy.exists() && !plain.exists());
     assert_eq!(waited(&events), 1);
+    assert_eq!(with_rights(&events), [(1, 0)]);
     assert!(without_rights(&events).is_empty());
     assert!(matches!(events[0], RunEvent::Started { files: 2, .. }));
     assert_eq!(item_events(&events), 2);
@@ -562,6 +582,7 @@ fn a_chosen_folder_that_needs_the_rights_is_removed_once_it_is_empty() {
     let events = fixture.run_with_rights();
 
     assert!(!folder.exists());
+    assert_eq!(with_rights(&events), [(0, 1)]);
     let finished = finished(&events);
     gone_for_good(result_of(finished, &folder));
     assert_eq!(files_of(result_of(finished, &folder)), 1);
@@ -587,6 +608,7 @@ fn alternating_rights_are_all_reached() {
     let events = fixture.run_with_rights();
 
     assert!(!folder.exists(), "{events:?}");
+    assert_eq!(with_rights(&events), [(1, 1)]);
     let finished = finished(&events);
     let result = result_of(finished, &folder);
     gone_for_good(result);
@@ -671,6 +693,7 @@ fn a_file_without_an_answer_stays_failed_also_when_it_is_gone() {
     let events = fixture.run_with_rights();
 
     assert!(!file.exists());
+    assert_eq!(with_rights(&events), [(0, 0)]);
     let finished = finished(&events);
     let result = result_of(finished, &file);
     assert_eq!(result.status, RootStatus::Failed, "{result:?}");
@@ -704,6 +727,7 @@ fn a_stop_while_the_prompt_is_open_starts_nothing_once_it_is_answered() {
 
     assert_eq!(sent.load(SeqCst), 0, "not even the request");
     assert!(needy.exists() && plain.exists());
+    assert!(with_rights(&events).is_empty());
     let finished = finished(&events);
     assert!(finished.stopped);
     assert!(statuses(finished)

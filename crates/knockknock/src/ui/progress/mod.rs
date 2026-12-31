@@ -292,9 +292,10 @@ impl RunProgress {
             RunEvent::WaitingForPermission => {
                 self.waiting_for_permission = true;
             }
-            RunEvent::WithoutAdminRights(_) => {
+            RunEvent::WithoutAdminRights(_) | RunEvent::AdminRightsGiven => {
                 self.waiting_for_permission = false;
             }
+            RunEvent::DeletedWithAdminRights { .. } => {}
             RunEvent::CleaningUp => {
                 self.waiting_for_permission = false;
                 self.phase = Phase::CleaningUp;

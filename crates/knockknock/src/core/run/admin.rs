@@ -13,7 +13,7 @@ use knockknock_engine::shredder::cancel::CancellationToken;
 use knockknock_engine::shredder::journal::JournalStore;
 use knockknock_engine::shredder::policy::ProtectedLocations;
 use knockknock_engine::shredder::root_execution::types::{
-    BatchRootResult, ExecuteRootRequest, TargetKind,
+    BatchRootResult, ExecuteRootRequest, RootResultDto, TargetKind,
 };
 use knockknock_engine::shredder::types::DeletionPolicy;
 use knockknock_engine::shredder::ProgressReporter;
@@ -115,6 +115,7 @@ impl Rights<'_> {
             failed(StartError::Failed(why.to_owned()));
             return None;
         }
+        let _ = self.events.send(RunEvent::AdminRightsGiven);
         Some(session)
     }
 
@@ -142,6 +143,12 @@ impl Rights<'_> {
         let unanswered: HashSet<PathBuf> = session.unanswered().iter().cloned().collect();
         // The channel closes, which ends the helper.
         drop(session);
+        let count =
+            |of: fn(&RootResultDto) -> u64| files.roots.iter().chain(&folders.roots).map(of).sum();
+        let _ = self.events.send(RunEvent::DeletedWithAdminRights {
+            files: count(|result| result.files_overwritten + result.files_may_be_recoverable),
+            folders: count(|result| result.directories_removed),
+        });
 
         let removed_one = folders.roots.iter().any(|result| result.root_removed);
         // A pass that a Stop keeps from looking says nothing about anything.
