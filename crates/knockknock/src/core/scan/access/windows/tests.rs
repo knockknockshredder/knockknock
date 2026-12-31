@@ -204,12 +204,19 @@ fn a_folder_that_takes_no_names_holds_what_needs_the_administrator() {
 #[test]
 fn a_folder_that_cannot_be_listed_counts_as_one() {
     let folder = own_folder();
-    write(folder.path(), "chosen/closed/a.txt");
-    write(folder.path(), "chosen/closed/b.txt");
+    let a = write(folder.path(), "chosen/closed/a.txt");
+    let b = write(folder.path(), "chosen/closed/b.txt");
     let closed = folder.path().join("chosen").join("closed");
     let _closed = Denied::new(&closed, "(RD)");
 
-    assert_eq!(needing(&[folder.path().join("chosen")]), [closed]);
+    let found = needing(&[folder.path().join("chosen")]);
+    // An elevated process whose backup privilege is on, as on the CI machine,
+    // lists the folder all the same and so knows of the files.
+    if std::fs::read_dir(&closed).is_ok() {
+        assert_eq!(found, [closed, a, b]);
+    } else {
+        assert_eq!(found, [closed]);
+    }
 }
 
 #[test]
