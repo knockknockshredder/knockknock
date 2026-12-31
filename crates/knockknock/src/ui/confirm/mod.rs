@@ -41,6 +41,8 @@ pub struct Confirm {
     pub pin: Option<Entity<PinEntry>>,
     /// The consent to clean free space: never ticked by the app.
     pub cleanup: bool,
+    /// The consent to delete with administrator rights: never ticked by the app.
+    pub admin_rights: bool,
     /// The lines whose details show.
     pub open: BTreeSet<usize>,
     pub cancel_focus: FocusHandle,
@@ -75,6 +77,7 @@ impl Confirm {
             stage: Stage::Checking,
             pin: None,
             cleanup: false,
+            admin_rights: false,
             open: BTreeSet::new(),
             cancel_focus: cx.focus_handle().tab_stop(true),
             delete_focus: cx.focus_handle().tab_stop(true),
@@ -216,6 +219,7 @@ impl Shredder {
                 review,
                 counted: found.items,
                 admin: found.admin,
+                covered: found.covered,
                 browsers,
                 pin_needed,
                 presets,
@@ -337,7 +341,7 @@ impl Shredder {
         let id = shown.review.id();
         let consents = Consents {
             free_space_cleanup: confirm.cleanup && shown.review.free_space_cleanup_offered(),
-            admin_rights: false,
+            admin_rights: confirm.admin_rights && shown.admin_covered > 0,
         };
         // Of a try-again only these take part.
         let again = confirm.retry.is_some().then(|| {

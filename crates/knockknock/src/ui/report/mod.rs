@@ -14,6 +14,7 @@ use super::format;
 use super::gate::submit::MAY_REMAIN;
 use super::model::{reason_text, recoverable_text, trash_name};
 use super::shell::copy;
+use crate::core::run::NoAdminRights;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Group {
@@ -83,10 +84,50 @@ const FILE_VAULT_ON: &str =
 const FILE_VAULT_OFF: &str =
     "FileVault is off: turn it on to protect what you delete later on this Mac";
 
+/// The short reason shown for a run that went on without administrator rights.
+pub(in crate::ui) fn admin_rights_reason(reason: &NoAdminRights) -> &'static str {
+    match reason {
+        NoAdminRights::Declined => "Administrator rights not given",
+        NoAdminRights::Unavailable(unavailable) => match unavailable {
+            crate::core::admin_helper::Unavailable::Account(_) => {
+                "This account can't get administrator rights"
+            }
+            crate::core::admin_helper::Unavailable::NoPrompt
+            | crate::core::admin_helper::Unavailable::NoHelper
+            | crate::core::admin_helper::Unavailable::MemoryProgramsForbidden => {
+                "Couldn't get administrator rights"
+            }
+        },
+        NoAdminRights::Failed(_) => "Couldn't get administrator rights",
+    }
+}
+
+/// The log line: the reason, with technical detail for a failed start.
+pub(in crate::ui) fn admin_rights_log_line(reason: &NoAdminRights) -> String {
+    let text = admin_rights_reason(reason);
+    match reason {
+        NoAdminRights::Failed(detail) => {
+            if detail.is_empty() {
+                text.to_owned()
+            } else {
+                format!("{text}: {detail}")
+            }
+        }
+        NoAdminRights::Declined | NoAdminRights::Unavailable(_) => text.to_owned(),
+    }
+}
+
 impl Report {
     pub fn say_file_vault(&mut self, on: bool) {
         let note = if on { FILE_VAULT_ON } else { FILE_VAULT_OFF };
         self.notes.push(note.into());
+    }
+
+    pub fn with_admin_rights_note(mut self, note: Option<SharedString>) -> Self {
+        if let Some(note) = note {
+            self.notes.push(note);
+        }
+        self
     }
 
     /// `clipboard`: whether it was emptied, when the run held it.

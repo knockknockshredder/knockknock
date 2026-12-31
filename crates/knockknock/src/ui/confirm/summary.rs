@@ -49,6 +49,10 @@ pub struct Summary {
     pub lines: Vec<Line>,
     /// Files of each included item, in the order of the review.
     pub files: Vec<u64>,
+    /// How many of the admin-rights items a consent covers.
+    pub admin_covered: usize,
+    /// How many items need administrator rights in total.
+    pub admin_total: usize,
 }
 
 /// What was found out for a review, off the interface thread.
@@ -57,6 +61,7 @@ pub struct Facts {
     /// One for each included item, in the order of the review.
     pub counted: Vec<ItemScan>,
     pub admin: AdminFiles,
+    pub covered: usize,
     pub browsers: Vec<Browser>,
     pub pin_needed: bool,
     /// The names of the selected presets.
@@ -120,6 +125,7 @@ pub fn summary(facts: Facts) -> Summary {
         review,
         counted,
         admin,
+        covered,
         browsers,
         pin_needed,
         presets,
@@ -282,6 +288,11 @@ pub fn summary(facts: Facts) -> Summary {
             Some(format!("Delete {what}")),
         )
     };
+    let admin_total = admin
+        .items
+        .iter()
+        .map(|item| item.paths.len())
+        .sum::<usize>();
     Summary {
         review,
         pin_needed,
@@ -290,6 +301,8 @@ pub fn summary(facts: Facts) -> Summary {
         button,
         lines,
         files: files_of,
+        admin_covered: covered,
+        admin_total,
     }
 }
 

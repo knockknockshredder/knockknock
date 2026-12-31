@@ -37,6 +37,8 @@ pub struct Deletion {
     pub(super) stop_note: Option<SharedString>,
     /// Whether the clipboard of this run was emptied; None when it has none.
     pub(super) clipboard: Option<bool>,
+    /// Why the run went on without administrator rights, if it did.
+    pub(super) admin_rights_note: Option<SharedString>,
     /// The end report. None while the run goes on.
     pub report: Option<Report>,
     /// What was not deleted, for a new review.
@@ -68,6 +70,7 @@ impl Deletion {
             stop_asked: false,
             stop_note: None,
             clipboard: None,
+            admin_rights_note: None,
             report: None,
             retry: None,
             admin: Offer::default(),
@@ -235,6 +238,10 @@ impl Shredder {
                         clear = *clipboard;
                     }
                     RunEvent::Stopping => deletion.stopping = true,
+                    RunEvent::WithoutAdminRights(reason) => {
+                        deletion.admin_rights_note =
+                            Some(super::report::admin_rights_reason(reason).into());
+                    }
                     RunEvent::Finished(_)
                     | RunEvent::File { .. }
                     | RunEvent::Item(_)
@@ -242,7 +249,6 @@ impl Shredder {
                     | RunEvent::Progress { .. }
                     | RunEvent::Warning { .. }
                     | RunEvent::WaitingForPermission
-                    | RunEvent::WithoutAdminRights(_)
                     | RunEvent::CleaningUp => {}
                 }
             }
@@ -317,6 +323,10 @@ impl Shredder {
         cx: &mut Context<Self>,
     ) {
         let clipboard = self.deletion.as_ref().and_then(|d| d.clipboard);
+        let admin_rights_note = self
+            .deletion
+            .as_ref()
+            .and_then(|d| d.admin_rights_note.clone());
         let clean = !finished.stopped
             && clipboard != Some(false)
             && matches!(finished.end, End::Reported { .. })
@@ -332,7 +342,11 @@ impl Shredder {
             ListUpdate::Saved(_) => self.save_failed = false,
             ListUpdate::Unchanged | ListUpdate::Broke => {}
         }
-        self.show_report(Report::new(&finished, clipboard), window, cx);
+        self.show_report(
+            Report::new(&finished, clipboard).with_admin_rights_note(admin_rights_note),
+            window,
+            cx,
+        );
         if let Some(deletion) = &mut self.deletion {
             deletion.retry = retry;
         }

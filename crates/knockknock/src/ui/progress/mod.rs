@@ -170,6 +170,7 @@ pub struct RunProgress {
     unplaced_awaiting: u64,
     total_files: u64,
     clean_end: bool,
+    waiting_for_permission: bool,
 }
 
 impl RunProgress {
@@ -249,15 +250,18 @@ impl RunProgress {
             unplaced_awaiting: 0,
             total_files,
             clean_end: false,
+            waiting_for_permission: false,
         }
     }
 
     pub fn apply(&mut self, event: &RunEvent) {
         match event {
             RunEvent::Started { .. } => {
+                self.waiting_for_permission = false;
                 self.phase = Phase::Deleting;
             }
             RunEvent::Step { path, step } => {
+                self.waiting_for_permission = false;
                 self.phase_if_active();
                 self.set_current(path.clone(), *step);
                 self.mark_working_path(path);
@@ -265,31 +269,45 @@ impl RunProgress {
             RunEvent::Progress {
                 path, done, total, ..
             } => {
+                self.waiting_for_permission = false;
                 self.phase_if_active();
                 self.set_progress(path.clone(), *done, *total);
                 self.mark_working_path(path);
             }
             RunEvent::Warning { .. } => {}
             RunEvent::File { path, outcome, .. } => {
+                self.waiting_for_permission = false;
                 self.phase_if_active();
                 self.record_file(path, *outcome);
             }
             RunEvent::Item(result) => {
+                self.waiting_for_permission = false;
                 self.phase_if_active();
                 self.record_item(result);
             }
             RunEvent::Stopping => {
+                self.waiting_for_permission = false;
                 self.phase = Phase::Stopping;
             }
-            // What the interface says about these is not written yet.
-            RunEvent::WaitingForPermission | RunEvent::WithoutAdminRights(_) => {}
+            RunEvent::WaitingForPermission => {
+                self.waiting_for_permission = true;
+            }
+            RunEvent::WithoutAdminRights(_) => {
+                self.waiting_for_permission = false;
+            }
             RunEvent::CleaningUp => {
+                self.waiting_for_permission = false;
                 self.phase = Phase::CleaningUp;
             }
             RunEvent::Finished(finished) => {
+                self.waiting_for_permission = false;
                 self.finish(finished);
             }
         }
+    }
+
+    pub fn waiting_for_permission(&self) -> bool {
+        self.waiting_for_permission
     }
 
     /// What became of the clipboard, which the interface empties itself.

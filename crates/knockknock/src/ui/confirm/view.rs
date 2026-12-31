@@ -318,6 +318,14 @@ impl Shredder {
                 .when(!shown.lines.is_empty(), |this| {
                     this.child(self.render_lines(confirm, shown, window, cx))
                 })
+                .when(shown.button.is_some() && shown.admin_covered > 0, |this| {
+                    this.child(self.render_admin_rights(
+                        confirm,
+                        shown.admin_covered,
+                        shown.admin_total,
+                        cx,
+                    ))
+                })
                 .when(
                     shown.button.is_some() && shown.review.free_space_cleanup_offered(),
                     |this| this.child(self.render_cleanup(confirm, cx)),
@@ -349,8 +357,15 @@ impl Shredder {
             .into_any_element()
     }
 
-    fn render_cleanup(&self, confirm: &Confirm, cx: &mut Context<Self>) -> impl IntoElement {
-        let label = "Clean free space after";
+    fn render_consent_row(
+        &self,
+        id: &'static str,
+        label: String,
+        checked: bool,
+        cx: &mut Context<Self>,
+        on_toggle: impl Fn(&mut Confirm) + 'static,
+    ) -> impl IntoElement {
+        let aria = label.clone();
         div()
             .flex_none()
             .h(px(ROW))
@@ -364,13 +379,15 @@ impl Shredder {
             .child(
                 div().ml(px(-10.)).child(
                     ShimmerCheck::new(
-                        "confirm-cleanup",
-                        label,
-                        confirm.cleanup,
+                        id,
+                        aria,
+                        checked,
                         self.light,
-                        cx.listener(|this, _, _, cx| {
+                        cx.listener(move |this, _, _, cx| {
                             if let Some(confirm) = this.confirm_mut() {
-                                confirm.cleanup = !confirm.cleanup && !confirm.starting;
+                                if !confirm.starting {
+                                    on_toggle(confirm);
+                                }
                             }
                             cx.notify();
                         }),
@@ -379,6 +396,32 @@ impl Shredder {
                 ),
             )
             .child(label)
+    }
+
+    fn render_cleanup(&self, confirm: &Confirm, cx: &mut Context<Self>) -> impl IntoElement {
+        self.render_consent_row(
+            "confirm-cleanup",
+            "Clean free space after".to_owned(),
+            confirm.cleanup,
+            cx,
+            |confirm| confirm.cleanup = !confirm.cleanup,
+        )
+    }
+
+    fn render_admin_rights(
+        &self,
+        confirm: &Confirm,
+        covered: usize,
+        total: usize,
+        cx: &mut Context<Self>,
+    ) -> impl IntoElement {
+        self.render_consent_row(
+            "confirm-admin-rights",
+            admin_rights_label(covered, total),
+            confirm.admin_rights,
+            cx,
+            |confirm| confirm.admin_rights = !confirm.admin_rights,
+        )
     }
 
     fn render_buttons(&self, confirm: &Confirm, cx: &mut Context<Self>) -> impl IntoElement {
@@ -451,6 +494,17 @@ impl Shredder {
                     })
                     .a11y_disabled(starting),
             )
+    }
+}
+
+pub(super) fn admin_rights_label(covered: usize, total: usize) -> String {
+    if covered < total {
+        format!(
+            "Delete {} of them with administrator rights",
+            format::count(covered as u64)
+        )
+    } else {
+        "Delete them with administrator rights".to_owned()
     }
 }
 

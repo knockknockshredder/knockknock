@@ -1310,3 +1310,59 @@ fn an_item_shows_its_awaiting_files() {
     let view = p.item(0).unwrap();
     assert_eq!((view.processed(), view.awaiting), (0, 1));
 }
+
+#[test]
+fn waiting_for_permission_shows_then_clears_on_next_event() {
+    let mut p = RunProgress::new(vec![item("C:/a", Kind::File, 1)]);
+    p.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+        clipboard: false,
+    });
+    assert!(!p.waiting_for_permission());
+    p.apply(&RunEvent::WaitingForPermission);
+    assert!(p.waiting_for_permission());
+    p.apply(&RunEvent::Step {
+        path: Arc::from(Path::new("C:/a")),
+        step: Step::Overwriting { size: 1 },
+    });
+    assert!(!p.waiting_for_permission());
+    assert_eq!(p.phase(), Phase::Deleting);
+}
+
+#[test]
+fn waiting_for_permission_stays_stopping_after_stop() {
+    let mut p = RunProgress::new(vec![item("C:/a", Kind::File, 1)]);
+    p.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+        clipboard: false,
+    });
+    p.apply(&RunEvent::WaitingForPermission);
+    assert!(p.waiting_for_permission());
+    p.apply(&RunEvent::Stopping);
+    assert!(!p.waiting_for_permission());
+    assert_eq!(p.phase(), Phase::Stopping);
+}
+
+#[test]
+fn without_admin_rights_clears_waiting() {
+    let mut p = RunProgress::new(vec![item("C:/a", Kind::File, 1)]);
+    p.apply(&RunEvent::Started {
+        files: 1,
+        folders: 0,
+        profiles: 0,
+        trash: 0,
+        clipboard: false,
+    });
+    p.apply(&RunEvent::WaitingForPermission);
+    p.apply(&RunEvent::WithoutAdminRights(
+        crate::core::run::NoAdminRights::Declined,
+    ));
+    assert!(!p.waiting_for_permission());
+    assert_eq!(p.phase(), Phase::Deleting);
+}

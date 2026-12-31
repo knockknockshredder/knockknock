@@ -716,3 +716,58 @@ fn a_broken_off_run_still_says_what_became_of_the_clipboard() {
     assert_eq!(stayed.lines[0].name.as_ref(), "Clipboard");
     assert!(stayed.has(Group::NotDeleted));
 }
+
+#[test]
+fn admin_rights_reasons() {
+    use super::{admin_rights_log_line, admin_rights_reason};
+    use crate::core::admin_helper::Unavailable;
+    use crate::core::elevation;
+    use crate::core::run::NoAdminRights;
+
+    let cases = [
+        (NoAdminRights::Declined, "Administrator rights not given"),
+        (
+            NoAdminRights::Unavailable(Unavailable::Account(
+                elevation::Unavailable::AlreadyElevated,
+            )),
+            "This account can't get administrator rights",
+        ),
+        (
+            NoAdminRights::Unavailable(Unavailable::NoPrompt),
+            "Couldn't get administrator rights",
+        ),
+        (
+            NoAdminRights::Unavailable(Unavailable::NoHelper),
+            "Couldn't get administrator rights",
+        ),
+        (
+            NoAdminRights::Unavailable(Unavailable::MemoryProgramsForbidden),
+            "Couldn't get administrator rights",
+        ),
+        (
+            NoAdminRights::Failed("boom".to_owned()),
+            "Couldn't get administrator rights",
+        ),
+    ];
+    for (reason, expected) in cases {
+        assert_eq!(admin_rights_reason(&reason), expected);
+    }
+    assert_eq!(
+        admin_rights_log_line(&NoAdminRights::Failed("boom".to_owned())),
+        "Couldn't get administrator rights: boom"
+    );
+    assert_eq!(
+        admin_rights_log_line(&NoAdminRights::Declined),
+        "Administrator rights not given"
+    );
+}
+
+#[test]
+fn report_includes_admin_rights_note() {
+    let report = Report::new(&reported(vec![item_result()]), None)
+        .with_admin_rights_note(Some("Administrator rights not given".into()));
+    assert!(report
+        .notes
+        .iter()
+        .any(|note| note.as_ref() == "Administrator rights not given"));
+}

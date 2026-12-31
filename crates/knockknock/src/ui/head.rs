@@ -11,11 +11,12 @@ use super::progress::Phase;
 use super::sidebar::counting_spinner;
 use super::theme;
 
-fn run_heading(phase: Phase, stopping: bool, percent: u8) -> String {
+fn run_heading(phase: Phase, stopping: bool, waiting: bool, percent: u8) -> String {
     match phase {
         Phase::CleaningUp => "Cleaning free space".into(),
         Phase::Over => "Deleting".into(),
         _ if stopping => "Stopping".into(),
+        _ if waiting => "Waiting for your permission".into(),
         Phase::Starting => "Starting".into(),
         Phase::Deleting => format!("Deleting {percent}%"),
         Phase::Stopping => "Stopping".into(),
@@ -30,6 +31,7 @@ impl Shredder {
                 let heading = run_heading(
                     deletion.progress.phase(),
                     deletion.stopping,
+                    deletion.progress.waiting_for_permission(),
                     deletion.progress.percent(),
                 );
                 // The clipboard alone has no files to go over.
@@ -217,22 +219,30 @@ mod tests {
     #[test]
     fn run_heading_covers_every_phase_and_stop_state() {
         let cases = [
-            (Phase::Starting, false, 0, "Starting"),
-            (Phase::Starting, true, 0, "Stopping"),
-            (Phase::Deleting, false, 42, "Deleting 42%"),
-            (Phase::Deleting, true, 42, "Stopping"),
-            (Phase::Stopping, false, 7, "Stopping"),
-            (Phase::Stopping, true, 7, "Stopping"),
-            (Phase::CleaningUp, false, 99, "Cleaning free space"),
-            (Phase::CleaningUp, true, 99, "Cleaning free space"),
-            (Phase::Over, false, 100, "Deleting"),
-            (Phase::Over, true, 100, "Deleting"),
+            (Phase::Starting, false, false, 0, "Starting"),
+            (Phase::Starting, true, false, 0, "Stopping"),
+            (Phase::Deleting, false, false, 42, "Deleting 42%"),
+            (
+                Phase::Deleting,
+                false,
+                true,
+                42,
+                "Waiting for your permission",
+            ),
+            (Phase::Deleting, true, true, 42, "Stopping"),
+            (Phase::Deleting, true, false, 42, "Stopping"),
+            (Phase::Stopping, false, false, 7, "Stopping"),
+            (Phase::Stopping, true, false, 7, "Stopping"),
+            (Phase::CleaningUp, false, false, 99, "Cleaning free space"),
+            (Phase::CleaningUp, true, false, 99, "Cleaning free space"),
+            (Phase::Over, false, false, 100, "Deleting"),
+            (Phase::Over, true, false, 100, "Deleting"),
         ];
-        for (phase, stopping, percent, expected) in cases {
+        for (phase, stopping, waiting, percent, expected) in cases {
             assert_eq!(
-                run_heading(phase, stopping, percent),
+                run_heading(phase, stopping, waiting, percent),
                 expected,
-                "phase={phase:?} stopping={stopping} percent={percent}"
+                "phase={phase:?} stopping={stopping} waiting={waiting} percent={percent}"
             );
         }
     }

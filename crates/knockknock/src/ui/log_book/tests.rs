@@ -980,3 +980,65 @@ fn last_paths(book: &LogBook) -> Vec<String> {
         })
         .collect()
 }
+
+#[test]
+fn waiting_for_permission_and_without_admin_rights_lines() {
+    use crate::core::admin_helper::Unavailable;
+    use crate::core::elevation;
+    use crate::core::run::NoAdminRights;
+
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::WaitingForPermission);
+    book.apply(&RunEvent::WithoutAdminRights(NoAdminRights::Declined));
+    let lines: Vec<String> = plain_lines(&book)
+        .iter()
+        .map(|line| line.render(PathDisplay::Full))
+        .collect();
+    assert_eq!(lines[0], "Waiting for your permission");
+    assert_eq!(lines[1], "Administrator rights not given");
+
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::WithoutAdminRights(NoAdminRights::Unavailable(
+        Unavailable::Account(elevation::Unavailable::AlreadyElevated),
+    )));
+    assert_eq!(
+        plain_lines(&book)[0].render(PathDisplay::Full),
+        "This account can't get administrator rights"
+    );
+
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::WithoutAdminRights(NoAdminRights::Unavailable(
+        Unavailable::NoPrompt,
+    )));
+    assert_eq!(
+        plain_lines(&book)[0].render(PathDisplay::Full),
+        "Couldn't get administrator rights"
+    );
+
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::WithoutAdminRights(NoAdminRights::Unavailable(
+        Unavailable::NoHelper,
+    )));
+    assert_eq!(
+        plain_lines(&book)[0].render(PathDisplay::Full),
+        "Couldn't get administrator rights"
+    );
+
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::WithoutAdminRights(NoAdminRights::Unavailable(
+        Unavailable::MemoryProgramsForbidden,
+    )));
+    assert_eq!(
+        plain_lines(&book)[0].render(PathDisplay::Full),
+        "Couldn't get administrator rights"
+    );
+
+    let mut book = LogBook::new();
+    book.apply(&RunEvent::WithoutAdminRights(NoAdminRights::Failed(
+        "boom".to_owned(),
+    )));
+    assert_eq!(
+        plain_lines(&book)[0].render(PathDisplay::Full),
+        "Couldn't get administrator rights: boom"
+    );
+}
