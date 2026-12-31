@@ -304,8 +304,8 @@ fn admin_line(admin: &AdminFiles, lines: &mut Vec<Line>) {
         let n = paths.len() as u64;
         let text = word(
             n,
-            "file needs administrator rights",
-            "files need administrator rights",
+            "item needs administrator rights",
+            "items need administrator rights",
         );
         lines.push(line(n, text, Details::Text(paths)));
     }

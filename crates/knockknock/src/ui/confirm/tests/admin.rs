@@ -50,7 +50,7 @@ async fn the_review_lists_what_needs_administrator_rights(cx: &mut TestAppContex
         admin_line(&app, cx),
         Some((
             Some(2),
-            "files need administrator rights".to_owned(),
+            "items need administrator rights".to_owned(),
             paths.to_vec()
         ))
     );
@@ -65,7 +65,7 @@ async fn one_file_is_said_in_the_singular_and_is_still_deleted_on_confirm(cx: &m
     ask(&app, cx);
     assert_eq!(
         admin_line(&app, cx).map(|(number, text, _)| (number, text)),
-        Some((Some(1), "file needs administrator rights".to_owned()))
+        Some((Some(1), "item needs administrator rights".to_owned()))
     );
 
     app.click(cx, "confirm-delete");
