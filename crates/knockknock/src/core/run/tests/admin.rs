@@ -135,10 +135,12 @@ pub(super) struct Held {
     closed: Vec<(PathBuf, fs::Permissions)>,
 }
 
-pub(super) fn hold(paths: &[PathBuf]) -> Held {
+/// `chosen` are the items of the run.
+pub(super) fn hold(paths: &[PathBuf], chosen: &[PathBuf]) -> Held {
     let paths = paths.iter().filter(|path| path.symlink_metadata().is_ok());
     #[cfg(windows)]
     {
+        let _ = chosen;
         use std::os::windows::fs::OpenOptionsExt as _;
         /// Asked of Windows to open a folder.
         const BACKUP_SEMANTICS: u32 = 0x0200_0000;
@@ -165,20 +167,43 @@ pub(super) fn hold(paths: &[PathBuf]) -> Held {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt as _;
-        // What holds an entry is the folder above it.
+        // What holds an entry is the folder above it. The engine makes a
+        // read-only folder of this user writable, but only below a chosen item
+        // and only when the owner may not write.
         let mut closed: Vec<(PathBuf, fs::Permissions)> = Vec::new();
+        let mut modes: Vec<(PathBuf, u32)> = Vec::new();
         for path in paths {
             let above = path.parent().unwrap().to_path_buf();
-            if closed.iter().any(|(known, _)| *known == above) {
-                continue;
+            if !closed.iter().any(|(known, _)| *known == above) {
+                let was = fs::metadata(&above).unwrap().permissions();
+                closed.push((above.clone(), was));
             }
-            let was = fs::metadata(&above).unwrap().permissions();
-            closed.push((above, was));
+            if !chosen.iter().any(|item| above.starts_with(item)) {
+                modes.push((above, 0o500));
+            } else if !path.is_dir() {
+                // Writable, but nothing in it can be reached.
+                modes.push((above, 0o600));
+            }
+            // A folder below a chosen item has to be emptied first, so
+            // `before_removal` closes the one above it.
         }
-        for (folder, _) in &closed {
-            fs::set_permissions(folder, fs::Permissions::from_mode(0o500)).unwrap();
+        // From the inside out, and back the other way round.
+        modes.sort_by(|(a, _), (b, _)| b.cmp(a));
+        closed.sort_by(|(a, _), (b, _)| a.cmp(b));
+        for (folder, mode) in &modes {
+            fs::set_permissions(folder, fs::Permissions::from_mode(*mode)).unwrap();
         }
         Held { closed }
+    }
+}
+
+/// The normal run is about to remove `path`: keep it from a held folder.
+#[cfg(unix)]
+pub(super) fn before_removal(path: &Path, held: &[PathBuf]) {
+    use std::os::unix::fs::PermissionsExt as _;
+    if path.is_dir() && held.iter().any(|entry| entry == path) {
+        let above = path.parent().unwrap();
+        fs::set_permissions(above, fs::Permissions::from_mode(0o500)).unwrap();
     }
 }
 
@@ -196,6 +221,11 @@ const CONSENT: Consents = Consents {
     free_space_cleanup: false,
     admin_rights: true,
 };
+
+/// How many files the normal run counts for one that is held below a chosen
+/// folder. On Unix it cannot even be looked at there, so it is listed as an
+/// entry that failed, not known to be a file.
+const HELD_FILE: u64 = if cfg!(windows) { 1 } else { 0 };
 
 impl Fixture {
     fn helper(&self) -> MutexGuard<'_, FakeHelper> {
@@ -398,7 +428,7 @@ fn a_declined_or_failed_start_is_said_and_the_normal_run_goes_on() {
     ] {
         let said = format!("{refusal:?}");
         let fixture = Fixture::new();
-        let needy = fixture.file("needy.txt");
+        let needy = fixture.file("held/needy.txt");
         let plain = fixture.file("plain.txt");
         fixture.needs_admin(&[&needy]);
         fixture.helper().refusal = Some(refusal);
@@ -556,7 +586,7 @@ fn an_entry_changed_since_the_review_is_refused_by_the_helper() {
     assert_eq!(result.status, RootStatus::Failed);
     assert_eq!(failed_paths(result), std::slice::from_ref(&needy));
     assert_eq!(file_events(&events, &needy), [FileOutcome::Failed]);
-    assert_eq!(result.files_failed, 1);
+    assert_eq!(result.files_failed, HELD_FILE);
     assert_eq!(kept(&fixture), 1);
 }
 
@@ -799,7 +829,8 @@ fn what_keeps_a_folder_is_reported_once_for_each_path() {
     paths.dedup();
     assert_eq!(paths.len(), all, "{result:?}");
     assert!(paths.contains(&stuck), "{result:?}");
-    assert_eq!((result.files_failed, files_of(result)), (1, 0));
-    assert_eq!(file_events(&events, &stuck), [FileOutcome::Failed]);
+    assert_eq!((result.files_failed, files_of(result)), (HELD_FILE, 0));
+    let told = file_events(&events, &stuck);
+    assert_eq!(told, vec![FileOutcome::Failed; HELD_FILE as usize]);
     assert_eq!(kept(&fixture), 1);
 }

@@ -131,6 +131,10 @@ struct Tap {
 impl ProgressReporter for Tap {
     fn on_step(&self, path: &Path, step: FileStep<'_>) {
         self.inner.on_step(path, step);
+        #[cfg(unix)]
+        if matches!(step, FileStep::Remove) {
+            admin::before_removal(path, &self.hooks.locked.lock().unwrap());
+        }
         let name = match step {
             FileStep::Overwrite { .. } => "overwrite",
             FileStep::Check { .. } => "check",
@@ -189,7 +193,12 @@ fn tapped(hooks: &Arc<Hooks>) -> Engine {
                 inner: progress,
                 hooks: hooks.clone(),
             });
-            let _held = admin::hold(&hooks.locked.lock().unwrap());
+            let chosen: Vec<PathBuf> = request
+                .roots
+                .iter()
+                .map(|r| r.path.clone().into())
+                .collect();
+            let _held = admin::hold(&hooks.locked.lock().unwrap(), &chosen);
             match closed {
                 Some(closed) => execute_roots_while_closed(
                     request, policy, protection, tap, cancel, journal, closed,
