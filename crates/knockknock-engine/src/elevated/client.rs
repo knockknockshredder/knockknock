@@ -17,7 +17,7 @@ use crate::shredder::types::{
 };
 use std::ffi::OsStr;
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// One connection to a helper.
 ///
@@ -30,6 +30,7 @@ pub struct HelperSession<R, W> {
     items: Vec<HelperItem>,
     run_id: String,
     state: State,
+    unanswered: Vec<PathBuf>,
 }
 
 enum State {
@@ -63,7 +64,22 @@ impl<R: Read, W: Write> HelperSession<R, W> {
             items: prepared.items,
             run_id: new_run_id(),
             state,
+            unanswered: Vec::new(),
         }
+    }
+
+    /// Why nothing will be believed from here on. Right after `connect` it says
+    /// that the helper took no request, so nothing was asked of it.
+    pub fn refusal(&self) -> Option<&str> {
+        match &self.state {
+            State::Lost(why) => Some(why),
+            State::Ready | State::Stopped => None,
+        }
+    }
+
+    /// The paths of the items whose results say that no answer was believed.
+    pub fn unanswered(&self) -> &[PathBuf] {
+        &self.unanswered
     }
 
     /// Delete the files of the request.
@@ -135,6 +151,7 @@ impl<R: Read, W: Write> HelperSession<R, W> {
         let result = match answer {
             Ok(outcome) => from_outcome(item, outcome),
             Err(why) => {
+                self.unanswered.push(item.path.clone());
                 let result = unanswered(item, &why);
                 self.state = State::Lost(why);
                 result

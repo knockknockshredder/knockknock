@@ -241,3 +241,28 @@ fn success_after_a_refused_record_is_not_believed() {
         scripted(replies).delete_files(&journal, &NoopProgressReporter, &CancellationToken::new());
     unanswered(&result, "a");
 }
+
+#[test]
+fn a_helper_that_did_not_take_the_request_is_known_before_anything_is_asked() {
+    let refused = scripted(vec![Reply::Refused {
+        why: "another request".into(),
+    }]);
+    assert_eq!(refused.refusal(), Some("another request"));
+    assert!(scripted(vec![]).refusal().is_some());
+    assert_eq!(scripted(vec![Reply::Ready]).refusal(), None);
+}
+
+#[test]
+fn the_items_without_an_answer_are_named_and_the_answered_ones_are_not() {
+    let sandbox = Sandbox::new();
+    let mut replies = vec![Reply::Ready];
+    replies.extend(genuine(0));
+    let mut session = scripted(replies);
+    let (progress, cancel) = (NoopProgressReporter, CancellationToken::new());
+    assert!(session.unanswered().is_empty());
+
+    session.delete_files(&sandbox.journal, &progress, &cancel);
+
+    let second = made_up("b", TargetKind::File).path;
+    assert_eq!(session.unanswered(), [second]);
+}
