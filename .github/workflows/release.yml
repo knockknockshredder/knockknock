@@ -96,7 +96,8 @@ jobs:
       - name: Create Release
         uses: softprops/action-gh-release@v3
         with:
-          draft: false
+          # The owner looks at the notes and files, then publishes by hand.
+          draft: true
           files: |
             artifacts/**/KnockKnock-Shredder-*
             artifacts/**/SHA256SUMS.txt

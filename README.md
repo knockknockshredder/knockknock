@@ -10,6 +10,8 @@
 
 KnockKnock is a cross-platform desktop application for overwriting and deleting user-selected local data. It uses a Rust deletion engine and a native Rust interface. It supports presets for files, folders, browser profiles, the clipboard, and the Recycle Bin or Trash, storage-aware deletion methods, final-state write checks, optional PIN protection, and an encrypted saved copy of presets when a PIN is on.
 
+![KnockKnock on made-up files: a new preset, files added, the review, the deletion, and the report](.github/media/demo.gif)
+
 ---
 
 ## Table of Contents
@@ -20,6 +22,7 @@ KnockKnock is a cross-platform desktop application for overwriting and deleting 
 - [Deletion Methods](#deletion-methods)
 - [Write Check](#write-check)
 - [Install](#install)
+- [Upgrading](#upgrading)
 - [Usage](#usage)
 - [PIN Protection](#pin-protection)
 - [Saved Presets](#saved-presets)
@@ -80,7 +83,7 @@ This distinction matters:
 - **Hard-link blocking** — targets with multiple hard links are refused.
 - **Log path display** — optional numbered or partially hidden file paths in operation logs.
 - **Real-time progress** — per-file progress and status during deletion.
-- **Administrator rights when needed** — the review says how many items need them; tick the checkbox, and after one system prompt a one-time helper deletes only those.
+- **Administrator rights when needed** — the review says how many items need them; tick the checkbox, and after one system prompt a one-time helper deletes only those. Works on Windows, macOS, and Linux.
 - **Administrator retry** — on Windows, items that fail because of permissions can be offered for retry as administrator.
 
 ---
@@ -148,6 +151,16 @@ Download the latest release from the [Releases page](https://github.com/knockkno
 | **macOS Apple Silicon** | `KnockKnock-Shredder-macos-arm64.dmg`          | Open the DMG and drag `KnockKnock Shredder.app` to a writable folder |
 | **Linux x64**           | `KnockKnock-Shredder-linux-x64.AppImage`       | Make executable and run                                     |
 
+KnockKnock keeps its data in `KnockKnock-data`, in the same folder as the application, so that folder has to be writable. The macOS build needs macOS 11 or newer. The Linux build is made on Ubuntu 22.04 and needs a system of that age or newer.
+
+To check a download, compare its SHA-256 with `SHA256SUMS.txt` on the release page:
+
+```bash
+sha256sum KnockKnock-Shredder-linux-x64.AppImage              # Linux
+shasum -a 256 KnockKnock-Shredder-macos-arm64.dmg             # macOS
+Get-FileHash KnockKnock-Shredder-windows-x64.exe              # Windows PowerShell
+```
+
 > **Note:** current Windows builds are unsigned, and macOS builds are neither signed with an Apple developer certificate nor notarized, so the operating system may display a security warning.
 
 #### Windows
@@ -171,6 +184,18 @@ chmod +x KnockKnock-Shredder-linux-x64.AppImage
 
 ---
 
+## Upgrading
+
+From 0.7.1 or older:
+
+1. Close the old version.
+2. Put the new application in the same folder as the old one, next to `KnockKnock-data`. The file names have changed, so the old file is not replaced; remove it yourself.
+3. Start the new version and enter your PIN. The PIN, settings, and unfinished deletions are kept, and the saved list becomes the preset **Saved list**.
+
+> Older versions cannot open the saved presets of 0.8.0. Do not run an older version on the same folder.
+
+---
+
 ## Usage
 
 ### Presets, Files, and Folders
@@ -180,10 +205,14 @@ chmod +x KnockKnock-Shredder-linux-x64.AppImage
 3. **Add items** — files, folders, browser profiles, the Recycle Bin / Trash, or the clipboard. Files and folders can also be dragged into the window.
 4. **Review the preset.**
 5. **Choose deletion method and write check in Settings if needed.**
-6. **Confirm the destructive operation.** The confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
+6. **Confirm the destructive operation.** The confirmation screen lists read-only files, protected and blocked items, browsers that will close, items that need administrator rights, and available cleanup options.
 7. KnockKnock processes each item on its own and reports a result for each item. Failures stay listed with their path and reason; one failure does not stop the rest.
 
-If you used an older KnockKnock version with one saved list, that list is imported as the preset **Saved list**.
+### Files That Need Administrator Rights
+
+When the review finds items that this user may not delete but an administrator could, it shows how many and lists them. Tick **Delete N items with administrator rights** to have them deleted too. The system asks for permission once; then a helper deletes only these reviewed items and ends. Nothing is installed, and KnockKnock itself keeps running without those rights. The log says whether the rights were given and what was deleted with them.
+
+Without the tick, or if you decline, the other items are deleted and these are listed as not deleted. Browser data, the Recycle Bin / Trash, and protected system locations are not covered. See [LIMITATIONS.md](LIMITATIONS.md#administrator-elevation) for the rest.
 
 > Files and folders on a local drive can be added; they do not have to be inside your home folder. On Windows, fixed, removable and RAM drives can be processed. A whole drive or filesystem root can be selected only with **Protect system files** off; its contents are deleted and the root stays. Network locations and volumes mounted inside a selected folder are refused.
 

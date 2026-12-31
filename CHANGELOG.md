@@ -5,16 +5,20 @@ All notable changes to KnockKnock will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.8.0] — Unreleased
+## [0.8.0] — 2026-12-31
 
 ### "Native interface and presets"
 
 The interface is now native Rust, built with GPUI, and presets replace the single target list. The deletion methods and the limits of file-level deletion are unchanged.
 
+### Upgrading from 0.7.1 or older
+
+Close the old version and put the new application in the same folder, next to `KnockKnock-data`. The PIN, settings, and unfinished deletions are kept, and the saved list becomes the preset "Saved list". The release files have new names, so remove the old file yourself. Older versions cannot open the presets saved by 0.8.0.
+
 ### Added
 
 - **Presets** — Named presets hold files, folders, browser profiles, and the Recycle Bin or Trash. Several can be deleted together; an item in more than one is deleted once. Removing a preset never touches the files in it.
-- **Clipboard in a preset** — Deleting the preset empties the clipboard. Clipboard history, synced copies, and copies held by other programs are not cleared. The saved list moves to schema 4; a schema 3 list is still read.
+- **Clipboard in a preset** — Deleting the preset empties the clipboard. Clipboard history, synced copies, and copies held by other programs are not cleared. The format of the saved list is new; the list of an older version is still read.
 - **Administrator rights in the review** — Before anything is deleted, the review says how many items this user may not delete but an administrator (root) could, and lists them. With a checkbox, off by default, a one-time helper deletes them after one system prompt, on Windows, macOS, and Linux. The log says whether the rights were given and how many files and folders were deleted with them.
 - **FileVault in the report** — On macOS, when deleted data may be recoverable, the report says whether FileVault protects the Mac's own drive.
 - **Work without a PIN** — The first start no longer requires a PIN. Without one, presets last until the app closes.
