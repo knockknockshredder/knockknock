@@ -12,6 +12,8 @@ KnockKnock is a cross-platform desktop application for overwriting and deleting 
 
 ![KnockKnock on made-up files: a new preset, files added, the review, the deletion, and the report](.github/media/demo.gif)
 
+*Made-up files; the deletion itself is shown about five times faster.*
+
 ---
 
 ## Table of Contents
