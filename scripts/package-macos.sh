@@ -36,6 +36,7 @@ dmg_name="KnockKnock-Shredder-macos-arm64.dmg"
 dist_dir="${repo_root}/dist"
 target_dir="${CARGO_TARGET_DIR:-${repo_root}/target}"
 binary="${target_dir}/release/knockknock"
+helper="${target_dir}/release/knockknock-helper"
 app_dir="${dist_dir}/${bundle_name}"
 dmg_path="${dist_dir}/${dmg_name}"
 
@@ -47,7 +48,7 @@ if [ -z "$version" ]; then
 fi
 
 echo "==> building knockknock ${version} (release, locked, no driver feature)"
-cargo build --release --locked -p knockknock
+cargo build --release --locked -p knockknock -p knockknock-helper
 
 if [ ! -x "$binary" ]; then
   echo "refusing: expected binary not found at ${binary}" >&2
@@ -66,7 +67,9 @@ rm -rf "$app_dir"
 mkdir -p "$app_dir/Contents/MacOS" "$app_dir/Contents/Resources"
 
 cp "$binary" "$app_dir/Contents/MacOS/knockknock"
-chmod +x "$app_dir/Contents/MacOS/knockknock"
+# The administrator helper; the app looks for it beside itself.
+cp "$helper" "$app_dir/Contents/MacOS/knockknock-helper"
+chmod +x "$app_dir/Contents/MacOS/knockknock" "$app_dir/Contents/MacOS/knockknock-helper"
 cp "${repo_root}/crates/knockknock/icons/icon.icns" "$app_dir/Contents/Resources/icon.icns"
 
 sed "s/__VERSION__/${version}/g" \
@@ -74,7 +77,10 @@ sed "s/__VERSION__/${version}/g" \
   > "$app_dir/Contents/Info.plist"
 
 echo "==> signing (ad-hoc, no hardened runtime)"
-codesign --force --deep --sign - "$app_dir"
+# What is inside goes first: the signature of the app covers it.
+codesign --force --identifier org.knockknockapp.shredder.helper --sign - \
+  "$app_dir/Contents/MacOS/knockknock-helper"
+codesign --force --sign - "$app_dir"
 codesign --verify --deep --strict --verbose=2 "$app_dir"
 
 echo "==> packaging DMG"
@@ -102,6 +108,12 @@ attached_dev=$(hdiutil attach -nobrowse -readonly -mountpoint "$mount_point" "$d
   trap 'hdiutil detach "$attached_dev" >/dev/null 2>&1 || hdiutil detach "$mount_point" >/dev/null 2>&1 || true; rmdir "$mount_point" 2>/dev/null || true' EXIT
   codesign --verify --deep --strict --verbose=2 "$mount_point/${bundle_name}"
   test -L "$mount_point/Applications"
+  # Without a request the helper only says how it is called.
+  usage=$("$mount_point/${bundle_name}/Contents/MacOS/knockknock-helper" 2>&1 || true)
+  if [[ "$usage" != "usage: knockknock-helper"* ]]; then
+    echo "refusing: the administrator helper does not start: ${usage}" >&2
+    exit 1
+  fi
 )
 echo "==> done"
 ls -lh "$dmg_path"

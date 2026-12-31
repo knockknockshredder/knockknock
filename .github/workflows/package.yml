@@ -12,6 +12,7 @@ on:
       - 'crates/knockknock/macos/**'
       - 'crates/knockknock/build.rs'
       - 'crates/knockknock/Cargo.toml'
+      - 'crates/knockknock-helper/**'
       - 'Cargo.lock'
       - '.github/workflows/package.yml'
 

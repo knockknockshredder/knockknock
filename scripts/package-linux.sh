@@ -78,6 +78,34 @@ if [ ! -x "$binary" ]; then
   exit 1
 fi
 
+echo "==> building the administrator helper"
+# Apart from the app: a program that runs as root gets no library search path
+# of its own and needs nothing but the C library.
+cargo build --release --locked -p knockknock-helper
+helper="${target_dir}/release/knockknock-helper"
+
+check_helper() {
+  local program=$1 dynamic="" libraries="" usage=""
+  dynamic=$(readelf -d "$program")
+  if grep -Eq 'RPATH|RUNPATH' <<< "$dynamic"; then
+    echo "refusing: the administrator helper has a library search path" >&2
+    exit 1
+  fi
+  libraries=$(sed -n 's/.*(NEEDED).*\[\(.*\)\].*/\1/p' <<< "$dynamic")
+  if grep -Evq '^(libc|libm|libdl|libpthread|libgcc_s|ld-linux-x86-64)\.so\.[0-9]+$' <<< "$libraries"; then
+    printf 'refusing: unexpected libraries of the administrator helper:\n%s\n' "$libraries" >&2
+    exit 1
+  fi
+  # Without a request it only says how it is called.
+  usage=$("$program" 2>&1 || true)
+  if [[ "$usage" != "usage: knockknock-helper"* ]]; then
+    echo "refusing: the administrator helper does not start: ${usage}" >&2
+    exit 1
+  fi
+  echo "administrator helper: ok"
+}
+check_helper "$helper"
+
 # Guard against an accidentally feature-enabled binary. The driver string
 # exists in lib.rs only behind #[cfg(feature = "driver")].
 if grep -Fqa -- "--self-check needs --demo" "$binary"; then
@@ -98,6 +126,8 @@ mkdir -p \
   "$appdir/usr/share/licenses"
 
 cp "$binary" "$appdir/usr/bin/knockknock"
+# The app looks for it beside itself.
+cp "$helper" "$appdir/usr/bin/knockknock-helper"
 cp "${repo_root}/crates/knockknock/icons/icon-256.png" "$appdir/knockknock.png"
 cp "${repo_root}/crates/knockknock/icons/icon-256.png" "$appdir/usr/share/icons/hicolor/256x256/apps/knockknock.png"
 cp "${repo_root}/crates/knockknock/linux/org.knockknockapp.shredder.desktop" "$appdir/org.knockknockapp.shredder.desktop"
@@ -172,7 +202,7 @@ self=$(readlink -f "$0")
 here=${self%/*}
 exec "${here}/usr/bin/knockknock" "$@"
 APPRUN
-chmod +x "$appdir/AppRun" "$appdir/usr/bin/knockknock"
+chmod +x "$appdir/AppRun" "$appdir/usr/bin/knockknock" "$appdir/usr/bin/knockknock-helper"
 
 if command -v desktop-file-validate >/dev/null 2>&1; then
   desktop-file-validate "$appdir/org.knockknockapp.shredder.desktop"
@@ -201,6 +231,7 @@ extract_dir=$(mktemp -d "${TMPDIR:-/tmp}/knockknock-appimage-extract.XXXXXX")
   "$output" --appimage-extract >/dev/null
   # Prove resolution via $ORIGIN rpath, not via an ambient LD_LIBRARY_PATH.
   unset LD_LIBRARY_PATH
+  check_helper squashfs-root/usr/bin/knockknock-helper
   ldd squashfs-root/usr/bin/knockknock
   for lib in libxkbcommon.so.0 libxkbcommon-x11.so.0 libxcb-xkb.so.1; do
     resolved=$(ldd squashfs-root/usr/bin/knockknock | awk -v lib="$lib" '$1 == lib { print $3; exit }')
