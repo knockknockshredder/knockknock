@@ -467,6 +467,7 @@ With the checkbox in the review, one administrator prompt lets a helper delete t
 * An entry that changed since the review is refused by the helper. The normal deletion may still delete what took its place inside a chosen folder, if this user may.
 * Without the helper's answer for a file, the file is reported as not deleted, even if it is gone.
 * A helper that stays silent is not ended by the application, which lacks the rights to; closing the channel only ends the application's waiting.
+* If both the application and then the helper end abnormally during one file, that file can be left under a generated name without a record.
 * Linux: without `pkexec`, without a graphical prompt agent, or with `vm.memfd_noexec=2`, it cannot be started. A security module can also refuse it.
 * macOS: it relies on a function Apple has deprecated and may remove. The copy in `/private/var/run` can stay behind until the next restart of the computer if the application is ended in the middle of the start.
 
