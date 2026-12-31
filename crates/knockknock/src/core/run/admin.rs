@@ -133,12 +133,7 @@ impl Rights<'_> {
         // A chosen file the helper deleted is not there to be looked at.
         let left: Vec<ExecuteRootRequest> = roots
             .iter()
-            .filter(|root| {
-                !files.roots.iter().any(|result| {
-                    result.root_removed
-                        && Path::new(&result.requested_path) == Path::new(&root.path)
-                })
-            })
+            .filter(|root| !removed_by_helper(root, &files))
             .cloned()
             .collect();
         let first = (!left.is_empty()).then(|| normal(left, held.clone()));
@@ -154,6 +149,9 @@ impl Rights<'_> {
             .then(|| {
                 let still: Vec<ExecuteRootRequest> = roots
                     .iter()
+                    // What the helper removed stays out, also when another
+                    // program made something of that name since.
+                    .filter(|root| !removed_by_helper(root, &files))
                     .filter(|root| still_there(root, &first, &folders))
                     .cloned()
                     .collect();
@@ -201,6 +199,13 @@ fn request(
     }
 }
 
+/// Whether the helper removed the chosen item itself.
+fn removed_by_helper(root: &ExecuteRootRequest, results: &BatchRootResult) -> bool {
+    results.roots.iter().any(|result| {
+        result.root_removed && Path::new(&result.requested_path) == Path::new(&root.path)
+    })
+}
+
 /// Whether there is anything left for another pass over `root`.
 fn still_there(
     root: &ExecuteRootRequest,
@@ -211,9 +216,7 @@ fn still_there(
         .iter()
         .flat_map(|batch| &batch.roots)
         .any(|result| result.target_id == root.target_id && result.root_removed)
-        || folders.roots.iter().any(|result| {
-            result.root_removed && Path::new(&result.requested_path) == Path::new(&root.path)
-        });
+        || removed_by_helper(root, folders);
     !removed && Path::new(&root.path).symlink_metadata().is_ok()
 }
 

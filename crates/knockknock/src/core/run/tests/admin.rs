@@ -762,6 +762,29 @@ fn a_stop_between_the_passes_keeps_the_folders() {
 }
 
 #[test]
+fn a_chosen_file_the_helper_deleted_is_left_alone_when_its_name_is_used_again() {
+    let fixture = Fixture::new();
+    let needy = fixture.file("needy.txt");
+    let folder = fixture.folder("chosen");
+    fs::write(folder.join("plain.txt"), b"content").unwrap();
+    // The folder makes the helper remove one, so the normal run goes twice.
+    fixture.needs_admin(&[&needy, &folder]);
+    let made = needy.clone();
+    // Another program, between the helper's files and the normal run.
+    *fixture.hooks.before.lock().unwrap() = Some(Box::new(move || {
+        fs::write(&made, b"made again").unwrap();
+    }));
+
+    let events = fixture.run_with_rights();
+
+    assert!(!folder.exists(), "{events:?}");
+    assert_eq!(fs::read(&needy).unwrap(), b"made again");
+    let finished = finished(&events);
+    assert_eq!(files_of(result_of(finished, &needy)), 1);
+    assert_eq!(file_events(&events, &needy).len(), 1);
+}
+
+#[test]
 fn a_file_the_review_holds_in_a_browser_folder_is_never_given_to_the_helper() {
     let fixture = Fixture::new();
     let inside = fixture.file("chrome/Default/History");
