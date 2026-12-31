@@ -1,11 +1,11 @@
 //! The administrator prompt of Windows.
 
-use std::ffi::OsStr;
+use std::ffi::{OsStr, OsString};
 use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStrExt as _;
+use std::os::windows::ffi::{OsStrExt as _, OsStringExt as _};
 use std::os::windows::fs::OpenOptionsExt as _;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::OnceLock;
 
 use windows_sys::Win32::Foundation::{
@@ -20,7 +20,9 @@ use windows_sys::Win32::System::Com::{
     CoInitializeEx, CoUninitialize, COINIT_APARTMENTTHREADED, COINIT_DISABLE_OLE1DDE,
 };
 use windows_sys::Win32::System::Registry::{RegGetValueW, HKEY_LOCAL_MACHINE, RRF_RT_REG_DWORD};
-use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
+use windows_sys::Win32::System::Threading::{
+    GetCurrentProcess, OpenProcessToken, QueryFullProcessImageNameW,
+};
 use windows_sys::Win32::UI::Shell::{
     ShellExecuteExW, SEE_MASK_FLAG_NO_UI, SEE_MASK_NOASYNC, SHELLEXECUTEINFOW,
 };
@@ -30,14 +32,39 @@ use super::{RestartError, System, Unavailable};
 
 pub(super) struct Windows;
 
-static PROGRAM: OnceLock<io::Result<File>> = OnceLock::new();
+static PROGRAM: OnceLock<io::Result<(File, PathBuf)>> = OnceLock::new();
 
 /// Keeps the file of this program open until the process ends. Windows lets any
 /// program of the user rename a running one, and the administrator prompt would
 /// then start whatever took its place. While this is open nothing can write,
-/// rename or remove it, nor rename a folder above it.
+/// rename or remove it, nor rename a folder above it. The path is the one the
+/// system has for the running file: the one it was started with can lead through
+/// a junction, which another program could point elsewhere.
 pub(crate) fn hold_program() {
-    PROGRAM.get_or_init(|| hold(&std::env::current_exe()?));
+    PROGRAM.get_or_init(|| {
+        let program = own_image()?;
+        Ok((hold(&program)?, program))
+    });
+}
+
+/// The program file of this process.
+pub(crate) fn own_image() -> io::Result<PathBuf> {
+    // SAFETY: the pseudo handle of this process is always valid.
+    image(unsafe { GetCurrentProcess() })
+}
+
+/// The program file of a process, as the system has it.
+pub(crate) fn image(process: HANDLE) -> io::Result<PathBuf> {
+    // The longest path Windows knows, in characters.
+    let mut path = vec![0u16; 32_768];
+    let mut length = path.len() as u32;
+    // SAFETY: the buffer is writable for the length passed with it, and the
+    // handle is open for querying.
+    if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) } == 0 {
+        return Err(io::Error::last_os_error());
+    }
+    path.truncate(length as usize);
+    Ok(OsString::from_wide(&path).into())
 }
 
 pub(super) fn hold(program: &Path) -> io::Result<File> {
@@ -64,7 +91,7 @@ impl System for Windows {
     /// The program is passed as its own string, never as part of a command
     /// line, so no character in its path needs quoting.
     fn run_as_admin(&self, program: &Path, argument: &str) -> Result<(), RestartError> {
-        if !program_held() {
+        if held_program() != Some(program) {
             return Err(RestartError::Failed(
                 "the program file is not protected against replacement".to_owned(),
             ));
@@ -130,9 +157,10 @@ pub(crate) fn run_as(
     answer
 }
 
-/// Whether [`hold_program`] holds the program file.
-pub(crate) fn program_held() -> bool {
-    matches!(PROGRAM.get(), Some(Ok(_)))
+/// The program file, if [`hold_program`] holds it.
+pub(crate) fn held_program() -> Option<&'static Path> {
+    let (_, program) = PROGRAM.get()?.as_ref().ok()?;
+    Some(program)
 }
 
 /// The prompt elevates this same user only from the limited half of an

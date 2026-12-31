@@ -104,7 +104,7 @@ impl Starter for MacOs {
             .and_then(|()| launch(&authorization, &copy, argument));
         // Now and not at the end of the helper: it runs without its file, and
         // the right may have expired by then, so that removing would ask again.
-        remove(&authorization, &folder, &copy);
+        remove(&authorization, &folder);
         started
     }
 }
@@ -293,6 +293,10 @@ fn install(
     hash: &[u8; 32],
 ) -> Result<(), StartError> {
     let refused = |what: &str, why: &str| StartError::Failed(format!("the {what}: {why}"));
+    // Root would copy a whole folder put in its place while the prompt was open.
+    if !std::fs::symlink_metadata(bundled)?.is_file() {
+        return Err(refused("helper of this app", "it is not a file"));
+    }
     authorization.run("/bin/mkdir", &[b"-m", b"755", folder.as_bytes()])?;
     let made = std::fs::symlink_metadata(folder)?;
     check_folder(found(&made)).map_err(|why| refused("folder", why))?;
@@ -311,7 +315,8 @@ fn install(
     )?;
     let mut file = File::options()
         .read(true)
-        .custom_flags(libc::O_NOFOLLOW)
+        // Opening a FIFO, which `cp` copies as one, would otherwise wait for ever.
+        .custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK)
         .open(copy)?;
     let metadata = file.metadata()?;
     let mut content = Vec::new();
@@ -341,20 +346,21 @@ fn launch(
     }
 }
 
-/// Remove exactly the copy and its folder, whether or not they were made.
-fn remove(authorization: &Authorization, folder: &str, copy: &str) {
-    let gone = |path: &str| {
-        std::fs::symlink_metadata(path).is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
+/// Remove the folder with the copy, whether or not they were made. Its random
+/// name was made for this start and only root can put anything into it. `-R`
+/// takes also what is not the expected single file, and follows no link.
+fn remove(authorization: &Authorization, folder: &str) {
+    let gone = || {
+        std::fs::symlink_metadata(folder)
+            .is_err_and(|error| error.kind() == io::ErrorKind::NotFound)
     };
-    for (program, path) in [("/bin/rm", copy), ("/bin/rmdir", folder)] {
-        if gone(path) {
-            continue;
-        }
-        let ran = authorization.run(program, &[path.as_bytes()]);
-        if !gone(path) {
-            // Left behind until the next start of the computer, which empties
-            // this folder.
-            eprintln!("could not remove {path}: {ran:?}");
-        }
+    if gone() {
+        return;
+    }
+    let ran = authorization.run("/bin/rm", &[b"-R", b"-f", folder.as_bytes()]);
+    if !gone() {
+        // Left behind until the next start of the computer, which empties the
+        // folder around it.
+        eprintln!("could not remove {folder}: {ran:?}");
     }
 }

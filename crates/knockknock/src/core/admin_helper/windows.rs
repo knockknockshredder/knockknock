@@ -22,20 +22,19 @@ impl Starter for Windows {
         elevation::same_user_prompt().map_err(Unavailable::Account)?;
         // Without the hold another program could take the file's place while
         // the prompt is open.
-        if !elevation::program_held() {
-            return Err(Unavailable::NoHelper);
-        }
+        elevation::held_program().ok_or(Unavailable::NoHelper)?;
         Ok(())
     }
 
     fn start(&self, argument: &str) -> Result<Channel, StartError> {
         self.availability().map_err(StartError::Unavailable)?;
-        let program = std::env::current_exe()?;
+        let program = elevation::held_program();
+        let program = program.ok_or(StartError::Unavailable(Unavailable::NoHelper))?;
         connect(argument, |pipe| {
             // Both arguments are hexadecimal digits, so nothing needs quoting.
             let parameters = format!("{OPTION} {argument} {pipe}");
             let mask = SEE_MASK_NOCLOSEPROCESS | SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-            started(elevation::run_as(&program, &parameters, mask, SW_HIDE))
+            started(elevation::run_as(program, &parameters, mask, SW_HIDE))
         })
     }
 }

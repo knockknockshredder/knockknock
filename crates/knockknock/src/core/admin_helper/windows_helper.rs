@@ -5,22 +5,22 @@
 use std::ffi::OsString;
 use std::fs::File;
 use std::io;
-use std::os::windows::ffi::OsStringExt as _;
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::ptr::{null, null_mut};
 
-use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE};
+use windows_sys::Win32::Foundation::{GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
     CreateFileW, OPEN_EXISTING, SECURITY_IDENTIFICATION, SECURITY_SQOS_PRESENT,
 };
-use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
-use windows_sys::Win32::System::Threading::{
-    GetCurrentProcess, OpenProcess, QueryFullProcessImageNameW, PROCESS_QUERY_LIMITED_INFORMATION,
+use windows_sys::Win32::System::LibraryLoader::{
+    SetDefaultDllDirectories, LOAD_LIBRARY_SEARCH_SYSTEM32,
 };
+use windows_sys::Win32::System::Pipes::GetNamedPipeServerProcessId;
+use windows_sys::Win32::System::Threading::{OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION};
 
 use super::windows_pipe;
-use crate::core::elevation;
+use crate::core::elevation::{self, image, own_image};
 
 /// Makes this program the helper. It grants nothing: without administrator
 /// rights it is refused, and with them only a copy of this same program can give
@@ -36,6 +36,14 @@ const REFUSED: i32 = 2;
 pub(crate) fn run_if_helper(mut arguments: impl Iterator<Item = OsString>) -> Option<i32> {
     if arguments.next()? != OPTION {
         return None;
+    }
+    // Before anything else is loaded. The program can lie in a folder that others
+    // write to, and a library put beside it would run with these rights. The
+    // ones it is linked with come only from System32 already.
+    // SAFETY: takes no pointers; the result is checked.
+    if unsafe { SetDefaultDllDirectories(LOAD_LIBRARY_SEARCH_SYSTEM32) } == 0 {
+        eprintln!("{}", io::Error::last_os_error());
+        return Some(FAILED);
     }
     let rest: Vec<OsString> = arguments.collect();
     Some(run(&rest, elevation::elevated()))
@@ -114,26 +122,6 @@ fn connect(pipe: &str, app: &Path) -> io::Result<File> {
         return Err(io::Error::other("the pipe is served by another program"));
     }
     Ok(channel)
-}
-
-/// The program file of this process.
-pub(super) fn own_image() -> io::Result<PathBuf> {
-    // SAFETY: the pseudo handle of this process is always valid.
-    image(unsafe { GetCurrentProcess() })
-}
-
-/// The program file of a process, as the system has it.
-fn image(process: HANDLE) -> io::Result<PathBuf> {
-    // The longest path Windows knows, in characters.
-    let mut path = vec![0u16; 32_768];
-    let mut length = path.len() as u32;
-    // SAFETY: the buffer is writable for the length passed with it, and the
-    // handle is open for querying.
-    if unsafe { QueryFullProcessImageNameW(process, 0, path.as_mut_ptr(), &mut length) } == 0 {
-        return Err(io::Error::last_os_error());
-    }
-    path.truncate(length as usize);
-    Ok(OsString::from_wide(&path).into())
 }
 
 #[cfg(test)]

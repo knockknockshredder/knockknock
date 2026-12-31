@@ -669,7 +669,7 @@ The helper is started only with `Consents::admin_rights`, only for a run that pa
 
 ### Administrator helper
 
-`knockknock-engine::elevated` is the part of a one-time helper that deletes reviewed items with rights the application does not have. `knockknock-helper` is the same as a small program for Linux and macOS, on standard input and output; it first writes one greeting line. `core/admin_helper` starts either one. Packaging does not ship `knockknock-helper` yet, so Linux and macOS builds report no helper.
+`knockknock-engine::elevated` is the part of a one-time helper that deletes reviewed items with rights the application does not have. `knockknock-helper` is the same as a small program for Linux and macOS, on standard input and output; it first writes one greeting line. `core/admin_helper` starts either one. The Linux and macOS packages ship it beside the application.
 
 * One request per start, bound to it by its SHA-256. Unknown fields and versions, extra data and requests over the size and item limits are refused.
 * A request lists items with the volume and file number found for them. An item that is no longer that one is refused. A folder is never walked: it is removed only if it is empty.
@@ -680,8 +680,8 @@ The helper is started only with `Consents::admin_rights`, only for a run that pa
 
 Starting it asks once for administrator rights and runs one program with one checked argument, without a shell:
 
-* **Windows:** the application's own `.exe`, held against replacement, through `runas` with a hidden option, the request hash and a random pipe name. That start is handled before anything else in the program and refused without administrator rights. The application creates the pipe: one instance, this computer only, open to the user, administrators and SYSTEM. It accepts only the process the prompt started; the helper accepts only a pipe served by its own program file. The wait ends if the helper process ends.
-* **Linux:** the helper file beside the application is read into a sealed memory file, and `pkexec` (system folders only, empty environment, no terminal prompt) runs it through `/proc/<application>/fd/<n>`. The channel is its standard input and output.
+* **Windows:** the application's own `.exe`, held against replacement under the path the system has for the running file, through `runas` with a hidden option, the request hash and a random pipe name. That start is handled before anything else in the program and refused without administrator rights; from then on libraries load only from System32. The application creates the pipe: one instance, this computer only, open to the user, administrators and SYSTEM. It accepts only the process the prompt started; the helper accepts only a pipe served by its own program file. The wait ends if the helper process ends.
+* **Linux:** the helper file beside the application is read into a memory file, which is sealed and then compared with what was read, and `pkexec` (system folders only, empty environment, no terminal prompt) runs it through `/proc/<application>/fd/<n>`. The channel is one socket as its standard input and output, which other programs of the user cannot open through `/proc`.
 * **macOS:** one authorization. Root makes a folder with a random name in `/private/var/run` and copies the bundled helper into it. The copy is started only if it and its folder belong to root, others cannot write them, and its SHA-256 is that of the bundled helper. Copy and folder are removed as soon as it runs or fails to.
 
 A read or write waits as long as the helper takes; there is no timeout, so a Stop during a file takes effect when the file is finished. Closing the channel ends the helper when it next reads.

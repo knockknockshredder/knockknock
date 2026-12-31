@@ -264,9 +264,9 @@ A drive swapped for another with the same device number and mount path, or a swa
 
 With consent in the review, a run starts the helper with administrator rights. The risk is that something else runs with those rights, or gives the helper a request.
 
-* The program that is started cannot be replaced while the prompt is open: held open on Windows, a sealed copy in memory on Linux, a root-owned copy checked by hash on macOS.
+* The program that is started cannot be replaced while the prompt is open: held open on Windows, a copy in memory on Linux, sealed and then compared, a root-owned copy checked by hash on macOS.
 * On Linux and macOS the helper file is taken as it is beside the application when the start begins. Whoever can write the application's files before that can replace it, as they can replace the application.
-* The request is bound to the start by its hash, so another process cannot substitute one. A process that already controls the running application can start the helper with its own request, within what the helper allows: exact items, system protection on, and one administrator prompt.
+* The request is bound to the start by its hash, so another process cannot substitute one. Any program of the user can start or take over a copy of the application and have it ask with a request of its own, as it can open an administrator prompt for any other program. The prompt is the barrier; what the helper allows stays limited to exact items with system protection on.
 * On Windows another process of the user can only make the start fail by connecting to the pipe first.
 
 ## PIN Model

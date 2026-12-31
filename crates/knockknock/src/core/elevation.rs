@@ -17,7 +17,7 @@ mod tests;
 mod windows;
 
 #[cfg(windows)]
-pub(crate) use windows::{elevated, hold_program, program_held, run_as};
+pub(crate) use windows::{elevated, held_program, hold_program, image, own_image, run_as};
 
 /// Whether the administrator prompt would elevate this same user. The restart
 /// and the administrator helper are offered under the same conditions.
@@ -187,7 +187,12 @@ impl Elevation {
         lost: Option<PresetsLostConfirmed>,
     ) -> Result<Started, RestartError> {
         self.offer(end).map_err(RestartError::Unavailable)?;
-        let program = std::env::current_exe().map_err(RestartError::Program)?;
+        // The path that is held against replacement.
+        #[cfg(windows)]
+        let program = own_image();
+        #[cfg(not(windows))]
+        let program = std::env::current_exe();
+        let program = program.map_err(RestartError::Program)?;
         // Each guard gives way again on every return but the last.
         let restart = self.runner.hold_for_restart()?;
         let (_presets, saved) = self.runner.presets().hold_for_restart(lost.is_some())?;

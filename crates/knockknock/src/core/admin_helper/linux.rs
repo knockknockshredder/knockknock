@@ -8,7 +8,9 @@
 
 use std::fs::File;
 use std::io::{self, Read as _, Write as _};
-use std::os::fd::{AsRawFd as _, FromRawFd as _};
+use std::os::fd::{AsRawFd as _, FromRawFd as _, OwnedFd};
+use std::os::unix::fs::FileExt as _;
+use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 
@@ -67,21 +69,24 @@ fn start_with(pkexec: Option<&Path>, helper: &[u8], argument: &str) -> Result<Ch
         }
         None => Command::new(&path),
     };
-    // Every descriptor of this process is close-on-exec, the pipe ends and the
+    // A socket, not pipes: another program of this user could open a pipe
+    // through /proc and speak for either side.
+    let (ours, theirs) = UnixStream::pair()?;
+    // Every descriptor of this process is close-on-exec, the socket and the
     // memory file included, so no other child gets them.
     let mut child = command
         .arg(argument)
         .env_clear()
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
+        .stdin(OwnedFd::from(theirs.try_clone()?))
+        .stdout(OwnedFd::from(theirs))
         .stderr(Stdio::piped())
         .spawn()?;
-    let (Some(stdin), Some(stdout), Some(mut stderr)) =
-        (child.stdin.take(), child.stdout.take(), child.stderr.take())
-    else {
+    // It keeps the helper's end, and the end of the helper would not be seen.
+    drop(command);
+    let Some(mut stderr) = child.stderr.take() else {
         return Err(StartError::Failed("a stream is missing".to_owned()));
     };
-    let mut channel = unix_channel::channel(stdout.into(), stdin.into());
+    let mut channel = unix_channel::channel(ours.try_clone()?.into(), ours.into());
     if !unix_channel::greeted(&mut channel) {
         drop(channel);
         let mut said = String::new();
@@ -123,12 +128,28 @@ fn sealed(content: &[u8]) -> Result<File, StartError> {
         _ => error.into(),
     })?;
     file.write_all(content)?;
+    seal(&file, content)?;
+    Ok(file)
+}
+
+/// Seal `file` and make sure that it holds `content`. Until the seals are set,
+/// another program of this user can open it through /proc and write to it.
+fn seal(file: &File, content: &[u8]) -> Result<(), StartError> {
     let seals = libc::F_SEAL_WRITE | libc::F_SEAL_GROW | libc::F_SEAL_SHRINK | libc::F_SEAL_SEAL;
     // SAFETY: the descriptor is open; the call takes no pointers.
     if unsafe { libc::fcntl(file.as_raw_fd(), libc::F_ADD_SEALS, seals) } < 0 {
         return Err(io::Error::last_os_error().into());
     }
-    Ok(file)
+    let mut held = vec![0; content.len()];
+    let same = file.metadata()?.len() == content.len() as u64
+        && file.read_exact_at(&mut held, 0).is_ok()
+        && held == content;
+    if !same {
+        return Err(StartError::Failed(
+            "the copy of the helper was changed".to_owned(),
+        ));
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -168,6 +189,33 @@ mod tests {
         let path = format!("/proc/{}/fd/{}", std::process::id(), file.as_raw_fd());
         assert_eq!(std::fs::read(&path).unwrap(), b"program");
         assert!(std::fs::write(&path, b"other").is_err());
+    }
+
+    #[test]
+    fn a_copy_that_was_written_to_before_the_seal_is_refused() {
+        for changed in [b"PROGRAM".as_slice(), b"program and more", b"prog", b""] {
+            // SAFETY: the name is NUL terminated; the result is checked.
+            let fd = unsafe { libc::memfd_create(c"test".as_ptr(), libc::MFD_ALLOW_SEALING) };
+            assert!(fd >= 0);
+            // SAFETY: the call returned this new descriptor, and only this owns it.
+            let mut file = unsafe { File::from_raw_fd(fd) };
+            file.write_all(changed).unwrap();
+            assert!(matches!(
+                seal(&file, b"program"),
+                Err(StartError::Failed(_))
+            ));
+        }
+    }
+
+    /// The helper's ends of the channel, as another program would find them.
+    #[test]
+    fn the_channel_cannot_be_opened_through_proc() {
+        let helper = b"#!/bin/sh\nprintf 'knock'\nfor n in 0 1; do\n  \
+            if (: < /proc/$$/fd/$n) 2>/dev/null; then echo opened >&2; fi\ndone\nexit 3\n";
+        let Err(StartError::Failed(detail)) = start_with(None, helper, HASH) else {
+            panic!("it started");
+        };
+        assert!(!detail.contains("opened"), "{detail}");
     }
 
     #[test]

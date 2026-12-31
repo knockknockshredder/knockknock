@@ -93,7 +93,7 @@ jobs:
           case "${{ matrix.system }}" in
             windows) minimum=637 ;;
             macos) minimum=623 ;;
-            x11 | wayland) minimum=623 ;;
+            x11 | wayland) minimum=625 ;;
             *) echo "::error::no recorded test count for ${{ matrix.system }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/app-tests.log"
