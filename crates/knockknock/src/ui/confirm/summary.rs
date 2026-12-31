@@ -9,7 +9,7 @@ use super::super::format;
 use super::super::model::{browser_name, reason_text, recoverable_text, trash_name};
 use crate::core::computer::{Browser, Running};
 use crate::core::review::{Excluded, Review, ReviewItem, Status};
-use crate::core::scan::{FailureReason, ItemScan, ListedEntry, TrashReason};
+use crate::core::scan::{AdminFiles, FailureReason, ItemScan, ListedEntry, TrashReason};
 use crate::core::vault::{Item, PathKind, PresetId};
 
 /// One line of the dialog: a number, what it counts, and what a click shows.
@@ -56,6 +56,7 @@ pub struct Facts {
     pub review: Review,
     /// One for each included item, in the order of the review.
     pub counted: Vec<ItemScan>,
+    pub admin: AdminFiles,
     pub browsers: Vec<Browser>,
     pub pin_needed: bool,
     /// The names of the selected presets.
@@ -118,6 +119,7 @@ pub fn summary(facts: Facts) -> Summary {
     let Facts {
         review,
         counted,
+        admin,
         browsers,
         pin_needed,
         presets,
@@ -182,6 +184,7 @@ pub fn summary(facts: Facts) -> Summary {
             Details::Text(review.read_only().to_vec()),
         ));
     }
+    admin_line(&admin, &mut lines);
     let protected: Vec<String> = items
         .iter()
         .filter_map(|entry| {
@@ -287,6 +290,24 @@ pub fn summary(facts: Facts) -> Summary {
         button,
         lines,
         files: files_of,
+    }
+}
+
+fn admin_line(admin: &AdminFiles, lines: &mut Vec<Line>) {
+    let paths: Vec<String> = admin
+        .items
+        .iter()
+        .flat_map(|item| &item.paths)
+        .map(|path| path.display().to_string())
+        .collect();
+    if !paths.is_empty() {
+        let n = paths.len() as u64;
+        let text = word(
+            n,
+            "file needs administrator rights",
+            "files need administrator rights",
+        );
+        lines.push(line(n, text, Details::Text(paths)));
     }
 }
 

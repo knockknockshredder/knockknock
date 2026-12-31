@@ -21,6 +21,7 @@ use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
 use crate::core::DataDir;
 
+mod admin;
 mod clipboard;
 
 const PIN: &str = "135790";

@@ -460,6 +460,8 @@ Elevation does not:
 
 On Windows, "Retry as administrator" starts the application's own `.exe` again. While KnockKnock runs, other programs cannot replace that file. A program that replaced it before KnockKnock was started is not noticed: the file is not signed, so the Windows prompt cannot name its publisher.
 
+The review's count of files that need administrator rights is an estimate from their permissions at that moment. It can be too low: entries whose permissions this user may not read (for example, much of another user's profile) are not counted. Files in use, protection by other software, and macOS privacy controls are not looked at. Administrator rights may still not be enough for a counted file.
+
 ## Compliance
 
 KnockKnock may be one component in an authorized data-retention or disposal process.

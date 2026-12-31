@@ -25,9 +25,10 @@ use super::run::Runner;
 #[cfg(any(test, feature = "driver"))]
 use super::scan::ListedBin;
 use super::scan::{
-    check_root, detected_profiles, protection, EntryKind, FailureReason, Places, PROFILE_PARTS,
+    admin_files, check_root, detected_profiles, protection, AdminFiles, CancellationToken,
+    EntryKind, FailureReason, ItemScan, Places, PROFILE_PARTS,
 };
-use super::vault::PresetStore;
+use super::vault::{Item, PresetStore};
 use super::DataDir;
 #[cfg(test)]
 pub use stand_ins::Prompt;
@@ -142,6 +143,16 @@ impl Computer {
             .clone()
     }
 
+    /// Has this stand-in computer say that these need administrator rights.
+    #[cfg(test)]
+    pub fn set_admin_files(&self, found: AdminFiles) {
+        let stand_ins = self.stand_ins.as_ref().expect("a stand-in computer");
+        *stand_ins
+            .admin_files
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner) = found;
+    }
+
     /// The review and the run of this computer.
     pub fn core(&self, dir: &DataDir, presets: &PresetStore) -> (Reviews, Runner) {
         #[cfg(any(test, feature = "driver"))]
@@ -212,6 +223,28 @@ impl Computer {
             let _ = deleted;
             None
         }
+    }
+
+    /// Which of what the items delete needs administrator rights; `counted`
+    /// holds the scan of each. `None` when cancelled. Reads the permissions of
+    /// every entry, so call it off the interface thread. A folder has none
+    /// unless a test says so.
+    pub fn admin_files(
+        &self,
+        items: &[Item],
+        counted: &[ItemScan],
+        cancel: &CancellationToken,
+    ) -> Option<AdminFiles> {
+        #[cfg(any(test, feature = "driver"))]
+        if let Some(stand_ins) = &self.stand_ins {
+            let found = stand_ins.admin_files.lock();
+            return Some(
+                found
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .clone(),
+            );
+        }
+        admin_files(items, counted, cancel)
     }
 
     /// Where one count looks. Build one for each count, so that it has the

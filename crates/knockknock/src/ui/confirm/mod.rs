@@ -212,12 +212,16 @@ impl Shredder {
                 .map(|entry| entry.item().clone())
                 .collect();
             let counted = count(&items, &places, &token).ok_or("Cancelled")?;
+            let admin = computer
+                .admin_files(&items, &counted, &token)
+                .ok_or("Cancelled")?;
             let browsers = computer.browsers();
             // What cannot be read counts as protected.
             let pin_needed = !matches!(pins.protection(), Ok(Protection::Off));
             Ok::<_, &'static str>(summary(Facts {
                 review,
                 counted,
+                admin,
                 browsers,
                 pin_needed,
                 presets,

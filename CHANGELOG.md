@@ -15,6 +15,7 @@ The interface is now native Rust, built with GPUI, and presets replace the singl
 
 - **Presets** — Named presets hold files, folders, browser profiles, and the Recycle Bin or Trash. Several can be deleted together; an item in more than one is deleted once. Removing a preset never touches the files in it.
 - **Clipboard in a preset** — Deleting the preset empties the clipboard. Clipboard history, synced copies, and copies held by other programs are not cleared. The saved list moves to schema 4; a schema 3 list is still read.
+- **Administrator rights in the review** — Before anything is deleted, the review says how many files this user may not delete but an administrator (root) could, and lists them.
 - **FileVault in the report** — On macOS, when deleted data may be recoverable, the report says whether FileVault protects the Mac's own drive.
 - **Work without a PIN** — The first start no longer requires a PIN. Without one, presets last until the app closes.
 

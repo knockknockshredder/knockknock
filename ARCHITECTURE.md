@@ -144,7 +144,7 @@ Security-sensitive checks must also exist in `src/core/` and the deletion engine
 * `pin` - PIN hashing, verification, persistent lockout, and the proof that a check passed.
 * `review` - freezes selected presets and current settings into a review that a run can take; nothing not reviewed can be deleted.
 * `run` - the only way to start or stop a deletion; it takes a frozen review, asks for the PIN itself, runs the engine, and reports events.
-* `scan` - reads names and metadata inside preset items for display; it changes nothing.
+* `scan` - reads names, metadata, and permissions inside preset items for display; it changes nothing.
 * `settings` - loads and saves `settings.json` in the data folder.
 * `steps` - shared write and erase steps for PIN files and the saved preset list.
 * `vault` - the presets in memory and their encrypted saved copy, opened and saved under the PIN proof.
@@ -633,6 +633,17 @@ It does not:
 * bypass every operating-system protection;
 * change unsupported storage into supported storage;
 * change a deletion result.
+
+### What needs administrator rights
+
+While a review is made, `scan/access` looks at every chosen file, everything in chosen folders, and what a browser profile item deletes, off the interface thread and cancelled with the review. The review says how many entries this user may not delete by their permissions but the same user with administrator rights (root on Linux and macOS) could, and lists their paths. The bin and the clipboard are not looked at. The line only informs; it changes nothing about what a run does.
+
+The rule follows what the engine opens each entry with:
+
+* **Windows** - the folder holding an entry needs list and add-file rights (files are renamed in it before removal); the entry needs read data, write data, write attributes, and synchronize, plus `DELETE` and read attributes unless the folder grants them; folders above need list rights. The security descriptor is read with `READ_CONTROL` only and checked with `AccessCheck` against this process's token and its linked administrator token. Nothing is looked for when the process is elevated or has no linked token.
+* **Linux and macOS** - folders on the way need read and search; a folder's entries need write on it (the engine first gives a folder it deletes the owner's write bit) and respect the sticky bit; a file needs read and write after the same change. Checked with `faccessat` for the effective user. What root could not delete either is left out: read-only file systems, immutable and append-only entries, System Integrity Protection, hard-linked and special files, and files without the owner's write bit that belong to neither this user nor root. Nothing is looked for when running as root.
+
+Links are not followed and other volumes are not entered. An entry whose permissions cannot be read is not counted, so the number can be too low. Being counted does not mean administrator rights are enough to delete it.
 
 ## Tray and Notifications
 

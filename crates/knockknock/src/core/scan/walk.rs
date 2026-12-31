@@ -40,6 +40,13 @@ pub(super) fn entry_kind(metadata: &Metadata) -> EntryKind {
 #[derive(Debug, Default)]
 pub struct Folders(HashMap<PathBuf, Tally>);
 
+impl Folders {
+    /// The folders, each as the walk read it.
+    pub(super) fn paths(&self) -> impl Iterator<Item = &PathBuf> {
+        self.0.keys()
+    }
+}
+
 #[cfg(unix)]
 fn volume(metadata: &Metadata) -> u64 {
     std::os::unix::fs::MetadataExt::dev(metadata)

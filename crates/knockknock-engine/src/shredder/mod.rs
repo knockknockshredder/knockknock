@@ -4,6 +4,8 @@ pub mod engine;
 pub mod errors;
 pub mod journal;
 pub mod logging;
+#[cfg(unix)]
+pub mod permissions;
 pub mod platform;
 pub mod policy;
 pub mod progress;

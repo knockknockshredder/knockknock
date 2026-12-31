@@ -11,7 +11,7 @@ use std::sync::{Mutex, MutexGuard, PoisonError};
 use super::{Browser, Running};
 use crate::core::browser_data::lies_below;
 use crate::core::elevation::{RestartError, System, Unavailable};
-use crate::core::scan::ListedBin;
+use crate::core::scan::{AdminFiles, ListedBin};
 
 pub(in crate::core) struct StandIns {
     folder: PathBuf,
@@ -27,6 +27,8 @@ pub(in crate::core) struct StandIns {
     pub prompt: Mutex<Option<std::sync::Arc<Prompt>>>,
     /// Whether FileVault is on. Unknown unless a test says so.
     pub file_vault: Mutex<Option<bool>>,
+    /// What needs administrator rights. Nothing unless a test says so.
+    pub admin_files: Mutex<AdminFiles>,
 }
 
 impl StandIns {
@@ -41,6 +43,7 @@ impl StandIns {
             #[cfg(test)]
             prompt: Mutex::default(),
             file_vault: Mutex::default(),
+            admin_files: Mutex::default(),
         };
         let profiles = stand_ins.browsers.iter().flat_map(|browser| {
             let paths = browser.profiles.iter().map(|profile| &profile.path);

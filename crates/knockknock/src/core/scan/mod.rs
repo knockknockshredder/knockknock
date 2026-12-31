@@ -4,10 +4,12 @@
 //! The engine's deletion walk is private and tied to deletion, so `walk` reads
 //! folders itself, by the same rules for links and depth.
 //!
+//! - `access`: which entries need administrator rights to be deleted.
 //! - `item`: the checks before an item is added or scanned.
 //! - `walk`: counting a folder, and listing one level of it.
 //! - `overlap`: which items are counted when several presets are selected.
 
+mod access;
 mod item;
 mod overlap;
 mod walk;
@@ -26,6 +28,8 @@ use super::settings::stored_protect_system_files;
 use super::vault::Item;
 use super::DataDir;
 
+pub(in crate::core) use access::admin_files;
+pub use access::{AdminFiles, AdminItem};
 pub(in crate::core) use item::check_root;
 pub(in crate::core) use item::trash_failure;
 pub use item::{check_paths, Refusal};
