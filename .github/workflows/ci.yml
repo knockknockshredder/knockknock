@@ -66,9 +66,9 @@ jobs:
           # feature enabled. Update the matching OS count when tests are added
           # or removed; do not lower it to hide missing tests.
           case "${{ matrix.platform }}" in
-            ubuntu-22.04) minimum=452 ;;
-            windows-latest) minimum=444 ;;
-            macos-15) minimum=411 ;;
+            ubuntu-22.04) minimum=453 ;;
+            windows-latest) minimum=445 ;;
+            macos-15) minimum=412 ;;
             *) echo "::error::no recorded test count for ${{ matrix.platform }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/rust-tests.log"
@@ -87,8 +87,24 @@ jobs:
             exit 1
           fi
 
+      - name: Lint and test the administrator helper
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo clippy --locked -p knockknock-helper --all-targets -- -D warnings
+          cargo test --locked -p knockknock-helper
+
       # Each step requires the number of tests it runs to have passed, so that
       # a renamed test cannot turn it into a silent no-op.
+      - name: Run the administrator helper against root-owned files (Ubuntu, macOS)
+        if: matrix.platform != 'windows-latest'
+        run: |
+          set -euo pipefail
+          cargo test --locked -p knockknock-helper --test program \
+            -- --ignored --exact as_root_it_deletes_exactly_the_listed_root_owned_items \
+            2>&1 | tee "$RUNNER_TEMP/as-root.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/as-root.log"
+
       - name: Run storage tests on disk images (Ubuntu)
         if: matrix.platform == 'ubuntu-22.04'
         env:
