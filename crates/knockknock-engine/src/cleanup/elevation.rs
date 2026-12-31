@@ -25,7 +25,7 @@ pub(super) struct SystemRunner;
 
 /// Looks a tool up in the system directories only, never through `PATH`.
 #[cfg(target_os = "linux")]
-pub(super) fn system_tool(name: &str) -> Option<PathBuf> {
+pub fn system_tool(name: &str) -> Option<PathBuf> {
     ["/usr/sbin", "/usr/bin", "/sbin", "/bin"]
         .iter()
         .map(|dir| Path::new(dir).join(name))
