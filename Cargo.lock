@@ -4270,6 +4270,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "knockknock-helper"
+version = "0.8.0"
+dependencies = [
+ "knockknock-engine",
+ "libc",
+ "tempfile",
+]
+
+[[package]]
 name = "kqueue"
 version = "1.2.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"

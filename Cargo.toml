@@ -1,5 +1,5 @@
 [workspace]
-members = ["crates/knockknock-engine", "crates/knockknock"]
+members = ["crates/knockknock-engine", "crates/knockknock-helper", "crates/knockknock"]
 resolver = "2"
 
 # Keep target/ small: line tables keep backtraces in our code, dependencies need
