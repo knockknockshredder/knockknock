@@ -121,6 +121,12 @@ impl StandIns {
         }
     }
 
+    /// What needs administrator rights here.
+    pub fn admin_files(&self) -> AdminFiles {
+        let found = self.admin_files.lock();
+        found.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
     pub fn profiles(&self, browser_id: &str) -> Vec<PathBuf> {
         self.browsers
             .iter()

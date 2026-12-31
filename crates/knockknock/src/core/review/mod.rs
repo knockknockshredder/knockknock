@@ -5,10 +5,12 @@
 //! and [`Reviews::take`] is the only way to a run, so nothing that was not
 //! reviewed can be deleted.
 //!
+//! - `admin`: what of a review needs administrator rights.
 //! - `build`: reading what is selected now and freezing it.
 //! - `take`: what of a frozen review may still run.
 //! - `surroundings`: what of this computer a review looks at.
 
+mod admin;
 mod build;
 mod surroundings;
 mod take;
@@ -17,6 +19,7 @@ mod tests;
 
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 
+use knockknock_engine::elevated::HelperItem;
 use knockknock_engine::shredder::review::BrowserToClose;
 use knockknock_engine::shredder::types::DeletionPolicy;
 
@@ -27,6 +30,7 @@ use super::settings::{stored, Settings};
 use super::vault::{Item, Mark, Preset, PresetId, PresetStore};
 use super::{DataDir, DeletionMethod, WriteCheck};
 
+pub use admin::Counted;
 #[cfg(test)]
 pub(in crate::core) use surroundings::Drives;
 use surroundings::Surroundings;
@@ -277,6 +281,8 @@ struct Latest {
     /// The number of the last review asked for.
     asked: u64,
     ready: Option<Arc<Frozen>>,
+    /// What the helper may be given for the ready review. Empty until counted.
+    admin: Vec<HelperItem>,
     /// What the ready review was asked for, read before it was made.
     seen: Option<Seen>,
 }
@@ -356,6 +362,7 @@ impl Reviews {
         let mut latest = self.0.latest();
         latest.asked += 1;
         latest.ready = None;
+        latest.admin = Vec::new();
         // There are no cleanup records to drop here: a run holds its own and
         // hands them over only to clean up, so that this cannot take them from
         // a run in progress.
@@ -400,6 +407,7 @@ impl Reviews {
         let mut latest = self.0.latest();
         latest.asked += 1;
         latest.ready = None;
+        latest.admin = Vec::new();
     }
 
     /// Whether `selected` and the settings are still what review `id` was made

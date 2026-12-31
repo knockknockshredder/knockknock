@@ -9,11 +9,12 @@ use knockknock_engine::shredder::review::{review_deletion, ReviewRequest};
 
 use super::*;
 use crate::core::pin::NoPinConfirmed;
-use crate::core::scan::{ListedBin, ListedEntry, TrashReport};
+use crate::core::scan::{AdminFiles, ListedBin, ListedEntry, TrashReport};
 use crate::core::settings::{ProtectionOffConfirmed, SettingsStore};
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::PathKind;
 
+mod admin;
 mod freeze;
 mod retry;
 mod take;
@@ -25,6 +26,10 @@ struct World {
     /// Paths containing this are on a solid-state drive.
     solid: Option<String>,
     asked: Vec<ReviewRequest>,
+    /// What the permission check finds.
+    admin: AdminFiles,
+    /// No way to start the administrator helper.
+    no_helper: bool,
 }
 
 impl Default for World {
@@ -34,6 +39,8 @@ impl Default for World {
             profiles: Vec::new(),
             solid: None,
             asked: Vec::new(),
+            admin: AdminFiles::default(),
+            no_helper: false,
         }
     }
 }
@@ -139,6 +146,7 @@ fn stand_ins(world: &Arc<Mutex<World>>) -> Surroundings {
     let (trash, profiles, magnetic, asked) =
         (world.clone(), world.clone(), world.clone(), world.clone());
     let listed = world.clone();
+    let (admin, helper) = (world.clone(), world.clone());
     Surroundings {
         trash: Box::new(move || {
             let bins = trash.lock().unwrap().bins.clone()?;
@@ -171,6 +179,8 @@ fn stand_ins(world: &Arc<Mutex<World>>) -> Surroundings {
         }),
         data: Box::new(|_| Vec::new()),
         running: Box::new(|_, _| false),
+        admin: Box::new(move |_, _, _| Some(admin.lock().unwrap().admin.clone())),
+        helper: Box::new(move || !helper.lock().unwrap().no_helper),
     }
 }
 

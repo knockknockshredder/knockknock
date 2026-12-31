@@ -1,5 +1,6 @@
 //! What of a frozen review may still run.
 
+use knockknock_engine::elevated::HelperItem;
 use knockknock_engine::shredder::policy::ProtectedLocations;
 use knockknock_engine::shredder::root_execution::types::{ExecuteRootRequest, ExecuteRootsRequest};
 use knockknock_engine::shredder::types::DeletionPolicy;
@@ -79,6 +80,9 @@ pub(in crate::core) struct Run {
     pub left_out: Vec<LeftOut>,
     /// The browsers the review said would be closed.
     pub close: Vec<String>,
+    /// What needs administrator rights and the helper may be given, as counted
+    /// for this review.
+    pub admin: Vec<HelperItem>,
     listed: Vec<(String, Vec<(PresetId, Item)>)>,
     mark: Mark,
     selected: Vec<PresetId>,
@@ -156,12 +160,14 @@ impl Reviews {
         id: ReviewId,
         selected: &[PresetId],
     ) -> Result<Run, TakeError> {
-        let frozen = self
-            .0
-            .latest()
-            .ready
-            .take_if(|review| review.id == id)
-            .ok_or(TakeError::Stale)?;
+        let (frozen, admin) = {
+            let mut latest = self.0.latest();
+            let frozen = latest
+                .ready
+                .take_if(|review| review.id == id)
+                .ok_or(TakeError::Stale)?;
+            (frozen, std::mem::take(&mut latest.admin))
+        };
         if let Some(blocker) = frozen.blocker {
             return Err(TakeError::NotStartable(blocker));
         }
@@ -192,6 +198,7 @@ impl Reviews {
                 .iter()
                 .map(|browser| browser.browser_id.clone())
                 .collect(),
+            admin,
             listed: Vec::new(),
             mark: frozen.mark,
             selected: selected.to_vec(),

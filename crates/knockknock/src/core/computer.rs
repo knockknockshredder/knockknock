@@ -22,13 +22,14 @@ use knockknock_engine::browser::types::BrowserRunningStatus;
 use super::elevation::Elevation;
 use super::review::Reviews;
 use super::run::Runner;
+#[cfg(test)]
+use super::scan::AdminFiles;
 #[cfg(any(test, feature = "driver"))]
 use super::scan::ListedBin;
 use super::scan::{
-    admin_files, check_root, detected_profiles, protection, AdminFiles, CancellationToken,
-    EntryKind, FailureReason, ItemScan, Places, PROFILE_PARTS,
+    check_root, detected_profiles, protection, EntryKind, FailureReason, Places, PROFILE_PARTS,
 };
-use super::vault::{Item, PresetStore};
+use super::vault::PresetStore;
 use super::DataDir;
 #[cfg(test)]
 pub use stand_ins::Prompt;
@@ -223,28 +224,6 @@ impl Computer {
             let _ = deleted;
             None
         }
-    }
-
-    /// Which of what the items delete needs administrator rights; `counted`
-    /// holds the scan of each. `None` when cancelled. Reads the permissions of
-    /// every entry, so call it off the interface thread. A folder has none
-    /// unless a test says so.
-    pub fn admin_files(
-        &self,
-        items: &[Item],
-        counted: &[ItemScan],
-        cancel: &CancellationToken,
-    ) -> Option<AdminFiles> {
-        #[cfg(any(test, feature = "driver"))]
-        if let Some(stand_ins) = &self.stand_ins {
-            let found = stand_ins.admin_files.lock();
-            return Some(
-                found
-                    .unwrap_or_else(std::sync::PoisonError::into_inner)
-                    .clone(),
-            );
-        }
-        admin_files(items, counted, cancel)
     }
 
     /// Where one count looks. Build one for each count, so that it has the

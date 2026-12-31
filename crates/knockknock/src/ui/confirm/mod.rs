@@ -25,7 +25,7 @@ use super::progress::{Again, ProgressItem, RunProgress};
 use crate::core::pin::{CheckError, Protection};
 use crate::core::review::{Retry, ReviewError, Source, TakeError};
 use crate::core::run::{Consents, RunEvent, StartError};
-use crate::core::scan::{count, CancellationToken};
+use crate::core::scan::CancellationToken;
 use crate::core::vault::{Item, PresetId};
 
 pub enum Stage {
@@ -195,7 +195,7 @@ impl Shredder {
         };
         let pending = session.reviews.request(source);
         let (computer, dir) = (session.computer.clone(), session.dir.clone());
-        let pins = session.pins.clone();
+        let (pins, reviews) = (session.pins.clone(), session.reviews.clone());
         let mut confirm = Confirm::new(retry, cx);
         let token = confirm.token.clone();
         let made = cx.background_spawn(async move {
@@ -208,20 +208,14 @@ impl Shredder {
             let places = computer
                 .places(&dir)
                 .map_err(|_| "Couldn't read the protected locations")?;
-            let items: Vec<_> = included(&review)
-                .map(|entry| entry.item().clone())
-                .collect();
-            let counted = count(&items, &places, &token).ok_or("Cancelled")?;
-            let admin = computer
-                .admin_files(&items, &counted, &token)
-                .ok_or("Cancelled")?;
+            let found = reviews.count(&review, &places, &token).ok_or("Cancelled")?;
             let browsers = computer.browsers();
             // What cannot be read counts as protected.
             let pin_needed = !matches!(pins.protection(), Ok(Protection::Off));
             Ok::<_, &'static str>(summary(Facts {
                 review,
-                counted,
-                admin,
+                counted: found.items,
+                admin: found.admin,
                 browsers,
                 pin_needed,
                 presets,
