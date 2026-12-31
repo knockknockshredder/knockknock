@@ -748,6 +748,33 @@ fn a_panic_in_any_pass_ends_the_run_once_and_claims_nothing() {
     }
 }
 
+#[test]
+fn a_stop_before_the_last_pass_still_says_why_the_item_is_left() {
+    let fixture = Fixture::new();
+    let folder = fixture.folder("chosen");
+    let inner = folder.join("inner");
+    fs::create_dir(&inner).unwrap();
+    fixture.needs_admin(&[&inner]);
+    let runner = fixture.runner.clone();
+    // The helper answers that the folder is removed.
+    fixture.helper().at = Some((
+        1,
+        Box::new(move || {
+            runner.stop(None).unwrap();
+        }),
+    ));
+
+    let events = fixture.run_with_rights();
+
+    assert!(folder.exists() && !inner.exists(), "{events:?}");
+    let finished = finished(&events);
+    assert!(finished.stopped);
+    let result = result_of(finished, &folder);
+    assert_eq!(result.status, RootStatus::Failed);
+    assert!(!result.failures.is_empty(), "{result:?}");
+    assert_eq!(kept(&fixture), 1);
+}
+
 /// A file the normal run cannot delete and the helper was not given keeps both
 /// folders: each is reported once, and the helper's "not empty" adds nothing.
 #[test]

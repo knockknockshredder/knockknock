@@ -96,7 +96,6 @@ fn one(
     // What the last normal pass says.
     let looked_again = second.is_some();
     let last = second.as_ref().or(first.as_ref());
-    let (failures, files_failed) = failures(last, looked_again, &helper, &removed_by_helper, known);
     let last_status = last.map(|result| result.status);
     let last_not_started = last.map(|result| result.files_not_started);
     let root_removed_by_helper = removed_by_helper.contains(path);
@@ -105,6 +104,10 @@ fn one(
             .iter()
             .chain(&second)
             .any(|result| result.root_removed);
+    // A Stop can keep the last pass from looking again. Without it, only the
+    // removed item itself shows that nothing keeps its folders any more.
+    let settled = looked_again || root_removed;
+    let (failures, files_failed) = failures(last, settled, &helper, &removed_by_helper, known);
     let helper_not_started = helper.iter().map(|result| result.files_not_started).sum();
 
     let mut total = blank(
@@ -169,7 +172,7 @@ fn one(
 /// What is still failed, one line for each path, and how many files that is.
 fn failures(
     last: Option<&RootResultDto>,
-    looked_again: bool,
+    settled: bool,
     helper: &[RootResultDto],
     removed_by_helper: &HashSet<&Path>,
     known: &Known,
@@ -185,11 +188,11 @@ fn failures(
         .iter()
         .filter(|failure| {
             let path = Path::new(&failure.path);
-            // Without an answer, what the helper says stands. And nothing
-            // looked again at a folder it removed after the last pass.
-            !known.unanswered.contains(path)
-                && (looked_again
-                    || !(known.folder_items.contains(path) && removed_by_helper.contains(path)))
+            // Without an answer, what the helper says stands. And a folder it
+            // removed after the last pass is no reason any more, unless it is
+            // all there is to say about an item that stays.
+            let removed = known.folder_items.contains(path) && removed_by_helper.contains(path);
+            !known.unanswered.contains(path) && !(settled && removed)
         })
         .cloned()
         .collect();
