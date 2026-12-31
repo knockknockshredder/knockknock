@@ -193,6 +193,8 @@ pub(crate) fn execute_roots(
         skip: HashSet::new(),
         skip_identities: HashSet::new(),
         exact: false,
+        chosen: None,
+        above: Vec::new(),
         expected: None,
     };
     let mut results: Vec<Option<RootResultDto>> = roots.iter().map(|_| None).collect();
@@ -240,6 +242,8 @@ pub(crate) fn execute_roots(
     }
 }
 
+mod below;
+
 /// Deletes reviewed items one at a time: each only while it is still the item
 /// with the expected identity, and a folder only when it is empty. Nothing is
 /// walked, and a file is not written before its crash record is stored.
@@ -271,18 +275,23 @@ impl<'a> ExactRun<'a> {
             skip: HashSet::new(),
             skip_identities: HashSet::new(),
             exact: true,
+            chosen: None,
+            above: Vec::new(),
             expected: None,
         })
     }
 
     /// `path` is what is opened; the request's own path only names the item in
-    /// the result. `expected` is its volume and file number.
+    /// the result. `chosen` is what the user chose and `path` lies in; no mount
+    /// below it is entered. `expected` is the item's volume and file number.
     pub(crate) fn delete(
         &mut self,
         request: &ExecuteRootRequest,
         path: &Path,
+        chosen: &Path,
         expected: (u64, u128),
     ) -> RootResultDto {
+        self.0.chosen = Some(chosen.to_path_buf());
         self.0.expected = Some(expected);
         let mut tally = Tally::default();
         let outcome = self.0.root(request, path, &mut tally);
@@ -597,6 +606,10 @@ struct Run<'a> {
     skip_identities: HashSet<NodeIdentity>,
     /// Only the selected items themselves, as in [`ExactRun`].
     exact: bool,
+    /// What the user chose and the current root lies in, for an [`ExactRun`].
+    chosen: Option<PathBuf>,
+    /// The folders opened on the way from there to `parent`.
+    above: Vec<DirHandle>,
     /// The identity the current root must have.
     expected: Option<(u64, u128)>,
 }
@@ -604,6 +617,9 @@ struct Run<'a> {
 impl Run<'_> {
     fn release_parent(&mut self) {
         if let Some((_, handle, ..)) = self.parent.take() {
+            self.io.close(&handle.as_node());
+        }
+        for handle in self.above.drain(..).rev() {
             self.io.close(&handle.as_node());
         }
     }
@@ -617,6 +633,15 @@ impl Run<'_> {
             }
         }
         self.release_parent();
+        let (handle, identity, place) = match self.chosen.clone() {
+            Some(chosen) if path.starts_with(&chosen) => self.open_below(&chosen, path)?,
+            _ => self.open_by_path(path)?,
+        };
+        self.parent = Some((path.to_path_buf(), handle, identity, place));
+        Ok((handle, identity, place))
+    }
+
+    fn open_by_path(&self, path: &Path) -> Result<(DirHandle, NodeIdentity, Place), ShredError> {
         let handle = self.io.open_dir_nofollow(path)?;
         let identity = match self.io.identity(&handle.as_node()) {
             Ok(identity) if identity.kind() == NodeKind::Directory => identity,
@@ -636,7 +661,6 @@ impl Run<'_> {
                 return Err(error);
             }
         };
-        self.parent = Some((path.to_path_buf(), handle, identity, place));
         Ok((handle, identity, place))
     }
 
@@ -738,7 +762,14 @@ impl Run<'_> {
             return RootOutcome::not_walked();
         }
 
+        // An item inside what was chosen is opened as the walk of a chosen
+        // folder opens its children: not into a mount.
+        let below = self
+            .chosen
+            .as_ref()
+            .is_some_and(|chosen| parent_path.starts_with(chosen));
         let inspected = match name {
+            Some(name) if below => self.io.inspect(&parent, name),
             Some(name) => self.io.inspect_root(&parent, name),
             None => Ok(parent.as_node()),
         };

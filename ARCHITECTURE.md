@@ -673,6 +673,7 @@ The helper is started only with `Consents::admin_rights`, only for a run that pa
 
 * One request per start, bound to it by its SHA-256. Unknown fields and versions, extra data and requests over the size and item limits are refused.
 * A request lists items with the volume and file number found for them. An item that is no longer that one is refused. A folder is never walked: it is removed only if it is empty.
+* A request names the chosen item each entry lies in. The helper opens the way down from there one folder at a time and enters no mount on it, as the normal run does. The review leaves such entries out of the list.
 * Items run through the root execution path above with system protection always on. The application can add protected homes and folders, never remove one.
 * The helper writes no journal file. It sends each crash record to the application before the first byte of a file is written; without the acknowledgement the file is not touched. A file in a folder whose path is not text gets no record and is removed under its own name.
 * The application accepts a result only as far as the messages before it show it. An item without an accepted answer is reported as failed, with its content not known.

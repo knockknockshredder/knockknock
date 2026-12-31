@@ -8,9 +8,10 @@ use crate::shredder::types::{
 use serde::de::DeserializeOwned;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::ffi::OsString;
 use std::io::{self, Read, Write};
+use std::path::Path;
 use thiserror::Error;
 
 /// Raised whenever a message changes. App and helper ship together, so any
@@ -45,6 +46,8 @@ pub enum RequestError {
     RelativePath,
     #[error("the same path is in the request twice")]
     Duplicate,
+    #[error("an item does not lie in what was chosen")]
+    Outside,
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -54,6 +57,8 @@ pub(super) struct Request {
     pub method: DeletionMethod,
     pub write_check: WriteCheck,
     pub items: Vec<Item>,
+    /// What was chosen and holds items, each once.
+    pub roots: Vec<OsString>,
     /// `OsString` keeps a path as the system has it, also when it is no text.
     pub homes: Vec<OsString>,
     pub folders: Vec<OsString>,
@@ -63,6 +68,8 @@ pub(super) struct Request {
 #[serde(deny_unknown_fields)]
 pub(super) struct Item {
     pub path: OsString,
+    /// Where the chosen item that holds this one is in `roots`.
+    pub root: u32,
     pub kind: Kind,
     pub volume: u64,
     pub id: u128,
@@ -153,6 +160,8 @@ pub(super) struct Outcome {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub(super) struct Failure {
+    /// The item, or the name it was given before it was to be removed.
+    pub path: String,
     pub reason: FailureReason,
     pub content_overwritten: bool,
     pub detail: String,
@@ -218,20 +227,25 @@ fn check(request: &Request) -> Result<(), RequestError> {
     if request.version != VERSION {
         return Err(RequestError::Version);
     }
-    if request.items.len() > MAX_ITEMS {
+    if request.items.len() > MAX_ITEMS || request.roots.len() > MAX_ITEMS {
         return Err(RequestError::TooManyItems);
     }
     let paths = request
         .items
         .iter()
         .map(|item| &item.path)
+        .chain(&request.roots)
         .chain(&request.homes)
         .chain(&request.folders);
-    if paths
-        .into_iter()
-        .any(|path| !std::path::Path::new(path).is_absolute())
-    {
+    if paths.into_iter().any(|path| !Path::new(path).is_absolute()) {
         return Err(RequestError::RelativePath);
+    }
+    let inside = |item: &Item| {
+        let root = request.roots.get(item.root as usize);
+        root.is_some_and(|root| Path::new(&item.path).starts_with(root))
+    };
+    if !request.items.iter().all(inside) {
+        return Err(RequestError::Outside);
     }
     let mut seen = HashSet::new();
     if !request.items.iter().all(|item| seen.insert(&item.path)) {
@@ -276,6 +290,18 @@ pub struct Prepared {
 
 impl Prepared {
     pub fn new(request: HelperRequest) -> Result<Self, RequestError> {
+        Self::within(request, &HashMap::new())
+    }
+
+    /// `new` for items that lie inside what was chosen: `chosen` has the path
+    /// of the chosen item of each `target_id`. The helper enters no mount below
+    /// it. An item without an entry counts as chosen itself.
+    pub fn within(
+        request: HelperRequest,
+        chosen: &HashMap<&str, &Path>,
+    ) -> Result<Self, RequestError> {
+        let mut roots = Vec::new();
+        let mut places: HashMap<OsString, u32> = HashMap::new();
         let items = request
             .items
             .iter()
@@ -285,8 +311,21 @@ impl Prepared {
                     TargetKind::Directory => Kind::Folder,
                     _ => return Err(RequestError::Kind),
                 };
+                let root = chosen.get(item.target_id.as_str()).copied();
+                let root = root.unwrap_or(&item.path).as_os_str();
+                let root = match places.get(root) {
+                    Some(&place) => place,
+                    None => {
+                        let place =
+                            u32::try_from(roots.len()).map_err(|_| RequestError::TooManyItems)?;
+                        places.insert(root.to_os_string(), place);
+                        roots.push(root.to_os_string());
+                        place
+                    }
+                };
                 Ok(Item {
                     path: item.path.clone().into_os_string(),
+                    root,
                     kind,
                     volume: item.identity.volume,
                     id: item.identity.id,
@@ -304,6 +343,7 @@ impl Prepared {
             method: request.policy.method,
             write_check: request.policy.write_check,
             items,
+            roots,
             homes: paths(request.homes),
             folders: paths(request.folders),
         };

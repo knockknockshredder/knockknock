@@ -1,5 +1,7 @@
 mod channel;
 mod lying;
+#[cfg(target_os = "linux")]
+mod mounts;
 mod round_trip;
 mod wire;
 

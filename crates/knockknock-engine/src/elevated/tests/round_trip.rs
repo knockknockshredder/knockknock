@@ -19,7 +19,10 @@ pub(super) type Session = HelperSession<PipeReader, PipeWriter>;
 
 /// A helper with the real detection of this computer.
 fn connect(request: HelperRequest) -> Session {
-    let prepared = Prepared::new(request).unwrap();
+    connect_prepared(Prepared::new(request).unwrap())
+}
+
+pub(super) fn connect_prepared(prepared: Prepared) -> Session {
     let expected = prepared.digest;
     let (helper_reads, app_writes) = pipe();
     let (app_reads, helper_writes) = pipe();
@@ -43,6 +46,71 @@ fn connect_protected(request: HelperRequest, system: PathBuf) -> Session {
         })
     });
     HelperSession::connect(prepared, app_reads, app_writes)
+}
+
+/// A helper whose mount table lists `mounted`, for items chosen as `chosen`.
+fn connect_mounted(items: &[&Path], chosen: &Path, mounted: PathBuf) -> Session {
+    let request = request(items.iter().map(|path| item(path)).collect());
+    let ids: Vec<String> = request
+        .items
+        .iter()
+        .map(|item| item.target_id.clone())
+        .collect();
+    let chosen = ids.iter().map(|id| (id.as_str(), chosen)).collect();
+    let prepared = Prepared::within(request, &chosen).unwrap();
+    let expected = prepared.digest;
+    let (helper_reads, app_writes) = pipe();
+    let (app_reads, helper_writes) = pipe();
+    std::thread::spawn(move || {
+        serve_with(helper_reads, helper_writes, &expected, |homes, folders| {
+            ProtectedLocations {
+                mount_roots: vec![mounted],
+                ..ProtectedLocations::default()
+            }
+            .with_kept(homes, folders)
+        })
+    });
+    HelperSession::connect(prepared, app_reads, app_writes)
+}
+
+#[test]
+fn nothing_behind_a_mount_inside_the_chosen_folder_is_deleted() {
+    let sandbox = Sandbox::new();
+    let chosen = sandbox.folder("chosen");
+    let mounted = sandbox.folder("chosen/mounted");
+    let inner = sandbox.folder("chosen/mounted/inner");
+    let at_the_top = sandbox.file("chosen/mounted/at-the-top");
+    let deeper = sandbox.file("chosen/mounted/inner/deeper");
+    let empty = sandbox.folder("chosen/mounted/empty");
+    let beside = sandbox.file("chosen/beside");
+    let items = [&at_the_top, &deeper, &empty, &beside].map(PathBuf::as_path);
+    let mut session = connect_mounted(&items, &chosen, mounted.clone());
+
+    let files = delete_files(&mut session, &sandbox.journal);
+    let folders = delete_folders(&mut session, &sandbox.journal);
+
+    for id in ["at-the-top", "deeper"] {
+        refused(by_id(&files, id), FailureReason::ProtectedMountRoot);
+    }
+    refused(by_id(&folders, "empty"), FailureReason::ProtectedMountRoot);
+    assert!(by_id(&files, "beside").root_removed, "{files:?}");
+    assert!(at_the_top.exists() && deeper.exists() && empty.exists() && inner.exists());
+    assert!(!beside.exists());
+}
+
+/// A mount the user chose, or that lies above it, stops nothing.
+#[test]
+fn a_chosen_folder_that_is_a_mount_is_emptied() {
+    let sandbox = Sandbox::new();
+    let chosen = sandbox.folder("chosen");
+    sandbox.folder("chosen/sub");
+    let file = sandbox.file("chosen/sub/file");
+    let mut session = connect_mounted(&[&file], &chosen, chosen.clone());
+
+    let files = delete_files(&mut session, &sandbox.journal);
+
+    assert!(files.roots[0].root_removed, "{files:?}");
+    assert!(!file.exists());
 }
 
 fn delete_files(session: &mut Session, journal: &JournalStore) -> BatchRootResult {

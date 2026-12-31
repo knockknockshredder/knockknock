@@ -527,8 +527,10 @@ impl ProtectedLocations {
     ) -> Result<Self, ShredError> {
         self.kept
             .extend(with_resolved(homes.to_vec(), resolve).map_err(detection_error)?);
+        // The app's own program may lie where this process may not enter, as
+        // below the mount of an AppImage: its name still protects it.
         self.app
-            .extend(with_resolved(folders.to_vec(), resolve).map_err(detection_error)?);
+            .extend(with_resolved(folders.to_vec(), resolve_system).map_err(detection_error)?);
         Ok(self)
     }
 
@@ -1827,6 +1829,25 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, [PathBuf::from("mine"), PathBuf::from("other")]);
+    }
+
+    /// An AppImage is mounted where root may not enter, and the app names its
+    /// program there. A closed folder stands in for that mount.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_app_names_that_cannot_be_opened_stays_protected_by_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = crate::test_support::tempdir();
+        let closed = directory.path().join("closed");
+        std::fs::create_dir(&closed).expect("create folder");
+        let mode = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode));
+        mode(0o000).expect("close folder");
+        let named = closed.join("program");
+        let kept = ProtectedLocations::default().with_kept(&[], std::slice::from_ref(&named));
+        mode(0o700).expect("open folder");
+
+        let at = kept.expect("the request is taken");
+        assert_eq!(at.app, [named]);
     }
 
     #[cfg(windows)]
