@@ -106,9 +106,26 @@ fn has_processes(system: &mut impl System) -> bool {
 /// asks or ends anything, and an unknown state counts as not closed. The first
 /// call looks at every process, so a renamed program is still noticed; later
 /// calls open only what the installation's file names allow.
-pub(crate) fn closed_check<'a>(
+pub fn closed_check<'a>(
     browser_id: &str,
     profiles: &'a [PathBuf],
+) -> impl Fn() -> bool + Send + Sync + 'a {
+    check(browser_id, profiles, false)
+}
+
+/// [`closed_check`] for a deletion that takes whole folders: a profile folder
+/// that is gone holds no lock. Its processes are looked for all the same.
+pub fn closed_check_while_deleting<'a>(
+    browser_id: &str,
+    profiles: &'a [PathBuf],
+) -> impl Fn() -> bool + Send + Sync + 'a {
+    check(browser_id, profiles, true)
+}
+
+fn check<'a>(
+    browser_id: &str,
+    profiles: &'a [PathBuf],
+    gone_is_closed: bool,
 ) -> impl Fn() -> bool + Send + Sync + 'a {
     let browser = browser_by_id(browser_id);
     let directories = browser.map_or_else(Vec::new, |browser| installations(browser, profiles));
@@ -117,6 +134,7 @@ pub(crate) fn closed_check<'a>(
     move || {
         browser.is_some_and(|browser| {
             let mut system = Installed::new(&directories, browser, profiles);
+            system.gone_is_closed = gone_is_closed;
             if listed_all.swap(true, Ordering::Relaxed) {
                 system.filter = Some(&filter);
             }
@@ -198,6 +216,7 @@ struct Installed<'a> {
     processes: HashMap<Instance, os::Process>,
     /// `None` lists every process.
     filter: Option<&'a os::Filter>,
+    gone_is_closed: bool,
 }
 
 impl<'a> Installed<'a> {
@@ -212,6 +231,7 @@ impl<'a> Installed<'a> {
             profiles,
             processes: HashMap::new(),
             filter: None,
+            gone_is_closed: false,
         }
     }
 }
@@ -236,6 +256,11 @@ impl System for Installed<'_> {
         combine(
             self.profiles
                 .iter()
+                .filter(|profile| {
+                    !(self.gone_is_closed
+                        && std::fs::symlink_metadata(profile)
+                            .is_err_and(|error| error.kind() == std::io::ErrorKind::NotFound))
+                })
                 .map(|profile| self.browser.running_state(profile)),
         )
     }
@@ -659,6 +684,16 @@ mod tests {
             held.locks = locks;
             assert!(!is_closed(&mut held));
         }
+    }
+
+    #[test]
+    fn only_a_deletion_takes_a_missing_profile_for_closed() {
+        let directory = tempfile::tempdir().expect("temporary directory");
+        // Not in a data folder, so no process is listed.
+        let profiles = [directory.path().join("gone")];
+
+        assert!(!closed_check("chrome", &profiles)());
+        assert!(closed_check_while_deleting("chrome", &profiles)());
     }
 
     #[cfg(windows)]

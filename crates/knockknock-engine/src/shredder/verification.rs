@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/verification.rs
-
 use crate::shredder::direct_read;
 use crate::shredder::errors::ShredError;
 use crate::shredder::traits::VerificationStrategy;
@@ -286,7 +284,7 @@ pub(crate) fn create_write_checker(
 /// The write check of a synced file and the issue it raises. It reads back
 /// from the drive where the system allows that. A read through the cache shows
 /// what was handed to the system, so it never counts as more than
-/// `PassedCached`.
+/// `PassedCached`, and the file never as overwritten.
 pub(crate) fn final_write_check(
     file: &mut File,
     write_check: WriteCheck,

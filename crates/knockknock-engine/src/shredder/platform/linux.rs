@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/platform/linux.rs
-
 use super::map_drive_type;
 use crate::shredder::errors::ShredError;
 use crate::shredder::traits::PlatformIo;

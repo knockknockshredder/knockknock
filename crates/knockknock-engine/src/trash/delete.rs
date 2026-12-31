@@ -222,6 +222,7 @@ mod tests {
             record: record.map(|path| (path, TargetKind::File)),
             kind: TargetKind::File,
             size: 1,
+            unreadable: 0,
         }
     }
 

@@ -1,5 +1,3 @@
-// src-tauri/src/drive/mod.rs
-
 #[cfg(windows)]
 pub mod windows;
 
@@ -14,7 +12,7 @@ use std::path::Path;
 
 /// Classification of a physical storage device or mount point.
 ///
-/// Serialized as snake_case so the frontend can use it directly as a
+/// Serialized as snake_case so the interface can use it directly as a
 /// string literal type.
 #[derive(Debug, Clone, Serialize)]
 #[serde(rename_all = "snake_case")]

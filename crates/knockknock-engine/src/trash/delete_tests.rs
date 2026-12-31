@@ -38,6 +38,7 @@ impl Fixture {
             self.temp.path(),
             SID,
             "C:".to_string(),
+            &CancellationToken::new(),
         )]
     }
 
@@ -214,7 +215,7 @@ fn the_real_bin_loses_only_the_item_the_test_put_there() {
         fs::create_dir_all(record.parent().unwrap()).unwrap();
         fs::write(record, b"record").unwrap();
     }
-    let ids: Vec<String> = bins()
+    let ids: Vec<String> = bins(&CancellationToken::new())
         .unwrap()
         .iter()
         .filter(|bin| bin.drive == drive)

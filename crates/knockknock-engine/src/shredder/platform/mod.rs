@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/platform/mod.rs
-
 #[cfg(target_os = "windows")]
 pub mod windows;
 

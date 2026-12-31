@@ -1,5 +1,3 @@
-// src-tauri/src/drive/macos.rs
-
 //! macOS-specific drive detection.
 //!
 //! Classifies drives into SSD / HDD / Network / USB SSD / USB HDD / Unknown

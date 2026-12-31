@@ -8,7 +8,11 @@
 
 > Prepare sensitive local data for deliberate, controlled deletion.
 
-KnockKnock is a cross-platform desktop application for overwriting and deleting user-selected local data. It supports storage-aware deletion methods, final-state write checks, persistent encrypted target lists, browser profile cleanup, and storage-aware handling for HDDs and SSDs.
+KnockKnock is a cross-platform desktop application for overwriting and deleting user-selected local data. It uses a Rust deletion engine and a native Rust interface. It supports presets for files, folders, browser profiles, the clipboard, and the Recycle Bin or Trash, storage-aware deletion methods, final-state write checks, optional PIN protection, and an encrypted saved copy of presets when a PIN is on.
+
+![KnockKnock on made-up files: a new preset, files added, the review, the deletion, and the report](.github/media/demo.gif)
+
+*Made-up files; the deletion itself is shown about five times faster.*
 
 ---
 
@@ -20,9 +24,10 @@ KnockKnock is a cross-platform desktop application for overwriting and deleting 
 - [Deletion Methods](#deletion-methods)
 - [Write Check](#write-check)
 - [Install](#install)
+- [Upgrading](#upgrading)
 - [Usage](#usage)
 - [PIN Protection](#pin-protection)
-- [Encrypted Target List](#encrypted-target-list)
+- [Saved Presets](#saved-presets)
 - [System Tray](#system-tray)
 - [How Deletion Works](#how-deletion-works)
 - [Cancellation Behavior](#cancellation-behavior)
@@ -32,7 +37,6 @@ KnockKnock is a cross-platform desktop application for overwriting and deleting 
 - [Tech Stack](#tech-stack)
 - [Project Structure](#project-structure)
 - [Development](#development)
-- [Architecture](#architecture)
 - [Responsible Use](#responsible-use)
 - [Data Loss Warning](#data-loss-warning)
 - [Security](#security)
@@ -60,26 +64,29 @@ This distinction matters:
 
 ## Features
 
-- **Files and folders** — add individual files or directory targets for deletion.
-- **Deletion methods** — Automatic (one logical overwrite pass) and Legacy 3-pass (HDD-only compatibility).
-- **Write checks** — off, spot, or full final-state read-back after the overwrite.
-- **Recycle Bin / Trash** — one checkbox deletes the current user's bin on local drives, the same way as selected files. No system "empty bin" call is used. See [LIMITATIONS.md](LIMITATIONS.md#recycle-bin-and-trash).
-- **Browser cleanup** — detects supported browser profiles, closes the selected browser and its other profiles, then deletes selected local browser data.
+- **Presets** — keep named presets containing files, folders, browser profiles, the Recycle Bin or Trash, and the clipboard; an item in several presets is deleted once.
+- **Files and folders** — add individual files or directory targets to a preset for deletion.
+- **Deletion methods** — Automatic (one logical overwrite pass) and Legacy 3-pass (HDD-only compatibility), selected in Settings.
+- **Write checks** — off, spot, or full final-state read-back after the overwrite, selected in Settings.
+- **Recycle Bin / Trash** — a preset can include the current user's bin on local drives, deleted the same way as selected files. No system "empty bin" call is used. See [LIMITATIONS.md](LIMITATIONS.md#recycle-bin-and-trash).
+- **Clipboard** — a preset can include the clipboard, which is emptied when the deletion starts. Clipboard history, synced copies, and copies held by other programs are not cleared.
+- **Browser cleanup** — detects supported browser profiles, closes the selected browser and its other profiles, then deletes the local browser data.
 - **Per-item results** — each item is processed on its own; one failure does not stop the rest, and failures stay listed with a path and reason.
 - **Review before deletion** — the confirmation screen lists read-only files, protected and blocked items, browsers that will close, and available cleanup options.
 - **Protect system files** — on by default; covers the running system and other accounts on it, the home folder, and mount roots. A second system on another drive is not covered. KnockKnock's own program and data folder are always refused. See [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) for the exact protected and unprotected places.
 - **Optional free-space cleanup** — off by default; asks the operating system to trim free space on affected volumes after deletion, without changing deletion results.
 - **Cross-platform** — Windows, macOS, and Linux.
 - **Storage-aware behavior** — media detection gates the Legacy 3-pass method to confirmed magnetic HDD storage.
-- **Encrypted target list** — persists pending targets encrypted with AES-256-GCM when PIN protection is enabled.
-- **PIN protection** — locally stored bcrypt-hashed PIN with a persistent 3-attempt / 5-minute lockout.
-- **System tray** — quick access to application actions without keeping the main window open.
+- **Saved presets** — without a PIN, presets last until the app closes. With a PIN on, presets are saved encrypted with AES-256-GCM in the data folder.
+- **PIN protection** — optional local PIN. When a PIN is on, it is needed to open the app, to start deletion, to stop a deletion, and to change it or turn it off. Wrong tries lead to growing waits that survive a restart.
+- **System tray** — quick access to actions such as showing the window, deleting selected items, clearing the clipboard, opening Settings, and quitting.
 - **Cancellation handling** — stops further overwrite work while preserving destructive cleanup semantics for already processed targets.
-- **Crash recovery** — journal-based recovery for interrupted deletion operations.
+- **Crash recovery** — journal-based: a deletion interrupted after a file was renamed is finished at the next start; what cannot be finished is listed with a reason.
 - **Hard-link blocking** — targets with multiple hard links are refused.
-- **Log path masking** — optional numbered or partially masked file paths in operation logs.
-- **Real-time progress** — per-file progress, speed, and ETA.
-- **Administrator elevation** — can request elevated privileges on Windows when an operation fails because of insufficient permissions.
+- **Log path display** — optional numbered or partially hidden file paths in operation logs.
+- **Real-time progress** — per-file progress and status during deletion.
+- **Administrator rights when needed** — the review says how many items need them; tick the checkbox, and after one system prompt a one-time helper deletes only those. Works on Windows, macOS, and Linux.
+- **Administrator retry** — on Windows, items that fail because of permissions can be offered for retry as administrator.
 
 ---
 
@@ -96,7 +103,7 @@ KnockKnock can detect supported installations and profiles for:
 - Tor Browser
 - Chromium
 
-Browser cleanup can target selected local data types such as cache, cookies, history, passwords, and extensions.
+A browser profile in a preset covers its cache, cookies, history, and saved passwords. Extensions and the rest of the profile are not deleted.
 
 Safari browser cleanup is not currently exposed because KnockKnock does not yet have a reliable running-state policy for Safari.
 
@@ -106,7 +113,7 @@ Safari browser cleanup is not currently exposed because KnockKnock does not yet 
 
 ## Deletion Methods
 
-KnockKnock offers two deletion methods. Both overwrite the file's data and then remove its filesystem entry.
+KnockKnock offers two deletion methods. Both overwrite the file's data and then remove its filesystem entry. Choose the method in **Settings**.
 
 | Method            | Passes | Behavior                                                                       |
 | ----------------- | -----: | ------------------------------------------------------------------------------ |
@@ -124,7 +131,7 @@ KnockKnock exposes no arbitrary pass counts, pattern selection, or pass-repeat o
 
 ## Write Check
 
-The write check reads back data from the final logical file range after the last overwrite pass. It checks the write result — that the expected data can be read back through the same logical storage interface.
+The write check reads back data from the final logical file range after the last overwrite pass. It checks the write result — that the expected data can be read back through the same logical storage interface. Choose the write check in **Settings**.
 
 - **Off** — skips read-back after the overwrite.
 - **Spot** — checks the final overwrite at distributed locations. Small files are checked in full.
@@ -141,10 +148,20 @@ The write check reads back data from the final logical file range after the last
 Download the latest release from the [Releases page](https://github.com/knockknockshredder/knockknock/releases/latest).
 
 | Platform                | Release file                          | Run                                                         |
-| ----------------------- | ------------------------------------- | ----------------------------------------------------------- |
-| **Windows x64**         | `KnockKnock_<version>_x64.exe`        | Place in a writable folder and run                          |
-| **macOS Apple Silicon** | `KnockKnock_<version>_aarch64.dmg`    | Open the DMG and drag `KnockKnock.app` to a writable folder |
-| **Linux x64**           | `KnockKnock_<version>_amd64.AppImage` | Make executable and run                                     |
+| ----------------------- | ---------------------------------------------- | ----------------------------------------------------------- |
+| **Windows x64**         | `KnockKnock-Shredder-windows-x64.exe`          | Place in a writable folder and run                          |
+| **macOS Apple Silicon** | `KnockKnock-Shredder-macos-arm64.dmg`          | Open the DMG and drag `KnockKnock Shredder.app` to a writable folder |
+| **Linux x64**           | `KnockKnock-Shredder-linux-x64.AppImage`       | Make executable and run                                     |
+
+KnockKnock keeps its data in `KnockKnock-data`, in the same folder as the application, so that folder has to be writable. The macOS build needs macOS 11 or newer. The Linux build is made on Ubuntu 22.04 and needs a system of that age or newer.
+
+To check a download, compare its SHA-256 with `SHA256SUMS.txt` on the release page:
+
+```bash
+sha256sum KnockKnock-Shredder-linux-x64.AppImage              # Linux
+shasum -a 256 KnockKnock-Shredder-macos-arm64.dmg             # macOS
+Get-FileHash KnockKnock-Shredder-windows-x64.exe              # Windows PowerShell
+```
 
 > **Note:** current Windows builds are unsigned, and macOS builds are neither signed with an Apple developer certificate nor notarized, so the operating system may display a security warning.
 
@@ -157,47 +174,63 @@ Windows SmartScreen may warn about the current unsigned build.
 #### macOS
 
 1. Open the `.dmg`.
-2. Drag `KnockKnock.app` to a writable folder.
+2. Drag `KnockKnock Shredder.app` to a writable folder.
 3. macOS may block the first launch because the build is not notarized by Apple. If it does, open **System Settings → Privacy & Security** and choose **Open Anyway**.
 
 #### Linux
 
 ```bash
-chmod +x KnockKnock_*_amd64.AppImage
-./KnockKnock_*_amd64.AppImage
+chmod +x KnockKnock-Shredder-linux-x64.AppImage
+./KnockKnock-Shredder-linux-x64.AppImage
 ```
+
+---
+
+## Upgrading
+
+From 0.7.1 or older:
+
+1. Close the old version.
+2. Put the new application in the same folder as the old one, next to `KnockKnock-data`. The file names have changed, so the old file is not replaced; remove it yourself.
+3. Start the new version and enter your PIN. The PIN, settings, and unfinished deletions are kept, and the saved list becomes the preset **Saved list**.
+
+> Older versions cannot open the saved presets of 0.8.0. Do not run an older version on the same folder.
 
 ---
 
 ## Usage
 
-### Files and Folders
+### Presets, Files, and Folders
 
 1. **Launch KnockKnock.**
-2. **Add targets** by dragging files or folders into the application or using the file/folder picker.
-3. **Review the target list.**
-4. **Choose a deletion method.**
-5. **Choose a write-check level (off, spot, or full) where applicable.**
-6. **Confirm the destructive operation.** The confirmation screen lists read-only files, protected and blocked items, and available cleanup options.
+2. **Create or open a preset.**
+3. **Add items** — files, folders, browser profiles, the Recycle Bin / Trash, or the clipboard. Files and folders can also be dragged into the window.
+4. **Review the preset.**
+5. **Choose deletion method and write check in Settings if needed.**
+6. **Confirm the destructive operation.** The confirmation screen lists read-only files, protected and blocked items, browsers that will close, items that need administrator rights, and available cleanup options.
 7. KnockKnock processes each item on its own and reports a result for each item. Failures stay listed with their path and reason; one failure does not stop the rest.
+
+### Files That Need Administrator Rights
+
+When the review finds items that this user may not delete but an administrator could, it shows how many and lists them. Tick **Delete N items with administrator rights** to have them deleted too. The system asks for permission once; then a helper deletes only these reviewed items and ends. Nothing is installed, and KnockKnock itself keeps running without those rights. The log says whether the rights were given and what was deleted with them.
+
+Without the tick, or if you decline, the other items are deleted and these are listed as not deleted. Browser data, the Recycle Bin / Trash, and protected system locations are not covered. See [LIMITATIONS.md](LIMITATIONS.md#administrator-elevation) for the rest.
 
 > Files and folders on a local drive can be added; they do not have to be inside your home folder. On Windows, fixed, removable and RAM drives can be processed. A whole drive or filesystem root can be selected only with **Protect system files** off; its contents are deleted and the root stays. Network locations and volumes mounted inside a selected folder are refused.
 
-> The confirmation covers the targets and browser profiles shown when the dialog opens. Items added later stay in the list and are not deleted.
+> The confirmation covers the items shown when it opens. Items added later stay in the preset and are not deleted. Only the Recycle Bin or Trash items found by then are deleted; items added to the bin later stay.
 
 > Symlinks are rejected as a safety measure.
-
-To include the bin, tick **Recycle Bin** or **Trash** below the target list. The box is unticked each time. Only the items listed when the confirmation opens are deleted; items added to the bin later stay.
 
 ### Browser Cleanup
 
 1. KnockKnock detects supported installed browsers and profiles.
-2. Select the browser profile and local data types you want to process.
+2. Add the browser profile data you want to process to a preset.
 3. Review the confirmation screen before confirming. It lists read-only files, protected and blocked items, and browsers that will close.
 4. On confirmation, KnockKnock closes the selected browser and confirms it has exited. Closing a browser also closes its other profiles.
 5. Selected browser data is processed using the same per-item deletion pipeline as other targets. If KnockKnock cannot close the browser or confirm it has exited, its data is not touched.
 
-> Browser cleanup is destructive. Review selected profiles and data types carefully before confirming.
+> Browser cleanup is destructive. Review selected profiles carefully before confirming.
 
 ---
 
@@ -205,27 +238,36 @@ To include the bin, tick **Recycle Bin** or **Trash** below the target list. The
 
 PIN protection can be enabled in **Settings**.
 
-The PIN is hashed with bcrypt and stored locally. After three failed attempts, PIN entry is locked for five minutes. The lockout state persists across application restarts.
+When a PIN is on:
+
+- the PIN is needed to open the app;
+- the PIN is needed to start deletion;
+- the PIN is needed to stop a deletion;
+- the PIN is needed to change it or turn it off.
+
+When a PIN is off, presets last until the app closes.
+
+The PIN is stored locally as a hash. The fifth wrong try starts a wait of 30 seconds; each further wrong try doubles it, up to 5 minutes. A damaged lockout file locks PIN entry for 24 hours. The wait persists across application restarts and also applies to stopping a deletion.
 
 > The application lockout is intended to slow interactive guessing through KnockKnock. It should not be treated as a substitute for operating-system or full-disk encryption.
 
 ---
 
-## Encrypted Target List
+## Saved Presets
 
-When PIN protection is enabled, KnockKnock can persist the pending target list between application sessions.
+When PIN protection is enabled, KnockKnock can persist presets between application sessions.
 
-The target list is encrypted using:
+The saved copy is encrypted using:
 
 - AES-256-GCM
 - PBKDF2-SHA256 key derivation
 - 1,000,000 PBKDF2 iterations
 
-After unlocking KnockKnock with the configured PIN, persisted targets can be restored.
+After unlocking KnockKnock with the configured PIN, saved presets can be restored.
 
-The list is saved when it changes, and KnockKnock overwrites the previous saved copy. When the list is empty, the saved-list file is removed; your PIN and settings stay. Successfully deleted items leave the saved list; failed and not-started items stay so you can retry them. Earlier copies [may remain](LIMITATIONS.md#encrypted-target-list).
+The saved copy is updated when presets change. When there are no presets to save, the saved preset file is removed; your PIN and settings stay. Successfully deleted items leave the saved presets; failed and not-started items stay so you can retry them. Earlier copies [may remain](LIMITATIONS.md#encrypted-target-list).
 
-> The encrypted vault protects **KnockKnock's persisted target information**. It does not move the target files into an encrypted container or encrypt the contents of those files.
+> The encrypted saved copy protects **KnockKnock's persisted preset information**. It does not move the target files into an encrypted container or encrypt the contents of those files.
 
 ---
 
@@ -233,7 +275,7 @@ The list is saved when it changes, and KnockKnock overwrites the previous saved 
 
 KnockKnock can remain available from the system tray for quick access to supported actions without keeping the main window open.
 
-Tray functionality includes quick access to pending deletion operations and clipboard-related actions.
+Tray actions include showing the window, deleting selected items, clearing the clipboard, opening Settings, and quitting.
 
 ---
 
@@ -313,8 +355,8 @@ KnockKnock includes multiple safeguards around destructive filesystem operations
 - Destructive cleanup handling after cancellation.
 - Journal-based recovery of interrupted cleanup operations.
 - Persistent PIN lockout state.
-- Authenticated AES-256-GCM encryption for persisted target data.
-- Explicit user confirmation after a read-only pre-deletion review. Only the targets present when the confirmation opens are processed.
+- Authenticated AES-256-GCM encryption for saved preset data when a PIN is on.
+- Explicit user confirmation after a read-only pre-deletion review. Only the items present when the confirmation opens are processed.
 
 > These protections reduce the risk of unintended deletion but do not replace careful review of the selected targets.
 
@@ -322,9 +364,9 @@ KnockKnock includes multiple safeguards around destructive filesystem operations
 
 ## Tech Stack
 
-- **Backend:** Rust deletion engine crate + Tauri 2.x desktop layer
-- **Frontend:** React 19 + TypeScript + Tailwind CSS 4
-- **Vault encryption:** AES-256-GCM
+- **Deletion engine:** Rust (`crates/knockknock-engine`)
+- **Desktop app:** Rust + GPUI (through the `gpui-kit` crate)
+- **Saved preset encryption:** AES-256-GCM
 - **Key derivation:** PBKDF2-SHA256
 - **Random overwrite stream:** ChaCha20
 - **PIN hashing:** bcrypt
@@ -337,33 +379,31 @@ KnockKnock includes multiple safeguards around destructive filesystem operations
 ```text
 KnockKnock/
 ├── crates/
-│   └── knockknock-engine/
+│   ├── knockknock-engine/
+│   │   └── src/
+│   │       ├── browser/
+│   │       ├── cleanup/
+│   │       ├── drive/
+│   │       ├── paths.rs
+│   │       ├── shredder/
+│   │       └── trash/
+│   └── knockknock/
 │       └── src/
-│           ├── browser/
-│           ├── cleanup/
-│           ├── drive/
-│           ├── paths.rs
-│           └── shredder/
-├── src-tauri/
-│   ├── src/
-│   │   ├── commands/
-│   │   ├── notifications/
-│   │   ├── pin/
-│   │   ├── progress.rs
-│   │   ├── tray/
-│   │   ├── vault/
-│   │   ├── lib.rs
-│   │   └── main.rs
-│   ├── Cargo.toml
-│   └── tauri.conf.json
-├── src/
-│   ├── components/
-│   ├── contexts/
-│   ├── hooks/
-│   ├── sections/
-│   └── types/
-├── package.json
-└── README.md
+│           ├── core/   # presets, PIN, settings, runs, rules
+│           ├── ui/     # window and screens
+│           ├── demo.rs
+│           └── main.rs
+├── scripts/
+│   ├── package-linux.sh
+│   ├── package-macos.sh
+│   └── package-windows.ps1
+├── ARCHITECTURE.md
+├── CHANGELOG.md
+├── CONTRIBUTING.md
+├── LIMITATIONS.md
+├── README.md
+├── SECURITY.md
+└── THREAT_MODEL.md
 ```
 
 ---
@@ -372,10 +412,7 @@ KnockKnock/
 
 ### Prerequisites
 
-- [Node.js](https://nodejs.org/) 22 recommended to match CI
-- [pnpm](https://pnpm.io/) 10
-- [Rust](https://www.rust-lang.org/tools/install) 1.86 or newer
-- Tauri 2
+- [Rust](https://www.rust-lang.org/tools/install) 1.100 or newer (the engine crate alone builds with 1.86)
 
 Platform-specific build dependencies are also required.
 
@@ -396,7 +433,9 @@ xcode-select --install
 For Debian/Ubuntu-based development environments:
 
 ```bash
-sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-4-dev
+sudo apt-get update
+sudo apt-get install -y pkg-config libfontconfig-dev libfreetype-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libvulkan-dev
 ```
 
 ### Setup
@@ -404,51 +443,33 @@ sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchel
 ```bash
 git clone https://github.com/knockknockshredder/knockknock.git
 cd knockknock
-pnpm install
 ```
 
 ### Commands
 
 ```bash
-pnpm dev
-pnpm tauri dev
-pnpm build
-pnpm tauri build
-pnpm test
-pnpm lint
+cargo run -p knockknock
+cargo test -p knockknock
+cargo test -p knockknock-engine
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 ```
 
-- `pnpm dev` — start the Vite frontend development server.
-- `pnpm tauri dev` — run the desktop application in development mode.
-- `pnpm build` — build the frontend.
-- `pnpm tauri build` — build the desktop application.
-- `pnpm test` — run the configured Rust and frontend test suites.
-- `pnpm lint` — run the configured static/type checks.
+- `cargo run -p knockknock` — run the desktop application.
+- `cargo test -p knockknock` — run app tests.
+- `cargo test -p knockknock-engine` — run deletion engine tests.
+- `cargo clippy --workspace --all-targets -- -D warnings` — run Rust lint checks.
+- `cargo fmt --all --check` — check formatting.
 
----
+For a safe demo with made-up data (driver feature), run:
 
-## Architecture
-
-The application separates the React frontend, the Tauri command layer, and the deletion engine crate (`crates/knockknock-engine`).
-
-The engine crate has no Tauri dependency. It provides policy-driven deletion methods, final-state write checks, platform-specific I/O, validation, protection checks, per-item results, review, browser handling, optional cleanup, journaling, cancellation handling, and progress reporting. The Tauri layer adds commands, persistence, PIN, tray, and notifications.
-
-Frontend commands are sent to the Tauri layer through IPC, while progress updates are emitted back to the UI as application events.
-
-```text
-React UI
-   │
-   │ Tauri invoke
-   ▼
-Tauri command layer (src-tauri)
-   │
-   ▼
-Engine crate: shredder / browser / drive / cleanup
-   │
-   │ progress events
-   ▼
-React UI
+```bash
+cargo run -p knockknock --features driver -- --demo <empty folder>
 ```
+
+See [ARCHITECTURE.md](ARCHITECTURE.md) for the component boundaries.
+
+The demo uses that folder as its data and stands in for the computer; it does not read your browsers, Trash, or files.
 
 ---
 

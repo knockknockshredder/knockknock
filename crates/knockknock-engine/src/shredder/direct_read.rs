@@ -25,6 +25,16 @@ const CHUNK: usize = 1024 * 1024;
 /// `None` where that cannot be had. Call after the content was synced. The
 /// caller refuses network targets first.
 pub fn open_for_device_read(file: &File) -> Option<DeviceReader> {
+    if let Some(reader) = uncached_reader(file) {
+        return Some(reader);
+    }
+    #[cfg(target_os = "linux")]
+    return platform::reopen_evicted(file).map(|file| DeviceReader::new(file, 1));
+    #[cfg(not(target_os = "linux"))]
+    None
+}
+
+fn uncached_reader(file: &File) -> Option<DeviceReader> {
     let (uncached, align) = platform::reopen_uncached(file)?;
     let mut reader = DeviceReader::new(uncached, align);
     // Some filesystems accept the open and refuse the read.
@@ -111,6 +121,61 @@ mod platform {
             .open(format!("/proc/self/fd/{}", file.as_raw_fd()))
             .ok()?;
         align.is_power_of_two().then_some((uncached, align))
+    }
+
+    /// The file opened again after the system dropped all of it from memory, so
+    /// that the next read has to come from the drive. For kernels and
+    /// filesystems that do not say how to bypass the cache. `None` when any of
+    /// it stayed, for example because another program has it mapped.
+    pub(super) fn reopen_evicted(file: &File) -> Option<File> {
+        rustix::fs::fadvise(file, 0, None, rustix::fs::Advice::DontNeed).ok()?;
+        if !none_in_memory(file)? {
+            return None;
+        }
+        File::open(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+    }
+
+    /// Bytes mapped at a time: 256 KiB of answers with 4 KiB pages.
+    const WINDOW: u64 = 1 << 30;
+
+    /// Asks the kernel, which claims that everything is in memory when this
+    /// process may not know.
+    fn none_in_memory(file: &File) -> Option<bool> {
+        let length = file.metadata().ok()?.len();
+        let page = rustix::param::page_size();
+        let mut offset = 0;
+        while offset < length {
+            let size = usize::try_from(WINDOW.min(length - offset)).ok()?;
+            let mut pages = vec![0u8; size.div_ceil(page)];
+            // SAFETY: a new mapping at an address the kernel picks. It is never
+            // read, so a file cut short meanwhile cannot fault.
+            let mapping = unsafe {
+                libc::mmap(
+                    std::ptr::null_mut(),
+                    size,
+                    libc::PROT_READ,
+                    libc::MAP_SHARED,
+                    file.as_raw_fd(),
+                    libc::off_t::try_from(offset).ok()?,
+                )
+            };
+            if mapping == libc::MAP_FAILED {
+                return None;
+            }
+            // SAFETY: the range is the mapping above, and `pages` has one byte
+            // for each of its pages.
+            let answered = unsafe { libc::mincore(mapping, size, pages.as_mut_ptr().cast()) } == 0;
+            // SAFETY: the mapping above, which nothing refers to any more.
+            unsafe { libc::munmap(mapping, size) };
+            if !answered {
+                return None;
+            }
+            if pages.iter().any(|page| page & 1 != 0) {
+                return Some(false);
+            }
+            offset += size as u64;
+        }
+        Some(true)
     }
 }
 
@@ -268,6 +333,46 @@ mod tests {
     #[cfg(all(feature = "disposable-tests", target_os = "macos"))]
     fn bypasses_the_cache(_file: &File) -> bool {
         false
+    }
+
+    #[cfg(all(feature = "disposable-tests", target_os = "linux"))]
+    #[test]
+    fn a_file_is_read_again_only_after_it_left_memory() {
+        use std::os::fd::AsRawFd as _;
+
+        crate::test_support::require_disposable();
+        let content = pattern(CHUNK + 4097);
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("target");
+        std::fs::write(&path, &content).unwrap();
+        let file = File::options().read(true).write(true).open(&path).unwrap();
+        file.sync_all().unwrap();
+
+        let evicted = platform::reopen_evicted(&file).expect("the system dropped the file");
+        let mut read_back = Vec::new();
+        DeviceReader::new(evicted, 1)
+            .read_to_end(&mut read_back)
+            .unwrap();
+        assert!(read_back == content);
+
+        // A page that a program has mapped and touched cannot be dropped.
+        // SAFETY: a new mapping of one page of a file that stays this long.
+        let held = unsafe {
+            libc::mmap(
+                std::ptr::null_mut(),
+                1,
+                libc::PROT_READ,
+                libc::MAP_SHARED,
+                file.as_raw_fd(),
+                0,
+            )
+        };
+        assert_ne!(held, libc::MAP_FAILED);
+        // SAFETY: the first byte of the mapping above.
+        assert_eq!(unsafe { held.cast::<u8>().read_volatile() }, content[0]);
+        assert!(platform::reopen_evicted(&file).is_none());
+        // SAFETY: the mapping above, not used after this.
+        unsafe { libc::munmap(held, 1) };
     }
 
     /// Needs a filesystem that offers the bypass, so it runs only on the

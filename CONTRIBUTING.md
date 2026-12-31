@@ -15,10 +15,7 @@ Before making security-sensitive changes, also read:
 
 The current project uses:
 
-* Node.js 22 recommended to match CI
-* pnpm 10.x
-* Rust 1.86 or newer
-* Tauri 2
+* Rust 1.100 or newer (the engine crate alone builds with 1.86)
 
 Platform-specific build tools are also required.
 
@@ -39,16 +36,19 @@ xcode-select --install
 For Debian/Ubuntu-based development environments:
 
 ```bash
-sudo apt install libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf libgtk-4-dev
+sudo apt-get update
+sudo apt-get install -y pkg-config libfontconfig-dev libfreetype-dev \
+  libxkbcommon-dev libxkbcommon-x11-dev libwayland-dev libxcb1-dev libx11-xcb-dev libvulkan-dev
 ```
+
+These are the Linux build packages used by CI.
 
 ## Setup
 
 ```bash
 git clone https://github.com/knockknockshredder/knockknock.git
 cd knockknock
-pnpm install
-pnpm tauri dev
+cargo run -p knockknock
 ```
 
 ## Development Workflow
@@ -74,32 +74,28 @@ git checkout -b fix/path-validation
 Before opening a pull request, run:
 
 ```bash
-pnpm build
-pnpm test
-pnpm lint
+cargo test -p knockknock
+cargo test -p knockknock-engine
+cargo clippy --workspace --all-targets -- -D warnings
+cargo fmt --all --check
 ```
 
-The current scripts perform:
+The commands do:
 
-* `pnpm build` — TypeScript compilation and frontend production build
-* `pnpm test` — Rust tests followed by Vitest frontend tests
-* `pnpm lint` — TypeScript type checking with `tsc --noEmit`
+* `cargo test -p knockknock` - run app tests.
+* `cargo test -p knockknock-engine` - run deletion engine tests.
+* `cargo clippy --workspace --all-targets -- -D warnings` - run Rust lint checks.
+* `cargo fmt --all --check` - check formatting.
 
-Rust workspace checks:
+### Safe demo
+
+To try the app with made-up data, run:
 
 ```bash
-cargo fmt --manifest-path src-tauri/Cargo.toml --all --check
-cargo clippy --manifest-path src-tauri/Cargo.toml --workspace --all-targets --features knockknock-engine/disposable-tests -- -D warnings
-cargo test --manifest-path src-tauri/Cargo.toml --workspace -- --test-threads=1
+cargo run -p knockknock --features driver -- --demo <empty folder>
 ```
 
-For changes affecting native packaging or Tauri integration, also run:
-
-```bash
-pnpm tauri build
-```
-
-on the relevant platform where practical.
+The demo uses that folder as its data folder and fills it with its own files and presets. It stands in for the computer, so it does not read your browsers, Trash, or files.
 
 ### Destructive Rust tests
 
@@ -108,10 +104,10 @@ with the `disposable-tests` feature and refuse to run unless
 `KNOCKKNOCK_DISPOSABLE=1` is set. Run them only on a disposable machine:
 
 ```bash
-KNOCKKNOCK_DISPOSABLE=1 cargo test --manifest-path src-tauri/Cargo.toml --workspace --features knockknock-engine/disposable-tests -- --test-threads=1
+KNOCKKNOCK_DISPOSABLE=1 cargo test -p knockknock-engine --features disposable-tests -- --test-threads=1
 ```
 
-`pnpm test` and plain `cargo test` leave these tests out. The remaining tests
+Plain `cargo test` leaves these tests out. The remaining tests
 still write to temporary folders and to a `KnockKnock-data` folder that belongs
 to the test build.
 
@@ -128,7 +124,7 @@ Set `KNOCKKNOCK_RAW_FS`, `KNOCKKNOCK_RAW_IMAGE`, and `KNOCKKNOCK_RAW_MOUNT` to a
 fresh image and mount directory, then run it on a disposable machine:
 
 ```bash
-cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine --test raw_disk -- --ignored --nocapture --test-threads=1
+cargo test -p knockknock-engine --test raw_disk -- --ignored --nocapture --test-threads=1
 ```
 
 Paths must be absolute. The image name must start with `raw-disk` (and end in
@@ -158,7 +154,7 @@ new directory on a disposable ext4 filesystem with `KNOCKKNOCK_DISPOSABLE=1`:
 ```bash
 KNOCKKNOCK_DISPOSABLE=1 bash scripts/storage-images.sh <new directory>
 KNOCKKNOCK_DISPOSABLE=1 KNOCKKNOCK_IMAGES=<new directory>/mnt \
-  cargo test --manifest-path src-tauri/Cargo.toml -p knockknock-engine \
+  cargo test -p knockknock-engine \
   --features disposable-tests --lib on_prepared_images \
   -- --ignored --test-threads=1
 KNOCKKNOCK_DISPOSABLE=1 bash scripts/storage-images.sh --teardown <new directory>
@@ -198,7 +194,7 @@ Where applicable, test:
 ## Rust Guidelines
 
 * Rust edition 2021.
-* Minimum supported Rust version is currently 1.86.
+* Minimum supported Rust version is currently 1.100 for the app and 1.86 for the engine.
 * Stable Rust only.
 * Avoid `unsafe` unless platform integration genuinely requires it.
 * Every `unsafe` block must have a clear reason and documented safety assumptions.
@@ -206,19 +202,8 @@ Where applicable, test:
 * Surface actionable failures rather than silently falling back.
 * Use typed errors where practical.
 * Keep platform-specific behavior isolated in platform modules.
-* Every exposed `#[tauri::command]` must be registered in the application's Tauri command handler.
 * Zeroize sensitive key material where the existing design requires it.
 * Preserve fail-closed behavior around authentication and persisted target state.
-
-## TypeScript / React Guidelines
-
-* Keep TypeScript strict.
-* Do not use `as any`, `@ts-ignore`, or `@ts-expect-error` to bypass type problems.
-* Use functional React components.
-* Match the existing component and context architecture.
-* Use Tailwind utilities for styling.
-* Preserve accessible names for icon-only controls.
-* Update component tests when user-visible behavior changes.
 
 ## Destructive UX Guidelines
 
@@ -338,7 +323,7 @@ If a pull request changes:
 * path validation;
 * browser cleanup;
 * PIN behavior;
-* encrypted target persistence;
+* saved preset persistence;
 * crash recovery;
 * cancellation;
 * privilege elevation;

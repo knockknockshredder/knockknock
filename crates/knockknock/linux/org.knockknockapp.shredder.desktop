@@ -1,0 +1,7 @@
+[Desktop Entry]
+Type=Application
+Name=KnockKnock Shredder
+Exec=knockknock
+Icon=knockknock
+Categories=Utility;Security;
+StartupWMClass=org.knockknockapp.shredder

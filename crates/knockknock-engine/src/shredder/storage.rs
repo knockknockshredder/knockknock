@@ -536,6 +536,41 @@ mod platform {
             })
     }
 
+    /// With native multipath the kernel lists an NVMe disk under its subsystem
+    /// in `/sys/devices/virtual/nvme-subsystem`, also a local drive with a single
+    /// path. The subsystem folder links every controller that leads to the disk.
+    /// `Some(true)` only if all of them are PCIe; TCP, RDMA, Fibre Channel and
+    /// loop are not. The path is picked inside the kernel, the blocks stay the
+    /// same.
+    fn local_nvme_multipath(device: &Path) -> Option<bool> {
+        let Some(subsystem) = device.parent() else {
+            return Some(false);
+        };
+        let class = subsystem.parent().and_then(Path::file_name);
+        if class != Some("nvme-subsystem".as_ref()) {
+            return Some(false);
+        }
+        let mut controllers = 0;
+        for entry in std::fs::read_dir(subsystem).ok()? {
+            let entry = entry.ok()?;
+            // `nvme0` is a controller, `nvme0n1` the disk itself.
+            let name = entry.file_name();
+            let is_controller = name
+                .to_str()
+                .and_then(|name| name.strip_prefix("nvme"))
+                .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()));
+            if !is_controller {
+                continue;
+            }
+            let controller = entry.path().canonicalize().ok()?;
+            if synthetic_bus(&controller) || attribute(&controller, "transport", "")? != "pcie" {
+                return Some(false);
+            }
+            controllers += 1;
+        }
+        Some(controllers > 0)
+    }
+
     fn iscsi_session(part: &str) -> bool {
         part.strip_prefix("session")
             .is_some_and(|id| !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()))
@@ -564,7 +599,7 @@ mod platform {
         let passes = match uuid.as_deref() {
             Some(uuid) => dm_passes(uuid),
             None if md => md_passes(&device)?,
-            None => !synthetic_bus(&device),
+            None => !synthetic_bus(&device) || local_nvme_multipath(&device)?,
         };
         if !passes {
             return Some(false);
@@ -1059,6 +1094,55 @@ mod platform {
                 sysfs.add(disk, &[], &[]);
                 assert_eq!(sysfs.check(disk), Some(false), "{disk}");
             }
+        }
+
+        #[test]
+        fn an_nvme_multipath_disk_passes_only_if_every_controller_is_pcie() {
+            let sysfs = Sysfs(tempfile::tempdir().unwrap());
+            let cases: [(&str, &[&str], bool); 8] = [
+                ("one", &["pcie"], true),
+                ("two", &["pcie", "pcie"], true),
+                ("tcp", &["tcp"], false),
+                ("rdma", &["rdma"], false),
+                ("fc", &["fc"], false),
+                ("loop", &["loop"], false),
+                ("mixed", &["pcie", "tcp"], false),
+                ("none", &[], false),
+            ];
+            let mut next = 0;
+            for (name, transports, expected) in cases {
+                let subsystem = format!("virtual/nvme-subsystem/{name}");
+                let disk = format!("{subsystem}/nvme0n1");
+                let partition = format!("{disk}/nvme0n1p1");
+                sysfs.add(&disk, &[], &[]);
+                sysfs.add(&partition, &[("partition", "1")], &[]);
+                for transport in transports {
+                    let controller = format!("pci0000:00/0000:00:04.0/nvme/nvme{next}");
+                    sysfs.add(&controller, &[("transport", transport)], &[]);
+                    let link = sysfs.path(&subsystem).join(format!("nvme{next}"));
+                    std::os::unix::fs::symlink(sysfs.path(&controller), link).unwrap();
+                    next += 1;
+                }
+                assert_eq!(sysfs.check(&disk), Some(expected), "{name}");
+                assert_eq!(sysfs.check(&partition), Some(expected), "{name}");
+            }
+
+            // PCIe by name, but no controller of this computer's bus.
+            let subsystem = "virtual/nvme-subsystem/emulated";
+            sysfs.add(&format!("{subsystem}/nvme0n1"), &[], &[]);
+            sysfs.add("virtual/other/nvme90", &[("transport", "pcie")], &[]);
+            let link = sysfs.path(subsystem).join("nvme90");
+            std::os::unix::fs::symlink(sysfs.path("virtual/other/nvme90"), link).unwrap();
+            assert_eq!(sysfs.check(&format!("{subsystem}/nvme0n1")), Some(false));
+
+            // Without the attribute the transport is not known.
+            let subsystem = "virtual/nvme-subsystem/silent";
+            sysfs.add(&format!("{subsystem}/nvme0n1"), &[], &[]);
+            sysfs.add("pci0000:00/0000:00:05.0/nvme/nvme91", &[], &[]);
+            let link = sysfs.path(subsystem).join("nvme91");
+            let silent = sysfs.path("pci0000:00/0000:00:05.0/nvme/nvme91");
+            std::os::unix::fs::symlink(silent, link).unwrap();
+            assert_eq!(sysfs.check(&format!("{subsystem}/nvme0n1")), Some(false));
         }
 
         #[test]

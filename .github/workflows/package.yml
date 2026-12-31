@@ -1,0 +1,107 @@
+name: Package
+
+on:
+  workflow_call:
+  workflow_dispatch:
+  pull_request:
+    branches: [main]
+    paths:
+      - 'scripts/package-*'
+      - 'crates/knockknock/icons/**'
+      - 'crates/knockknock/linux/**'
+      - 'crates/knockknock/macos/**'
+      - 'crates/knockknock/build.rs'
+      - 'crates/knockknock/Cargo.toml'
+      - 'crates/knockknock-helper/**'
+      - 'Cargo.lock'
+      - '.github/workflows/package.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: package-${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  package:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - platform: windows-latest
+            name: windows
+            script: pwsh -File scripts/package-windows.ps1
+            artifact_name: KnockKnock-Shredder-windows-x64.exe
+            artifact_path: dist/KnockKnock-Shredder-windows-x64.exe
+            min_size: 15000000
+          - platform: macos-15
+            name: macos
+            script: bash scripts/package-macos.sh
+            artifact_name: KnockKnock-Shredder-macos-arm64.dmg
+            artifact_path: dist/KnockKnock-Shredder-macos-arm64.dmg
+            min_size: 5000000
+          - platform: ubuntu-22.04
+            name: linux
+            script: bash scripts/package-linux.sh
+            artifact_name: KnockKnock-Shredder-linux-x64.AppImage
+            artifact_path: dist/KnockKnock-Shredder-linux-x64.AppImage
+            min_size: 8000000
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system packages (Ubuntu)
+        if: matrix.platform == 'ubuntu-22.04'
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config \
+            libfontconfig-dev \
+            libfreetype-dev \
+            libxkbcommon-dev \
+            libxkbcommon-x11-dev \
+            libwayland-dev \
+            libxcb1-dev \
+            libx11-xcb-dev \
+            libvulkan-dev \
+            desktop-file-utils
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.name }}
+
+      - name: Build package
+        run: ${{ matrix.script }}
+
+      - name: Verify artifact
+        shell: bash
+        env:
+          ARTIFACT_PATH: ${{ matrix.artifact_path }}
+          MIN_SIZE: ${{ matrix.min_size }}
+        run: |
+          set -euo pipefail
+          file="$ARTIFACT_PATH"
+          if [ ! -f "$file" ]; then
+            echo "::error::Artifact not found at $file"
+            exit 1
+          fi
+          size=$(stat -c%s "$file" 2>/dev/null || stat -f%z "$file")
+          echo "Artifact: $file ($size bytes)"
+          if [ "$size" -lt "$MIN_SIZE" ]; then
+            echo "::error::Artifact too small ($size < $MIN_SIZE). Build likely failed silently."
+            exit 1
+          fi
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v5
+        with:
+          name: ${{ matrix.artifact_name }}
+          path: ${{ matrix.artifact_path }}
+          if-no-files-found: error

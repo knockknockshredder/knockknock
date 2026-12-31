@@ -1,5 +1,3 @@
-// src-tauri/src/browser/tests.rs
-
 use crate::browser::detection::{detect_browsers, estimate_directory_size};
 use crate::browser::paths::{
     find_browser_profiles, get_browser_base_paths, windows_base_paths_for_roots,
@@ -273,5 +271,94 @@ mod lock_state {
     fn gecko_link_lock_without_fcntl_is_unknown() {
         assert_eq!(gecko(&[".parentlock"], Some("127.0.0.1:123")), Unknown);
         assert_eq!(gecko(&[], Some("127.0.0.1:+123")), Unknown);
+    }
+}
+
+mod running_state {
+    use crate::browser::paths::{browser_by_id, browser_running_state, find_browser_profiles};
+    use crate::browser::types::BrowserRunningStatus::{Closed, Running, Unknown};
+    use std::fs;
+    use std::path::Path;
+    use tempfile::TempDir;
+
+    #[cfg(unix)]
+    fn link_folder(target: &Path, link: &Path) {
+        std::os::unix::fs::symlink(target, link).expect("create link");
+    }
+
+    /// A junction needs no privilege, unlike a symbolic link.
+    #[cfg(windows)]
+    fn link_folder(target: &Path, link: &Path) {
+        let status = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .arg(link)
+            .arg(target)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .expect("run mklink");
+        assert!(status.success());
+    }
+
+    #[test]
+    fn a_link_is_neither_listed_as_a_profile_nor_taken_as_closed() {
+        let temp = TempDir::new().expect("temporary directory");
+        let base = temp.path().join("user-data");
+        let elsewhere = temp.path().join("elsewhere");
+        fs::create_dir_all(base.join("Default")).expect("create profile");
+        fs::create_dir(&elsewhere).expect("create folder");
+        link_folder(&elsewhere, &base.join("Profile 1"));
+
+        let chrome = browser_by_id("chrome").expect("chrome");
+        assert_eq!(
+            find_browser_profiles(&base, chrome),
+            vec![base.join("Default")]
+        );
+        assert_eq!(
+            browser_running_state("chrome", &base.join("Profile 1")),
+            Unknown
+        );
+    }
+
+    #[test]
+    fn a_profile_that_cannot_be_looked_at_is_unknown() {
+        let temp = TempDir::new().expect("temporary directory");
+        let file = temp.path().join("file");
+        fs::write(&file, b"not a profile").expect("write file");
+        for path in [file, temp.path().join("missing")] {
+            assert_eq!(browser_running_state("chrome", &path), Unknown);
+        }
+    }
+
+    /// Holds the lock as the running browser does, until dropped.
+    fn lock(path: &Path) -> fs::File {
+        let mut options = fs::OpenOptions::new();
+        options.write(true).create(true).truncate(false);
+        #[cfg(windows)]
+        std::os::windows::fs::OpenOptionsExt::share_mode(&mut options, 0);
+        options.open(path).expect("create lock")
+    }
+
+    #[test]
+    fn a_browser_with_its_lock_is_running() {
+        for (browser, name) in [
+            (
+                "chrome",
+                if cfg!(windows) {
+                    "lockfile"
+                } else {
+                    "SingletonLock"
+                },
+            ),
+            ("tor browser", "parent.lock"),
+        ] {
+            let temp = TempDir::new().expect("temporary directory");
+            let profile = temp.path().join("user-data").join("profile");
+            fs::create_dir_all(&profile).expect("create profile");
+            assert_eq!(browser_running_state(browser, &profile), Closed);
+
+            let _lock = lock(&profile.join(name));
+
+            assert_eq!(browser_running_state(browser, &profile), Running);
+        }
     }
 }

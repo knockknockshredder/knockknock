@@ -1,4 +1,3 @@
-// src-tauri/src/paths.rs
 //
 // Centralized portable path resolver. All app data lives in a
 // "KnockKnock-data" folder next to the executable — never in
@@ -69,7 +68,7 @@ pub(crate) fn data_dir_path() -> Result<PathBuf, String> {
 }
 
 /// `KnockKnock-data/` next to the app — the single root for all
-/// persisted state (PIN, vault, journal, settings, WebView data).
+/// persisted state (PIN, vault, journal, settings).
 ///
 /// Creates the directory on first call.
 ///

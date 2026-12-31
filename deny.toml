@@ -1,0 +1,3 @@
+# Read by `cargo deny check advisories`. Remove an exception once it can go.
+[advisories]
+ignore = []

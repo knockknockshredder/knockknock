@@ -1,5 +1,3 @@
-// src-tauri/src/drive/linux.rs
-
 //! Linux-specific drive detection.
 //!
 //! Classifies drives into SSD / HDD / Network / USB SSD / USB HDD / Unknown

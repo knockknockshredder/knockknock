@@ -5,6 +5,45 @@ All notable changes to KnockKnock will be documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.8.0] — 2026-12-31
+
+### "Native interface and presets"
+
+The interface is now native Rust, built with GPUI, and presets replace the single target list. The deletion methods and the limits of file-level deletion are unchanged.
+
+### Upgrading from 0.7.1 or older
+
+Close the old version and put the new application in the same folder, next to `KnockKnock-data`. The PIN, settings, and unfinished deletions are kept, and the saved list becomes the preset "Saved list". The release files have new names, so remove the old file yourself. Older versions cannot open the presets saved by 0.8.0.
+
+### Added
+
+- **Presets** — Named presets hold files, folders, browser profiles, and the Recycle Bin or Trash. Several can be deleted together; an item in more than one is deleted once. Removing a preset never touches the files in it.
+- **Clipboard in a preset** — Deleting the preset empties the clipboard. Clipboard history, synced copies, and copies held by other programs are not cleared. The format of the saved list is new; the list of an older version is still read.
+- **Administrator rights in the review** — Before anything is deleted, the review says how many items this user may not delete but an administrator (root) could, and lists them. With a checkbox, off by default, a one-time helper deletes them after one system prompt, on Windows, macOS, and Linux. The log says whether the rights were given and how many files and folders were deleted with them.
+- **FileVault in the report** — On macOS, when deleted data may be recoverable, the report says whether FileVault protects the Mac's own drive.
+- **Work without a PIN** — The first start no longer requires a PIN. Without one, presets last until the app closes.
+
+### Changed
+
+- **Native interface** — Tauri, React, and the system WebView are no longer used. The `webview` folder that older versions left in `KnockKnock-data` is removed at the first start.
+- **Retry as administrator** — While KnockKnock runs, no other program can replace its `.exe` before the administrator prompt.
+- **Saved list** — The list of an older version becomes the preset "Saved list". Settings, PIN, and unfinished deletions are kept.
+- **Wrong PIN** — The fifth wrong try starts a wait of 30 seconds, doubled by each further one up to 5 minutes. Before, the third started a wait of 5 minutes.
+- **PIN for Stop** — The PIN is now checked by the code that stops a deletion, not only asked for by the dialog.
+- **Overwrite method and write check** — Now chosen in Settings.
+- **Try again** — Retries only the items that were not deleted, after a new review.
+- **Log** — Shows the real steps of each file while a deletion runs. It is kept in memory only.
+- **Release files** — Now named `KnockKnock-Shredder-windows-x64.exe`, `KnockKnock-Shredder-macos-arm64.dmg`, and `KnockKnock-Shredder-linux-x64.AppImage`.
+
+### Fixed
+
+- **PIN switch** — A PIN created at the first start is shown as on in Settings ([#11](https://github.com/knockknockshredder/knockknock/issues/11)).
+- **Delete button** — Its text stays on one line whatever is selected ([#10](https://github.com/knockknockshredder/knockknock/issues/10)).
+- **Find inside folders** — Find also lists files and folders at any depth inside the added folders. It does not change what is deleted.
+- **Notification name on Windows** — Notifications show "KnockKnock" instead of the app's identifier.
+- **NVMe drives on Linux** — A local drive that Linux lists as a multipath device is no longer reported as "may be recoverable" for that reason alone.
+- **Trash on Linux** — A single mounted file is no longer listed as a drive that could not be read ([#9](https://github.com/knockknockshredder/knockknock/issues/9)).
+
 ## [0.7.1] — 2026-12-26
 
 ### Fixed
@@ -37,7 +76,7 @@ One failed item no longer stops the rest, each result says whether data was real
 ### Changed
 
 - **Overwritten results** — A removed item is reported as overwritten only when the storage kept its content and streams in place, the length is unchanged, every pass and sync succeeded, the write check did not fail and the removal was confirmed. Otherwise it is reported as may be recoverable with a reason; recovery never reports a removed file as overwritten.
-- **Write check source** — A passed write check says whether it read from the drive or only from the system cache.
+- **Write check source** — The write check reads from the drive itself. A file that could only be read back from memory is reported as may be recoverable, not as overwritten.
 - **Stopped items** — A partly processed item with no failure is shown as Stopped, not Not started.
 - **Removal of a folder's files** — The files are overwritten one by one, then renamed and deleted together, with random temporary names. The recovery journal's replaced content is overwritten.
 - **Deletion locations** — Files and folders on any local drive can be selected, not only inside the home folder. On Windows, fixed, removable and RAM drives can be processed. With **Protect system files** off, a whole drive or filesystem root can be selected; its contents are deleted and the root stays. Network locations and volumes mounted inside a selected folder are refused.
@@ -391,3 +430,4 @@ This release makes the shredding pipeline robust against locked files, permissio
 - System path protection (Windows, macOS, Linux)
 - Progress reporting via Tauri IPC
 - Cross-platform support (Windows, macOS, Linux)
+

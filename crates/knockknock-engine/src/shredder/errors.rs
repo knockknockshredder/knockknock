@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/errors.rs
-
 use crate::shredder::types::{DeletionMethod, FailureReason, MediaType};
 use serde::Serialize;
 use std::path::PathBuf;
@@ -20,7 +18,7 @@ pub enum ShredError {
         message: String,
     },
     // --- v2 variants (Phase 1, additive). Technical Display only, no UI
-    // prose (M11) — presentation copy belongs to the frontend. ---
+    // prose (M11) — presentation copy belongs to the interface. ---
     // `HardLinkBlocked` is constructed by root-execution preflight (Phase 2);
     // `UnsupportedStorageForMethod` by storage preflight (Phase 3).
     // `BrowserCollectionFailed` is constructed by the browser collectors

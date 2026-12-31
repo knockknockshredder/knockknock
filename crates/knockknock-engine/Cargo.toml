@@ -1,9 +1,8 @@
 [package]
 name = "knockknock-engine"
-version = "0.7.1"
+version = "0.8.0"
 edition = "2021"
 rust-version = "1.86"
-workspace = "../../src-tauri"
 
 [lib]
 name = "knockknock_engine"
@@ -14,13 +13,14 @@ disposable-tests = []
 [dependencies]
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
+sha2 = "0.10"
 thiserror = "1"
 getrandom = "0.2"
 chacha20 = "0.9"
 
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
-rustix = { version = "1", features = ["fs", "process", "system"] }
+rustix = { version = "1", features = ["fs", "param", "process", "system"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-sys = { version = "0.59", features = [
@@ -38,9 +38,7 @@ windows-sys = { version = "0.59", features = [
   "Win32_System_Diagnostics_ToolHelp",
   "Win32_UI_Shell",
   "Win32_UI_WindowsAndMessaging",
-  "Win32_Security",
   "Win32_System_Com",
-  "Win32_System_Ioctl",
   "Win32_System_Registry",
   "Win32_System_SystemInformation",
   "Win32_System_WindowsProgramming",

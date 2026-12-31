@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/logging.rs
-
 use std::path::Path;
 
 /// Log obfuscation modes (user-configurable)

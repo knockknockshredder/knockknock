@@ -66,6 +66,7 @@ Examples of security issues that are in scope include:
 
 * unintended privilege escalation;
 * elevated execution affecting targets beyond the user's selected scope;
+* the administrator helper accepting a request it was not started for, or deleting anything that was not reviewed;
 * elevated free-space cleanup affecting volumes outside the selected run;
 * unsafe handling of privileged filesystem operations.
 
@@ -112,11 +113,11 @@ If KnockKnock behaves differently from its documented limitations, however, plea
 
 ### Explicit target selection
 
-Destructive operations are limited to targets selected through KnockKnock's user-facing workflows. Only the targets and browser profiles shown when the confirmation opens are processed; items added later stay in the list.
+Destructive operations are limited to targets selected through KnockKnock's user-facing workflows. Only the targets and browser profiles shown when the confirmation opens are processed; items added later stay in their preset.
 
 ### Review before execution
 
-Before destructive execution, a read-only review lists read-only files, protected and blocked items, browsers that will close, and available cleanup options. The backend repeats security-sensitive checks in the execution path rather than relying on the review alone.
+Before destructive execution, a read-only review lists read-only files, protected and blocked items, browsers that will close, and available cleanup options. The code that runs the deletion repeats security-sensitive checks in the execution path rather than relying on the review alone.
 
 ### Fail closed
 
@@ -138,7 +139,13 @@ The Protect system files setting is on by default. It covers the running system 
 
 KnockKnock normally runs with the current user's privileges.
 
-Elevation is requested explicitly when an operation fails because of insufficient permissions. Optional free-space cleanup asks the operating system to run the platform's trim tool through its own elevation prompt, one volume at a time; it does not install a resident privileged helper and never changes a deletion result. Stop skips a requested cleanup. Elevated privileges do not guarantee access to files held open or protected by other operating-system mechanisms.
+Administrator rights are used in three cases, each after the system's own prompt:
+
+* **Reviewed items.** With a checkbox in the review, off by default, a one-time helper deletes the files and folders that need these rights. It takes only a request bound to that start by its hash, refuses entries that changed since the review, always protects system locations, and ends with the run. It is not installed.
+* **Retry on Windows.** After a run failed because of insufficient permissions, KnockKnock can restart itself as administrator with one fixed argument.
+* **Free-space cleanup**, described below.
+
+Optional free-space cleanup asks the operating system to run the platform's trim tool through its own elevation prompt, one volume at a time; it does not install a resident privileged helper and never changes a deletion result. Stop skips a requested cleanup. Elevated privileges do not guarantee access to files held open or protected by other operating-system mechanisms.
 
 ### Local destructive pipeline
 

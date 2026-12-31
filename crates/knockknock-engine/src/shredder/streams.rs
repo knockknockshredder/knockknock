@@ -8,12 +8,13 @@ use crate::shredder::progress::NoopProgressReporter;
 use crate::shredder::storage::{
     lacks_named_streams, record_before_write, Backing, OverwriteExpectation,
 };
-use crate::shredder::types::{DeletionPolicy, RecoverableReason, WriteCheckOutcome};
+use crate::shredder::traits::{FileStep, ProgressReporter};
+use crate::shredder::types::{DeletionPolicy, RecoverableReason, ShredResult, WriteCheckOutcome};
 use std::ffi::OsString;
 use std::fs::File;
 use std::os::windows::ffi::OsStringExt;
 use std::os::windows::io::{AsRawHandle, BorrowedHandle, FromRawHandle, RawHandle};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::ptr::null_mut;
 use windows_sys::Wdk::Foundation::OBJECT_ATTRIBUTES;
 use windows_sys::Wdk::Storage::FileSystem::NtOpenFile;
@@ -119,10 +120,22 @@ pub fn overwrite_named_streams(
     node: BorrowedHandle,
     policy: DeletionPolicy,
 ) -> Result<OverwrittenStreams, StreamFailure> {
+    overwrite_named_streams_reporting(node, policy, &NoopProgressReporter, Path::new(""))
+}
+
+/// [`overwrite_named_streams`], reporting the steps of every stream as steps of
+/// the file at `path`.
+pub(crate) fn overwrite_named_streams_reporting(
+    node: BorrowedHandle,
+    policy: DeletionPolicy,
+    progress: &dyn ProgressReporter,
+    path: &Path,
+) -> Result<OverwrittenStreams, StreamFailure> {
+    let progress = StepsOf { progress, path };
     let listed = list_streams(node).map_err(StreamFailure::unwritten)?;
     let mut found = Vec::new();
     let all = total(listed.iter().map(|(name, _)| {
-        overwrite_stream(node, name, policy).map(|(expectation, written)| {
+        overwrite_stream(node, name, policy, &progress).map(|(expectation, written)| {
             found.push((name.as_slice(), expectation));
             written
         })
@@ -134,6 +147,26 @@ pub fn overwrite_named_streams(
         bytes: all.bytes,
         write_check: all.write_check,
     })
+}
+
+/// Passes on the steps only, under the path of the node that has the stream.
+/// Its passes and byte counts would read as those of the main content.
+struct StepsOf<'a> {
+    progress: &'a dyn ProgressReporter,
+    path: &'a Path,
+}
+
+impl ProgressReporter for StepsOf<'_> {
+    fn on_step(&self, _stream: &Path, step: FileStep<'_>) {
+        self.progress.on_step(self.path, step);
+    }
+    fn on_file_start(&self, _path: &Path, _file_size: u64) {}
+    fn on_pass_start(&self, _pass: u32, _total_passes: u32) {}
+    fn on_progress(&self, _bytes_written: u64, _total: u64) {}
+    fn on_pass_complete(&self, _pass: u32, _total_passes: u32) {}
+    fn on_file_complete(&self, _path: &Path, _result: &ShredResult, _total_passes: u32) {}
+    fn on_error(&self, _path: &Path, _error: &ShredError) {}
+    fn on_warning(&self, _path: &Path, _message: &str) {}
 }
 
 /// Add up the streams. Every one is tried; the first failure is returned, with
@@ -209,6 +242,7 @@ fn overwrite_stream(
     node: BorrowedHandle,
     name: &[u16],
     policy: DeletionPolicy,
+    progress: &dyn ProgressReporter,
 ) -> Result<(OverwriteExpectation, Written), StreamFailure> {
     // Only for error messages; nothing is opened by this.
     let label = PathBuf::from(OsString::from_wide(name));
@@ -216,14 +250,8 @@ fn overwrite_stream(
         |error| StreamFailure::unwritten(ShredError::from_io_error(label.clone(), error));
     let mut stream = open_stream(node, name).map_err(io_error)?;
     let before = record_before_write(&stream, Backing::named_stream()).map_err(io_error)?;
-    let outcome = engine::overwrite_file(
-        &mut stream,
-        before.len(),
-        policy,
-        &NoopProgressReporter,
-        &label,
-    )
-    .map_err(StreamFailure::unwritten)?;
+    let outcome = engine::overwrite_file(&mut stream, before.len(), policy, progress, &label)
+        .map_err(StreamFailure::unwritten)?;
     let written = judge(outcome, label)?;
     Ok((before.after_sync(&stream), written))
 }

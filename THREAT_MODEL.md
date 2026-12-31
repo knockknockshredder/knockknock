@@ -189,9 +189,9 @@ KnockKnock does not claim to defeat this adversary across all storage technologi
 
 ## Trust Boundaries
 
-### React frontend
+### Interface
 
-The frontend presents:
+The interface (`crates/knockknock/src/ui`) presents:
 
 * target selection;
 * the pre-deletion review and destructive confirmation;
@@ -202,22 +202,21 @@ The frontend presents:
 
 It is not the final authority for filesystem safety.
 
-### Tauri IPC boundary
+### Core and engine
 
-Frontend requests cross into the Rust backend through registered Tauri commands.
+The interface and the code that decides run in one process, so the line between them is a rule of the source code, checked by a test, and not a barrier against an attacker inside the process.
 
-Security-sensitive validation must not rely only on frontend state.
+Security-sensitive validation must not rely only on interface state.
 
-### Rust backend
-
-The Rust engine crate and Tauri command layer are the authority for:
+The core (`crates/knockknock/src/core`) and the engine crate are the authority for:
 
 * path validation and protection;
 * destructive execution and per-item results;
 * drive classification;
 * browser closing and cleanup;
 * optional free-space cleanup;
-* PIN verification;
+* what a confirmed review covers, so that nothing else is deleted;
+* PIN verification, including before a deletion starts and before it is stopped;
 * vault persistence;
 * journal operations;
 * settings persistence.
@@ -236,11 +235,13 @@ This is particularly important for SSDs.
 
 ## Primary Threats and Mitigations
 
-The Recycle Bin / Trash is deleted by id: the backend looks every item up again in the current user's own bins, so the frontend cannot name a path through this command, and another user's bin is not reachable through it.
+The Recycle Bin / Trash is deleted by id: the core looks every item up again in the current user's own bins, so the interface cannot name a path this way, and another user's bin is not reachable through it.
+
+Clearing the clipboard empties its current content only; clipboard history, synced copies, and copies held by other programs are outside its reach.
 
 | Threat                                                  | Current mitigation                                                |
 | ------------------------------------------------------- | ----------------------------------------------------------------- |
-| Path points to an unsafe or protected target            | Backend path validation; protection setting on by default (running system and other accounts, not another system on another drive); protection rechecked in the deletion path; app program and data folder always refused; exact places in [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) |
+| Path points to an unsafe or protected target            | Path validation in the engine; protection setting on by default (running system and other accounts, not another system on another drive); protection rechecked in the deletion path; app program and data folder always refused; exact places in [ARCHITECTURE.md](ARCHITECTURE.md#protect-system-files) |
 | Link redirects deletion                                 | Link/reparse handling and no-follow execution safeguards          |
 | Directory traversal escapes selected root               | Root-scoped platform execution                                    |
 | Target changes between validation and deletion          | Identity checks and handle-relative execution in folder workflows |
@@ -248,8 +249,8 @@ The Recycle Bin / Trash is deleted by id: the backend looks every item up again 
 | Network filesystem behaves unpredictably                | Detected network filesystems are rejected; a volume mounted inside a selected folder is refused |
 | Multiple hard links create ambiguous deletion semantics | Hard links are blocked at preflight and rechecked at execution  |
 | Process interruption during cleanup                     | Durable cleanup journal tracks unresolved operations; recovery deletes only a generated name with the recorded identifiers, after the protection check |
-| Authentication bypass                                   | PIN verification gates configured operations                      |
-| Repeated interactive PIN guessing                       | Persistent lockout state                                          |
+| Authentication bypass                                   | With a PIN on, the core checks it before opening the presets, starting a deletion, and stopping one |
+| Repeated interactive PIN guessing                       | Persistent, growing waits; 24 hours when the stored state is damaged |
 | Persisted target list disclosure/tampering              | Authenticated encryption with PIN-derived keys                    |
 | Sensitive paths exposed in KnockKnock log UI            | User-selectable path masking                                      |
 | Browser modified while being cleaned                    | Selected browser is closed first and confirmed exited; the check repeats before every file; cleanup stops when it cannot be confirmed closed or runs again |
@@ -259,15 +260,28 @@ The browser is confirmed closed before each browser file is written, so one that
 
 A drive swapped for another with the same device number and mount path, or a swap while the password prompt is open, may not be detected by the identity check.
 
+## Administrator Helper Start
+
+With consent in the review, a run starts the helper with administrator rights. The risk is that something else runs with those rights, or gives the helper a request.
+
+* The program that is started cannot be replaced while the prompt is open: held open on Windows, a copy in memory on Linux, sealed and then compared, a root-owned copy checked by hash on macOS.
+* On Linux and macOS the helper file is taken as it is beside the application when the start begins. Whoever can write the application's files before that can replace it, as they can replace the application.
+* The request is bound to the start by its hash, so another process cannot substitute one. Any program of the user can start or take over a copy of the application and have it ask with a request of its own, as it can open an administrator prompt for any other program. The prompt is the barrier; what the helper allows stays limited to exact items with system protection on.
+* On Windows another process of the user can only make the start fail by connecting to the pipe first.
+
 ## PIN Model
 
-The PIN is an application authorization mechanism and an input to persisted-target protection.
+The PIN is an application authorization mechanism and an input to persisted-target protection. It is optional; without one, presets are kept in memory only and anyone at the open app can start or stop a deletion.
+
+The PIN does not protect a running deletion against ending the process: the operating system, for example a logout, a shutdown, or Quit from the macOS Dock, can end the app without it. What was interrupted is then handled as after a crash.
+
+The core overwrites its own copies of an entered PIN in memory. The text field of the interface library frees its copy without overwriting it, so a PIN may stay in memory for some time (see A4).
 
 A numeric PIN has lower entropy than a strong random password.
 
 While a PIN change with a saved list is unfinished, `pin.json` holds the hashes of both the previous and the new PIN. Only one of the two is accepted. The previous hash is removed when the change is settled, and overwritten in the same best-effort way as other replaced files.
 
-Rate limiting and lockout help against interactive attempts through KnockKnock, but should not be interpreted as proof against unlimited offline guessing by an attacker who can copy local application data.
+The waits after wrong PINs help against interactive attempts through KnockKnock; setting the computer's clock forward ends one early. They should not be interpreted as proof against unlimited offline guessing by an attacker who can copy local application data.
 
 Users with a high-risk threat model should also rely on operating-system account security and full-disk encryption.
 
@@ -279,7 +293,7 @@ It does **not** encrypt the contents of the target files.
 
 The target files remain wherever the user originally stored them.
 
-KnockKnock overwrites the previous saved copy when the list changes; earlier copies may remain (see [LIMITATIONS.md](LIMITATIONS.md#encrypted-target-list)). An empty list removes the saved-list file. Removing the saved list does not remove the PIN or settings. Failed and not-started targets stay in the list.
+KnockKnock overwrites the previous saved copy when a preset changes; earlier copies may remain (see [LIMITATIONS.md](LIMITATIONS.md#encrypted-target-list)). Removing the last preset removes the saved-list file. Removing the saved list does not remove the PIN or settings. Failed and not-started targets stay in the list.
 
 ## Cancellation Model
 

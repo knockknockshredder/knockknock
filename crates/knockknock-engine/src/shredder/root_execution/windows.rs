@@ -528,9 +528,13 @@ impl SecureTreeIo for WindowsSecureTreeIo {
         let folder = self.read_only(&dir.as_node())?;
         let handle = folder.as_handle();
         Ok(match streams::overwrite_named_streams(handle, policy) {
-            Ok(streams) => streams
-                .confirm(handle, OverwriteExpectation::InPlace)
-                .reason(),
+            Ok(streams) => {
+                let check = streams.write_check();
+                streams
+                    .confirm(handle, OverwriteExpectation::InPlace)
+                    .reason()
+                    .or_else(|| crate::shredder::unread_from_drive(check))
+            }
             Err(_) => Some(RecoverableReason::StreamOverwriteFailed),
         })
     }

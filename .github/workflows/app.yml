@@ -1,0 +1,223 @@
+# Builds the GPUI application and shows that it opens and draws on every system.
+name: App
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'scripts/app-check/**'
+      - '.github/workflows/app.yml'
+  pull_request:
+    branches: [main]
+    paths:
+      - 'Cargo.toml'
+      - 'Cargo.lock'
+      - 'crates/**'
+      - 'scripts/app-check/**'
+      - '.github/workflows/app.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: app-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  boundaries:
+    runs-on: ubuntu-22.04
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: rustfmt
+
+      - name: Check formatting
+        run: cargo fmt --all --check
+
+      - name: Check that release has no driver and the interface has no engine
+        run: bash scripts/app-check/boundaries.sh
+
+  open:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - system: windows
+            platform: windows-latest
+          - system: macos
+            platform: macos-15
+          # Ubuntu 22.04 is the oldest system the 0.7 AppImage is built on.
+          # X11 runs on 24.04: with 22.04's software Vulkan (Mesa 23.2) the
+          # app's X11 window stays black, while its Wayland window draws.
+          - system: x11
+            platform: ubuntu-24.04
+          - system: wayland
+            platform: ubuntu-22.04
+
+    runs-on: ${{ matrix.platform }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@v5
+
+      - name: Install system packages (Ubuntu)
+        if: runner.os == 'Linux'
+        run: bash scripts/app-check/linux-setup.sh ${{ matrix.system }}
+
+      - name: Setup Rust
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy
+
+      - name: Rust cache
+        uses: swatinem/rust-cache@v2
+        with:
+          key: ${{ matrix.system }}
+
+      - name: Run Clippy
+        run: |
+          cargo clippy -p knockknock --all-targets -- -D warnings
+          cargo clippy -p knockknock --all-targets --features driver -- -D warnings
+
+      - name: Run tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          # Minimum number of passed tests. Update it when tests are added or
+          # removed; do not lower it to hide missing tests.
+          case "${{ matrix.system }}" in
+            windows) minimum=647 ;;
+            macos) minimum=633 ;;
+            x11 | wayland) minimum=635 ;;
+            *) echo "::error::no recorded test count for ${{ matrix.system }}"; exit 1 ;;
+          esac
+          log="$RUNNER_TEMP/app-tests.log"
+          cargo test -p knockknock 2>&1 | tee "$log"
+          count="$(awk '/^test result: ok\./ { total += $4 } END { print total + 0 }' "$log")"
+          echo "App tests: $count (recorded minimum $minimum)"
+          if [ "$count" -lt "$minimum" ]; then
+            echo "::error::App test count $count is lower than recorded minimum $minimum"
+            exit 1
+          fi
+
+      # The runner already has administrator rights, so the call that shows the
+      # prompt on a user's computer starts the helper without one.
+      - name: Start the administrator helper (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p knockknock --lib -- --ignored --exact \
+            core::admin_helper::windows_helper::tests::the_administrator_prompt_starts_the_helper \
+            2>&1 | tee "$RUNNER_TEMP/admin-helper.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/admin-helper.log"
+
+      # The real pkexec, which a rule that exists only on this runner answers.
+      # Ubuntu 22.04 has polkit 0.105, which reads this form of rule.
+      - name: Start the administrator helper through pkexec (Ubuntu)
+        if: matrix.system == 'wayland'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y policykit-1
+          sudo tee /etc/polkit-1/localauthority/50-local.d/knockknock-ci.pkla >/dev/null <<EOF
+          [knockknock ci]
+          Identity=unix-user:$(id -un)
+          Action=org.freedesktop.policykit.exec
+          ResultAny=yes
+          ResultInactive=yes
+          ResultActive=yes
+          EOF
+          sudo systemctl restart polkit
+
+          cargo build -p knockknock-helper
+          tests="$(cargo test -p knockknock --lib --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .profile.test) | .executable')"
+          test -x "$tests"
+          # The app looks for the helper beside its own program.
+          cp target/debug/knockknock-helper "$(dirname "$tests")/"
+
+          folder="$(mktemp -d -p "$HOME")"
+          echo secret >"$folder/file"
+          sudo chown -R root:root "$folder"
+          sudo chmod 755 "$folder"
+          KNOCKKNOCK_PROMPT_FILE="$folder/file" "$tests" --ignored --exact \
+            core::admin_helper::tests::the_prompt_starts_the_helper_which_deletes_a_root_owned_file \
+            2>&1 | tee "$RUNNER_TEMP/pkexec.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/pkexec.log"
+          sudo rm -rf "$folder" /etc/polkit-1/localauthority/50-local.d/knockknock-ci.pkla
+
+      # `driver-in-release` lets the script below drive this build. It exists
+      # only on this command line and the binary is not uploaded.
+      - name: Build release with the driver
+        run: cargo build -p knockknock --release --features driver,gpui-kit/driver-in-release
+
+      - name: Open the app and check it (Windows, Direct3D on WARP)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          Set-DisplayResolution -Width 1920 -Height 1080 -Force
+          python -B scripts/app-check/check.py --system windows --exe target/release/knockknock.exe --out app-check --input
+          exit $LASTEXITCODE
+
+      - name: Open the app and check it (macOS, the runner's Metal device)
+        if: runner.os == 'macOS'
+        run: |
+          swift -e 'import Metal; print("Metal device:", MTLCreateSystemDefaultDevice()?.name ?? "none")'
+          python3 -B scripts/app-check/check.py --system macos --exe target/release/knockknock --out app-check --input
+
+      - name: Open the app and check it (Linux, Mesa lavapipe)
+        if: runner.os == 'Linux'
+        run: |
+          bash scripts/app-check/linux-run.sh ${{ matrix.system }} \
+            python3 -B scripts/app-check/check.py --system ${{ matrix.system }} \
+            --exe target/release/knockknock --out app-check --input
+
+      # Nothing can be shown here, so the app must end by itself and leave the
+      # reason in a file and on the terminal.
+      - name: Start without a display (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          log="${TMPDIR:-/tmp}/knockknock-startup-error.log"
+          rm -f "$log"
+          code=0
+          env -u DISPLAY -u WAYLAND_DISPLAY timeout 30 target/release/knockknock \
+            --demo "$RUNNER_TEMP/no-display" >out.txt 2>&1 || code=$?
+          echo "exit code $code"; cat out.txt "$log"
+          test "$code" -eq 1
+          grep -q "KnockKnock couldn't start" "$log"
+          grep -q "No display was found" "$log"
+          grep -q "No display was found" out.txt
+
+      # Whether files can be overwritten in place depends on the disk, and
+      # GitHub's machines differ.
+      - name: Show the disk under the demo files (Linux)
+        if: ${{ !cancelled() && runner.os == 'Linux' }}
+        run: |
+          findmnt -T . -o TARGET,SOURCE,FSTYPE,OPTIONS
+          lsblk -o NAME,TYPE,FSTYPE,MOUNTPOINTS || lsblk
+          readlink -f "/sys/class/block/$(basename "$(findmnt -nT . -o SOURCE)")"
+          grep . /sys/class/nvme/nvme*/transport || true
+
+      - name: Delete the demo files through the app
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: |
+          case "${{ matrix.system }}" in
+            windows) python -B scripts/app-check/deletion.py --exe target/release/knockknock.exe --out app-check/deletion ;;
+            macos) python3 -B scripts/app-check/deletion.py --exe target/release/knockknock --out app-check/deletion ;;
+            *) bash scripts/app-check/linux-run.sh ${{ matrix.system }} \
+                 python3 -B scripts/app-check/deletion.py --exe target/release/knockknock --out app-check/deletion ;;
+          esac
+
+      - name: Upload screenshots and numbers
+        if: always()
+        uses: actions/upload-artifact@v5
+        with:
+          name: app-${{ matrix.system }}
+          path: app-check/
+          if-no-files-found: error

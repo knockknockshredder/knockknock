@@ -101,6 +101,8 @@ It does not remove:
 
 It also provides much less protection when an attacker already controls an unlocked system and has access to active keys.
 
+On macOS, when deleted data may be recoverable, the report says whether FileVault is on. This covers only the Mac's own drive, and it does not change the result: FileVault protects a lost or stolen Mac that is switched off, not data that someone with the password looks for.
+
 ## Filesystem Journals
 
 Filesystems may record metadata or transactional information outside the contents of the selected file.
@@ -205,6 +207,10 @@ Firefox discovery currently supports conventional default profile roots only. Pa
 * A record left without its content counts as an item.
 * Other places can still hold the names or copies of items that were in the bin, such as thumbnail caches, search indexes and recent lists.
 
+## Clipboard
+
+* Only the current clipboard content is emptied. Clipboard history (such as on Windows), copies synced to other devices, and copies held by other programs are not cleared.
+
 ## Hard Links
 
 Multiple directory entries may refer to the same underlying file data.
@@ -267,7 +273,7 @@ On Windows, only drives on a locally attached bus count as overwritten in place;
 
 On Linux, iSCSI, Fibre Channel, FCoE and USB/IP disks and network block devices that the kernel lists as virtual devices do not count as overwritten in place. InfiniBand SRP disks are not recognized and can be reported as overwritten.
 
-On Linux, NVMe drives that use native multipath appear as virtual devices and are reported as may be recoverable, even when they are local.
+On Linux, NVMe drives that use native multipath appear as virtual devices. They count as overwritten in place only if the kernel lists every path to the drive as PCIe. Network storage that a cloud provider presents as a PCIe drive cannot be told apart.
 
 Media-type detection describes what KnockKnock can determine from the operating system; it is not a hardware attestation.
 
@@ -287,7 +293,7 @@ Checks the final overwrite at deterministic distributed locations; files up to 6
 
 Reads back the complete final logical file range.
 
-A successful write check means that KnockKnock could read back the expected data through the same logical storage interface after the overwrite. It checks the write result, not physical-media erasure. When the system cache cannot be bypassed, a passed check is reported as passed from the system cache, not as read from the drive.
+A successful write check means that KnockKnock could read back the expected data through the same logical storage interface after the overwrite. It checks the write result, not physical-media erasure. It reads from the drive, not from the system's memory. When the system does not allow that, the file is reported as may be recoverable, never as overwritten. The drive's own cache cannot be ruled out: no system says that data has left it.
 
 It does **not** prove that:
 
@@ -342,7 +348,7 @@ PIN protection is an application access and authorization mechanism.
 
 A numeric PIN has limited entropy.
 
-The application's persistent lockout slows repeated interactive attempts through KnockKnock, but an attacker who obtains local application data may have a different offline attack model.
+The application's persistent wait after wrong PINs slows repeated interactive attempts through KnockKnock, but setting the computer's clock forward ends a wait early, and an attacker who obtains local application data may have a different offline attack model.
 
 For stronger device-level protection, use:
 
@@ -352,7 +358,7 @@ For stronger device-level protection, use:
 
 ## Encrypted Target List
 
-KnockKnock encrypts its persisted target list when PIN-backed persistence is active.
+KnockKnock encrypts the saved copy of the presets, called the saved list here, when a PIN is on. Without a PIN nothing is saved, and the presets are gone when the app closes.
 
 This protects target metadata managed by KnockKnock.
 
@@ -360,7 +366,7 @@ It does **not** encrypt the target files themselves.
 
 If a PIN change is interrupted, only one PIN works afterwards: the previous one if the saved list is still the one saved under it, otherwise the new one, including when the list is damaged or missing. While the saved list cannot be read, no PIN is accepted. Do not go back to version 0.6.0 while a change is unfinished: it only knows the new PIN, which may not open the list; unlock once in this version first. A list left unreadable by an interrupted PIN change in version 0.6.0 or earlier cannot be repaired.
 
-The list is saved when it changes, and an empty list removes the saved-list file. Your PIN and settings stay when the saved list is removed. Failed and not-started targets stay in the saved list.
+The list is saved when a preset changes, and removing the last preset removes the saved-list file. Your PIN and settings stay when the saved list is removed. Failed and not-started targets stay in the saved list.
 
 When the list changes, KnockKnock tries to overwrite its previous saved copy. This is best effort:
 
@@ -368,7 +374,9 @@ When the list changes, KnockKnock tries to overwrite its previous saved copy. Th
 * a power cut during a save on FAT32 or exFAT can lose the saved list;
 * a power cut while the stored PIN is replaced on FAT32 or exFAT can damage it, so that no PIN is accepted and only a reset helps;
 * if KnockKnock is interrupted between replacing a non-empty list and overwriting the old copy, the old copy stays in free space;
-* two running copies of the app can disturb each other's saves and startup cleanup.
+* a second copy of the app is refused while the first one runs, but version 0.7.1 and older do not take part in this: one of them running on the same folder can disturb saves and startup cleanup.
+
+Turning the PIN off removes the saved list in the same best-effort way.
 
 The recovery journal holds paths in plain text while deletions are unfinished. Its replaced content is overwritten in the same best-effort way.
 
@@ -381,6 +389,10 @@ Other records are outside its control or not changed by it:
 * on Linux, the GTK file chooser may keep its own recent-files list;
 * on macOS, the file panel may remember the last folder used in the app's preferences;
 * drag and drop, the file manager, and the operating system keep their own records.
+
+## Folder Depth
+
+Folders are followed 50 levels deep. A folder below that is not opened: it stays, with everything in it and the folders above it, and is reported as not deleted.
 
 ## Protect System Files
 
@@ -401,8 +413,9 @@ This directory contains application-managed state such as:
 * PIN-related state;
 * persisted target data;
 * journal state;
-* settings;
-* WebView data.
+* settings.
+
+Version 0.7.1 and older also kept the data of their web interface there, in `webview`. Newer versions remove that folder at the start with ordinary deletion, not overwriting. On macOS the web interface kept its data in the user's `Library` folder; that copy is not removed.
 
 Deleting KnockKnock-managed application data should not be described as "removing all traces."
 
@@ -444,6 +457,19 @@ Elevation does not:
 * bypass every operating-system protection;
 * make an unsupported filesystem safe;
 * guarantee successful deletion.
+
+On Windows, "Retry as administrator" starts the application's own `.exe` again. While KnockKnock runs, other programs cannot replace that file. A program that replaced it before KnockKnock was started is not noticed: the file is not signed, so the Windows prompt cannot name its publisher.
+
+The review's count of items that need administrator rights is an estimate from their permissions at that moment. It can be too low: entries whose permissions this user may not read (for example, much of another user's profile) are not counted. Files in use, protection by other software, and macOS privacy controls are not looked at. Administrator rights may still not be enough for a counted file.
+
+With the checkbox in the review, one administrator prompt lets a helper delete the reviewed files and folders that need these rights. It does not cover links, protected system locations, browser data, or the Recycle Bin / Trash, and it takes at most 100,000 entries in one run. The rest goes through the normal deletion and is listed if it fails.
+
+* An entry that changed since the review is refused by the helper. The normal deletion may still delete what took its place inside a chosen folder, if this user may.
+* Without the helper's answer for a file, the file is reported as not deleted, even if it is gone.
+* A helper that stays silent is not ended by the application, which lacks the rights to; closing the channel only ends the application's waiting.
+* If both the application and then the helper end abnormally during one file, that file can be left under a generated name without a record.
+* Linux: without `pkexec`, without a graphical prompt agent, or with `vm.memfd_noexec=2`, it cannot be started. A security module can also refuse it.
+* macOS: it relies on a function Apple has deprecated and may remove. The copy in `/private/var/run` can stay behind until the next restart of the computer if the application is ended in the middle of the start.
 
 ## Compliance
 

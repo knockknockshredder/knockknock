@@ -1,10 +1,8 @@
-// src-tauri/src/browser/detection.rs
-
 use crate::browser::paths::{find_browser_profiles, get_browser_base_paths, BROWSER_PATHS};
 use crate::browser::types::*;
 use std::path::Path;
 
-/// Map browser name to icon identifier for frontend
+/// Map browser name to icon identifier
 fn browser_icon(name: &str) -> String {
     match name {
         "Chrome" => "GoogleChrome",

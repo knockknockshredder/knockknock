@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/validation.rs
-
 use crate::shredder::errors::ShredError;
 use std::path::{Path, PathBuf};
 

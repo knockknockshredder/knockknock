@@ -1,5 +1,3 @@
-// src-tauri/src/shredder/cancel.rs
-
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 

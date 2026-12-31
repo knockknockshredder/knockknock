@@ -1,4 +1,3 @@
-// src-tauri/src/shredder/engine.rs
 //
 // v2 policy-driven overwrite engine (Phase 1, additive). Since Phase 4 the
 // engine is self-contained: `write_pass` / `fill_pattern_buffer` were moved
@@ -6,8 +5,10 @@
 // reusing `verification::PrngSeed` for the deterministic random streams.
 
 use crate::shredder::errors::ShredError;
-use crate::shredder::traits::ProgressReporter;
-use crate::shredder::types::{DeletionMethod, DeletionPolicy, PatternType, WriteCheckOutcome};
+use crate::shredder::traits::{FileStep, ProgressReporter};
+use crate::shredder::types::{
+    DeletionMethod, DeletionPolicy, PatternType, WriteCheck, WriteCheckOutcome,
+};
 use crate::shredder::verification::{final_write_check, PrngSeed};
 use chacha20::cipher::{StreamCipher, StreamCipherSeek};
 use chacha20::ChaCha20;
@@ -58,9 +59,11 @@ pub(crate) fn write_pass(
         // Fill buffer based on pattern at absolute file position `written`.
         // For Random-with-seed this seeks the cipher to `written` (O(1)) and
         // runs the keystream into the buffer.
-        fill_pattern_buffer(buffer, pattern, &mut cipher, written, path)?;
+        // Only what is written: most files are far smaller than the buffer.
+        let chunk = &mut buffer[..to_write];
+        fill_pattern_buffer(chunk, pattern, &mut cipher, written, path)?;
 
-        file.write_all(&buffer[..to_write])
+        file.write_all(chunk)
             .map_err(|e| ShredError::from_io_error(path.to_path_buf(), e))?;
         written += to_write as u64;
         remaining -= to_write as u64;
@@ -178,7 +181,7 @@ pub(crate) fn pass_plan(method: DeletionMethod) -> Vec<PatternType> {
 /// `on_pass_start(pass, total)` / `on_pass_complete(pass, total)` with
 /// `total = policy.total_passes()`; `on_progress` is pass-local
 /// (`bytes_written_so_far = 0`, `total_bytes = file_size` per pass), so the
-/// frontend can combine pass + pass-local percent without exceeding 100%.
+/// interface can combine pass + pass-local percent without exceeding 100%.
 /// A zero-length file emits NO pass events and returns the vacuous
 /// `Completed` outcome (0 bytes, 0 passes, `NotRun`).
 pub(crate) fn overwrite_file(
@@ -212,7 +215,7 @@ fn empty_overwrite_outcome() -> OverwriteOutcome {
 /// Overwrite core with the seed supplied instead of generated, so tests can
 /// prove the final bytes match the expected stream (spec §34/§35). This is
 /// the parameterized implementation `overwrite_file` is built on — not a
-/// test-only hook: it is `pub(crate)` and never crosses IPC, and the seed it
+/// test-only hook: it is `pub(crate)` and never leaves the crate, and the seed it
 /// takes is always a fresh `PrngSeed` in production. For `Automatic` the
 /// seed is the single random pass's seed; for `LegacyThreePass` it is the
 /// pass-3 (final) seed; the final write check always uses this seed (the
@@ -239,6 +242,7 @@ pub(crate) fn overwrite_file_with_seed(
     let mut final_seed: Option<PrngSeed> = None;
     let plan = pass_plan(policy.method);
 
+    progress.on_step(path, FileStep::Overwrite { size: file_size });
     for (idx, pattern) in plan.iter().enumerate() {
         let pass = (idx as u32) + 1;
         // One seed per random pass; the supplied seed is the last random
@@ -319,6 +323,13 @@ pub(crate) fn overwrite_file_with_seed(
     // Final-state write check against the last pass's stream. Both v2
     // methods end on Random, so the final pattern is the last plan entry.
     let final_pattern = *plan.last().unwrap();
+    if policy.write_check != WriteCheck::Off {
+        let step = FileStep::Check {
+            size: file_size,
+            sample: policy.write_check == WriteCheck::Spot,
+        };
+        progress.on_step(path, step);
+    }
     // After the sync: a read that bypasses the cache sees only what reached the
     // drive. Nothing is written in between.
     let (write_check, issue) = final_write_check(

@@ -14,6 +14,9 @@ mod macos;
 mod linux;
 
 mod delete;
+mod listing;
+
+pub use listing::{item_key, list, EntryName, ListedBin, ListedEntry};
 
 use crate::browser::paths::is_link_metadata;
 use crate::shredder::cancel::CancellationToken;
@@ -21,6 +24,7 @@ use crate::shredder::journal::JournalStore;
 use crate::shredder::policy::Protection;
 use crate::shredder::progress::NoopProgressReporter;
 use crate::shredder::root_execution::types::{BatchRootResult, ExecuteRootsRequest, TargetKind};
+use crate::shredder::root_execution::MAX_DEPTH;
 use crate::shredder::traits::ProgressReporter;
 use crate::shredder::types::DeletionPolicy;
 use serde::{Deserialize, Serialize};
@@ -74,6 +78,8 @@ struct Entry {
     kind: TargetKind,
     /// Logical size of the content.
     size: u64,
+    /// What inside could not be read and is not in `size`.
+    unreadable: u64,
 }
 
 /// A file of the bin itself that holds names of items in it.
@@ -202,20 +208,51 @@ fn kind_of(metadata: &Metadata) -> TargetKind {
     }
 }
 
-/// Logical size of an entry. Links are never followed; a link counts as itself.
-fn logical_size(path: &Path, metadata: &Metadata) -> u64 {
-    if is_link_metadata(metadata) || !metadata.is_dir() {
-        return metadata.len();
+/// Logical size of an entry, and how much inside it could not be read. Links
+/// are never followed; a link counts as itself. A cancel cuts the walk short.
+/// A folder deeper than the engine goes counts as unreadable, not as empty.
+fn logical_size(path: &Path, metadata: &Metadata, cancel: &CancellationToken) -> (u64, u64) {
+    if cancel.is_cancelled() {
+        return (0, 0);
     }
-    let Ok(entries) = std::fs::read_dir(path) else {
-        return 0;
-    };
-    entries.flatten().fold(0, |total, entry| {
-        let path = entry.path();
-        std::fs::symlink_metadata(&path).map_or(total, |metadata| {
-            total.saturating_add(logical_size(&path, &metadata))
-        })
-    })
+    if is_link_metadata(metadata) || !metadata.is_dir() {
+        return (metadata.len(), 0);
+    }
+    // What is gone meanwhile holds nothing.
+    let missed = |error: io::Error| u64::from(error.kind() != io::ErrorKind::NotFound);
+    let (mut bytes, mut unreadable) = (0_u64, 0);
+    // A list instead of recursion: a deep tree must not overflow the stack.
+    let mut folders = vec![(path.to_path_buf(), 0)];
+    while let Some((folder, depth)) = folders.pop() {
+        if depth >= MAX_DEPTH {
+            unreadable += 1;
+            continue;
+        }
+        let entries = match std::fs::read_dir(&folder) {
+            Ok(entries) => entries,
+            Err(error) => {
+                unreadable += missed(error);
+                continue;
+            }
+        };
+        for entry in entries {
+            if cancel.is_cancelled() {
+                return (bytes, unreadable);
+            }
+            let found = entry.and_then(|entry| {
+                let path = entry.path();
+                Ok((std::fs::symlink_metadata(&path)?, path))
+            });
+            match found {
+                Ok((metadata, path)) if !is_link_metadata(&metadata) && metadata.is_dir() => {
+                    folders.push((path, depth + 1));
+                }
+                Ok((metadata, _)) => bytes = bytes.saturating_add(metadata.len()),
+                Err(error) => unreadable += missed(error),
+            }
+        }
+    }
+    (bytes, unreadable)
 }
 
 /// The id of an entry: a later listing finds it again only if it is the same
@@ -250,11 +287,14 @@ fn entry(
     name: &OsStr,
     metadata: &Metadata,
     record: Option<(PathBuf, TargetKind)>,
+    cancel: &CancellationToken,
 ) -> Entry {
     let path = folder.join(name);
+    let (size, unreadable) = logical_size(&path, metadata, cancel);
     Entry {
         id: item_id(scope, name, metadata),
-        size: logical_size(&path, metadata),
+        size,
+        unreadable,
         kind: kind_of(metadata),
         path,
         record,
@@ -262,21 +302,27 @@ fn entry(
 }
 
 /// The bins of the current user on every supported local drive/mount.
-fn bins() -> Result<Vec<Bin>, TrashReason> {
+fn bins(cancel: &CancellationToken) -> Result<Vec<Bin>, TrashReason> {
     #[cfg(windows)]
-    return windows::scan_local_drives();
+    return windows::scan_local_drives(cancel);
     #[cfg(target_os = "macos")]
-    return macos::scan_local_trash();
+    return macos::scan_local_trash(cancel);
     #[cfg(target_os = "linux")]
-    return linux::scan_local_trash();
+    return linux::scan_local_trash(cancel);
     #[cfg(not(any(windows, target_os = "macos", target_os = "linux")))]
-    return Ok(Vec::new());
+    {
+        let _ = cancel;
+        Ok(Vec::new())
+    }
 }
 
 /// List the current user's trash on every supported local drive/mount.
 pub fn scan() -> Result<TrashReport, TrashReason> {
     Ok(TrashReport {
-        bins: bins()?.iter().map(Bin::report).collect(),
+        bins: bins(&CancellationToken::new())?
+            .iter()
+            .map(Bin::report)
+            .collect(),
     })
 }
 
@@ -286,7 +332,7 @@ pub(crate) fn selected_paths(selection: &[BinSelection]) -> Vec<PathBuf> {
     if selection.is_empty() {
         return Vec::new();
     }
-    let bins = bins().unwrap_or_default();
+    let bins = bins(&CancellationToken::new()).unwrap_or_default();
     selection
         .iter()
         .flat_map(|selected| {
@@ -312,7 +358,8 @@ pub fn delete(
     journal: &JournalStore,
 ) -> Result<BatchRootResult, TrashReason> {
     Ok(delete_from(
-        &bins()?,
+        // Not the run's token: a Stop is for the deletion, which reports it.
+        &bins(&CancellationToken::new())?,
         selection,
         policy,
         protection,
@@ -365,6 +412,7 @@ mod tests {
             record: None,
             kind: TargetKind::File,
             size,
+            unreadable: 0,
         }
     }
 
@@ -381,6 +429,25 @@ mod tests {
         let bin = Bin::new("B".to_string(), Err(TrashReason::PermissionDenied)).report();
         assert_eq!(bin.error, Some(TrashReason::PermissionDenied));
         assert!(bin.items.is_empty());
+    }
+
+    #[test]
+    fn what_lies_deeper_than_the_engine_goes_is_unreadable_not_empty() {
+        let bin = tempfile::tempdir().unwrap();
+        let mut folder = bin.path().join("item");
+        std::fs::create_dir(&folder).unwrap();
+        for _ in 0..MAX_DEPTH {
+            std::fs::write(folder.join("f"), [0; 1]).unwrap();
+            folder.push("d");
+            std::fs::create_dir(&folder).unwrap();
+        }
+        std::fs::write(folder.join("too-deep"), [0; 100]).unwrap();
+        let item = bin.path().join("item");
+        let metadata = std::fs::symlink_metadata(&item).unwrap();
+
+        let found = logical_size(&item, &metadata, &CancellationToken::new());
+
+        assert_eq!(found, (MAX_DEPTH as u64, 1));
     }
 
     #[test]

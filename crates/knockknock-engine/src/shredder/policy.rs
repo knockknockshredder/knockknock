@@ -6,9 +6,10 @@
 //! handle and, on Linux, by where that path lies inside its filesystem.
 
 use crate::shredder::errors::ShredError;
+use crate::shredder::root_execution::{DirHandle, SecureTreeIo};
 use crate::shredder::types::FailureReason;
 use std::collections::HashMap;
-use std::ffi::OsString;
+use std::ffi::{OsStr, OsString};
 use std::io;
 use std::path::{Component, Path, PathBuf};
 
@@ -74,6 +75,10 @@ pub struct ProtectedLocations {
     pub app: Vec<PathBuf>,
     /// Folders for every account inside a protected users folder.
     pub shared: Vec<PathBuf>,
+    /// Folders that stay, with every folder above them, while their contents
+    /// are open to whatever the other rules allow. Unlike `home` they exempt
+    /// nothing, so they can come from someone else.
+    pub(crate) kept: Vec<PathBuf>,
     pub(crate) identities: HashMap<Identity, Marks>,
     /// The mount table; empty where paths are not views into a filesystem.
     pub(crate) mounts: Vec<Mount>,
@@ -216,7 +221,12 @@ impl ProtectedLocations {
         {
             return Some(Rule::MountRoot);
         }
-        if self.home.iter().any(|home| within(home, path, fold)) {
+        if self
+            .home
+            .iter()
+            .chain(&self.kept)
+            .any(|home| within(home, path, fold))
+        {
             return Some(Rule::Home);
         }
         // As in `Place::inside`, for text.
@@ -325,6 +335,11 @@ impl ProtectedLocations {
         for path in &self.app {
             mark(path, |marks| marks.app = true)?;
         }
+        for path in &self.kept {
+            for kept in path.ancestors() {
+                mark(kept, |marks| marks.above_home = true)?;
+            }
+        }
         for path in &self.shared {
             // Without its identity the folder only stays protected.
             let _ = mark(path, |marks| marks.shared = true);
@@ -390,6 +405,7 @@ impl ProtectedLocations {
         ProtectedLocations {
             system: positions(&self.system),
             app: positions(&self.app),
+            kept: positions(&self.kept),
             home,
             shared: self
                 .shared
@@ -501,9 +517,47 @@ impl ProtectedLocations {
             .map_err(detection_error)
     }
 
+    /// Also protect `homes` and everything above them, and `folders` with
+    /// their contents. Only ever refuses more. Call before the identities are
+    /// recorded.
+    pub(crate) fn with_kept(
+        mut self,
+        homes: &[PathBuf],
+        folders: &[PathBuf],
+    ) -> Result<Self, ShredError> {
+        self.kept
+            .extend(with_resolved(homes.to_vec(), resolve).map_err(detection_error)?);
+        // The app's own program may lie where this process may not enter, as
+        // below the mount of an AppImage: its name still protects it.
+        self.app
+            .extend(with_resolved(folders.to_vec(), resolve_system).map_err(detection_error)?);
+        Ok(self)
+    }
+
     /// The protected locations of this computer.
     pub fn detect() -> Result<Self, ShredError> {
-        let home = account_home().map_err(detection_error)?;
+        Self::detect_for(None, &[], &[])
+    }
+
+    /// The protected locations as the account `user` has them, for a process
+    /// that runs as another one, together with `homes` and `folders` as in
+    /// `with_kept`. Windows has no user numbers and always takes its own.
+    pub(crate) fn detect_for(
+        user: Option<u32>,
+        homes: &[PathBuf],
+        folders: &[PathBuf],
+    ) -> Result<Self, ShredError> {
+        #[cfg(unix)]
+        let home = match user {
+            Some(user) => home_of(user),
+            None => account_home(),
+        };
+        #[cfg(windows)]
+        let home = {
+            let _ = user;
+            account_home()
+        };
+        let home = home.map_err(detection_error)?;
         let mounts = mounts().map_err(detection_error)?;
         let mut locations = Self::from_paths(
             system_paths(&home, &mounts.0).map_err(detection_error)?,
@@ -515,7 +569,7 @@ impl ProtectedLocations {
         if cfg!(target_os = "macos") {
             locations.shared = vec![PathBuf::from("/Users/Shared")];
         }
-        locations.recorded_on(mounts)
+        locations.with_kept(homes, folders)?.recorded_on(mounts)
     }
 
     /// The protected locations from the names the system reports. Each
@@ -651,40 +705,117 @@ pub fn check_target(
     at: &ProtectedLocations,
     protect_system_files: bool,
 ) -> Result<(), FailureReason> {
-    at.check_requested(path, protect_system_files)?;
-    // A filesystem root has no containing directory: it is opened itself, as
-    // deletion does. Otherwise deletion refuses links on the way, while adding
-    // follows them to the folder that really holds the target.
-    let (parent, name) = match (path.parent(), path.file_name()) {
-        (Some(parent), Some(name)) => (resolve(parent).map_err(|_| FailureReason::Io)?, Some(name)),
-        _ => (path.to_path_buf(), None),
-    };
-    let io = crate::shredder::platform_adapter();
-    let reason = |error: ShredError| error.failure_reason();
-    let dir = io.open_dir_for_check(&parent).map_err(reason)?;
-    let ancestors: Vec<Identity> = io
-        .ancestors(&dir)
-        .map_err(reason)?
-        .iter()
-        .map(|identity| (identity.mount_id(), identity.id()))
-        .collect();
-    let place = at.enter(&ancestors)?;
-    let node = match name {
-        Some(name) => io.inspect_root(&dir, name).map_err(reason)?,
-        None => dir.as_node(),
-    };
-    let identity = io.identity(&node).map_err(reason)?;
-    let parent_mount = ancestors.last().map(|&(mount_id, _)| mount_id);
-    let mount_crossing = name.is_none() || parent_mount != Some(identity.mount_id());
-    at.check_root(
-        place,
-        (identity.mount_id(), identity.id()),
-        &io.reported_path(&node).map_err(reason)?,
-        !io.has_stable_ids(&dir).map_err(reason)?,
-        protect_system_files,
-        mount_crossing,
-    )
-    .map(|_| ())
+    TargetCheck::new(at, protect_system_files).check(path)
+}
+
+/// [`check_target`] for many targets in a row. Those of one folder share its
+/// opened handle and what was found on the way to it, so keep one no longer
+/// than the scan or the addition it serves.
+pub struct TargetCheck<'a> {
+    at: &'a ProtectedLocations,
+    protect_system_files: bool,
+    io: std::sync::Arc<dyn SecureTreeIo>,
+    /// The folder of the last target, under the path it was asked for.
+    last: Option<(PathBuf, Folder)>,
+}
+
+/// An opened folder that holds a target.
+struct Folder {
+    dir: DirHandle,
+    place: Place,
+    mount: Option<u64>,
+    fold_case: bool,
+}
+
+impl<'a> TargetCheck<'a> {
+    pub fn new(at: &'a ProtectedLocations, protect_system_files: bool) -> Self {
+        Self {
+            at,
+            protect_system_files,
+            io: crate::shredder::platform_adapter(),
+            last: None,
+        }
+    }
+
+    pub fn check(&mut self, path: &Path) -> Result<(), FailureReason> {
+        self.at.check_requested(path, self.protect_system_files)?;
+        // A filesystem root has no containing directory: it is opened itself,
+        // as deletion does.
+        let (Some(parent), Some(name)) = (path.parent(), path.file_name()) else {
+            let folder = self.open(path)?;
+            let checked = self.node(&folder, None);
+            self.io.close(&folder.dir.as_node());
+            return checked;
+        };
+        let folder = match self.last.take() {
+            Some((known, folder)) if known.as_os_str() == parent.as_os_str() => folder,
+            other => {
+                if let Some((_, folder)) = other {
+                    self.io.close(&folder.dir.as_node());
+                }
+                // Deletion refuses links on the way, while adding follows them
+                // to the folder that really holds the target.
+                self.open(&resolve(parent).map_err(|_| FailureReason::Io)?)?
+            }
+        };
+        let checked = self.node(&folder, Some(name));
+        self.last = Some((parent.to_path_buf(), folder));
+        checked
+    }
+
+    fn open(&self, folder: &Path) -> Result<Folder, FailureReason> {
+        let reason = |error: ShredError| error.failure_reason();
+        let dir = self.io.open_dir_for_check(folder).map_err(reason)?;
+        let opened = self.describe(dir);
+        if opened.is_err() {
+            self.io.close(&dir.as_node());
+        }
+        opened
+    }
+
+    fn describe(&self, dir: DirHandle) -> Result<Folder, FailureReason> {
+        let reason = |error: ShredError| error.failure_reason();
+        let ancestors: Vec<Identity> = self
+            .io
+            .ancestors(&dir)
+            .map_err(reason)?
+            .iter()
+            .map(|identity| (identity.mount_id(), identity.id()))
+            .collect();
+        Ok(Folder {
+            dir,
+            place: self.at.enter(&ancestors)?,
+            mount: ancestors.last().map(|&(mount_id, _)| mount_id),
+            fold_case: !self.io.has_stable_ids(&dir).map_err(reason)?,
+        })
+    }
+
+    /// The target `name` in `folder`, or the opened folder itself.
+    fn node(&self, folder: &Folder, name: Option<&OsStr>) -> Result<(), FailureReason> {
+        let reason = |error: ShredError| error.failure_reason();
+        let node = match name {
+            Some(name) => self.io.inspect_root(&folder.dir, name).map_err(reason)?,
+            None => folder.dir.as_node(),
+        };
+        let checked = (|| {
+            let identity = self.io.identity(&node).map_err(reason)?;
+            let mount_crossing = name.is_none() || folder.mount != Some(identity.mount_id());
+            self.at
+                .check_root(
+                    folder.place,
+                    (identity.mount_id(), identity.id()),
+                    &self.io.reported_path(&node).map_err(reason)?,
+                    folder.fold_case,
+                    self.protect_system_files,
+                    mount_crossing,
+                )
+                .map(|_| ())
+        })();
+        if name.is_some() {
+            self.io.close(&node);
+        }
+        checked
+    }
 }
 
 /// Canonical form of a path; a path that does not exist stays as it is.
@@ -987,6 +1118,12 @@ pub(crate) fn account_home() -> io::Result<PathBuf> {
 /// The home of this account, from the account database rather than `HOME`.
 #[cfg(unix)]
 pub(crate) fn account_home() -> io::Result<PathBuf> {
+    // SAFETY: getuid takes no arguments and cannot fail.
+    home_of(unsafe { libc::getuid() })
+}
+
+#[cfg(unix)]
+fn home_of(user: u32) -> io::Result<PathBuf> {
     use std::ffi::{CStr, OsStr};
     use std::os::unix::ffi::OsStrExt;
 
@@ -999,7 +1136,7 @@ pub(crate) fn account_home() -> io::Result<PathBuf> {
         // are all writable for the duration of the call.
         let status = unsafe {
             libc::getpwuid_r(
-                libc::getuid(),
+                user,
                 record.as_mut_ptr(),
                 buffer.as_mut_ptr().cast(),
                 buffer.len(),
@@ -1692,6 +1829,25 @@ mod tests {
             .collect();
         found.sort();
         assert_eq!(found, [PathBuf::from("mine"), PathBuf::from("other")]);
+    }
+
+    /// An AppImage is mounted where root may not enter, and the app names its
+    /// program there. A closed folder stands in for that mount.
+    #[cfg(unix)]
+    #[test]
+    fn a_folder_the_app_names_that_cannot_be_opened_stays_protected_by_name() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let directory = crate::test_support::tempdir();
+        let closed = directory.path().join("closed");
+        std::fs::create_dir(&closed).expect("create folder");
+        let mode = |mode| std::fs::set_permissions(&closed, std::fs::Permissions::from_mode(mode));
+        mode(0o000).expect("close folder");
+        let named = closed.join("program");
+        let kept = ProtectedLocations::default().with_kept(&[], std::slice::from_ref(&named));
+        mode(0o700).expect("open folder");
+
+        let at = kept.expect("the request is taken");
+        assert_eq!(at.app, [named]);
     }
 
     #[cfg(windows)]
