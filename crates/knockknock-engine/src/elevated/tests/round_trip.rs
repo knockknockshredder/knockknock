@@ -97,6 +97,20 @@ fn files_then_emptied_folders_are_deleted_and_neighbours_stay() {
     assert_eq!(sandbox.records(), 0);
 }
 
+/// The app deletes the folders it may delete itself between the two batches.
+#[test]
+fn a_waiting_helper_keeps_no_folder_open() {
+    let sandbox = Sandbox::new();
+    let folder = sandbox.folder("folder");
+    let file = sandbox.file("folder/file");
+    let mut session = connect(request(vec![item(&file)]));
+    let files = delete_files(&mut session, &sandbox.journal);
+    assert!(files.roots[0].root_removed, "{files:?}");
+    std::fs::rename(&folder, sandbox.path("renamed")).unwrap();
+    std::fs::remove_dir(sandbox.path("renamed")).unwrap();
+    assert!(!sandbox.path("renamed").exists());
+}
+
 #[test]
 fn a_folder_with_something_in_it_is_left_as_it_was() {
     let sandbox = Sandbox::new();

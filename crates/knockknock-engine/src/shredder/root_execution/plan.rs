@@ -283,21 +283,13 @@ impl<'a> ExactRun<'a> {
         path: &Path,
         expected: (u64, u128),
     ) -> RootResultDto {
-        // A held folder handle would keep the folder itself from being removed
-        // on Windows.
-        if request.kind != TargetKind::File {
-            self.0.release_parent();
-        }
         self.0.expected = Some(expected);
         let mut tally = Tally::default();
         let outcome = self.0.root(request, path, &mut tally);
-        tally.finish(request, outcome.root_removed, outcome.on_ssd, None)
-    }
-}
-
-impl Drop for ExactRun<'_> {
-    fn drop(&mut self) {
+        // Someone else may delete the folder next, and an open handle can keep
+        // it there on Windows.
         self.0.release_parent();
+        tally.finish(request, outcome.root_removed, outcome.on_ssd, None)
     }
 }
 
