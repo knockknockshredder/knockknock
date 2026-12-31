@@ -6,7 +6,7 @@ pub(crate) mod unix;
 pub mod windows;
 
 pub(crate) use plan::{
-    execute_roots, ChildName, DirHandle, FileShredRequest, FileShredResult, NodeHandle,
+    execute_roots, ChildName, DirHandle, ExactRun, FileShredRequest, FileShredResult, NodeHandle,
     NodeIdentity, NodeKind, RenamedNode,
 };
 pub use plan::{folded_path_key, MAX_DEPTH};
