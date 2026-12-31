@@ -256,9 +256,11 @@ impl Shredder {
             }
             if let RunEvent::Finished(finished) = event {
                 self.finish_deletion(*finished, window, cx);
-            } else {
-                cx.notify();
+                // Always the last event. The answer comes a moment later, when
+                // a new deletion may be on that it would end by mistake.
+                return false;
             }
+            cx.notify();
         }
         if self.deleting() {
             self.follow_real_run();

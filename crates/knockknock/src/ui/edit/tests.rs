@@ -191,6 +191,7 @@ impl App_ {
 
     /// The counting runs on threads of its own, which the test clock does not
     /// drive.
+    #[track_caller]
     pub(in crate::ui) fn wait(&self, cx: &mut TestAppContext, done: impl Fn(&Shredder) -> bool) {
         let until = Instant::now() + Duration::from_secs(30);
         while !self.read(cx, &done) {

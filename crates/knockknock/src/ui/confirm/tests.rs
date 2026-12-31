@@ -8,7 +8,7 @@ use gpui_kit::{px, size, Bounds, Pixels, TestAppContext};
 
 use super::super::app::Page;
 use super::super::edit::tests::{
-    empty_computer, file, open, open_sized, path_item, preset, session, App_,
+    empty_computer, file, open, open_sized, path_item, preset, running_deletion, session, App_,
 };
 use super::super::modal::Modal;
 use super::super::report::tests::{item_result, reported};
@@ -88,6 +88,7 @@ async fn opened(session: Session, cx: &mut TestAppContext) -> App_ {
 }
 
 /// Clicks the main button and waits for the review.
+#[track_caller]
 fn ask(app: &App_, cx: &mut TestAppContext) {
     app.click(cx, "main-button");
     app.wait(cx, |view| {
@@ -106,6 +107,7 @@ fn on_screen(app: &App_, cx: &mut TestAppContext, id: &'static str) -> bool {
     found
 }
 
+#[track_caller]
 fn wait_for_report(app: &App_, cx: &mut TestAppContext) {
     app.wait(cx, |view| {
         view.deletion
@@ -1225,6 +1227,31 @@ async fn try_again_deletes_what_was_locked(cx: &mut TestAppContext) {
     assert!(neighbour.exists());
     assert!(!on_screen(&app, cx, "try-again"));
     assert_eq!(report_heading(&app, cx), "Deleted");
+}
+
+#[gpui_kit::test]
+async fn the_late_answer_of_a_finished_run_does_not_end_the_next_one(cx: &mut TestAppContext) {
+    let fixture = Fixture::new();
+    let app = opened(fixture.session(), cx).await;
+    let (events, received) = std::sync::mpsc::channel();
+    let (answer, returned) = std::sync::mpsc::channel();
+    app.update(cx, |view, window, cx| {
+        view.deletion = Some(running_deletion(view));
+        view.watch_run(received, returned, window, cx);
+    });
+    let finished = Box::new(reported(vec![item_result()]));
+    events
+        .send(crate::core::run::RunEvent::Finished(finished))
+        .unwrap();
+    wait_for_report(&app, cx);
+
+    app.update(cx, |view, _, _| {
+        view.deletion = Some(running_deletion(view));
+    });
+    let _ = answer.send(Ok(()));
+    cx.executor().advance_clock(super::super::work::POLL * 2);
+    cx.run_until_parked();
+    assert!(app.read(cx, |view| view.deleting()));
 }
 
 #[gpui_kit::test]
