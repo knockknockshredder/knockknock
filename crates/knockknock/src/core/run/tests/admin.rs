@@ -133,6 +133,18 @@ pub(super) struct Held {
     _open: Vec<fs::File>,
     #[cfg(unix)]
     closed: Vec<(PathBuf, fs::Permissions)>,
+    #[cfg(target_os = "macos")]
+    locked: Vec<PathBuf>,
+}
+
+/// Sets or clears the "Locked" flag of a file.
+#[cfg(target_os = "macos")]
+fn lock_file(path: &Path, flag: &str) -> bool {
+    let status = std::process::Command::new("/usr/bin/chflags")
+        .arg(flag)
+        .arg(path)
+        .status();
+    status.is_ok_and(|status| status.success())
 }
 
 /// `chosen` are the items of the run.
@@ -172,6 +184,8 @@ pub(super) fn hold(paths: &[PathBuf], chosen: &[PathBuf]) -> Held {
         // and only when the owner may not write.
         let mut closed: Vec<(PathBuf, fs::Permissions)> = Vec::new();
         let mut modes: Vec<(PathBuf, u32)> = Vec::new();
+        #[cfg(target_os = "macos")]
+        let mut locked: Vec<PathBuf> = Vec::new();
         for path in paths {
             let above = path.parent().unwrap().to_path_buf();
             if !closed.iter().any(|(known, _)| *known == above) {
@@ -181,8 +195,16 @@ pub(super) fn hold(paths: &[PathBuf], chosen: &[PathBuf]) -> Held {
             if !chosen.iter().any(|item| above.starts_with(item)) {
                 modes.push((above, 0o500));
             } else if !path.is_dir() {
-                // Writable, but nothing in it can be reached.
+                // Writable, but nothing in it can be reached. macOS would not
+                // even list the names in such a folder, so there the file
+                // itself is locked.
+                #[cfg(not(target_os = "macos"))]
                 modes.push((above, 0o600));
+                #[cfg(target_os = "macos")]
+                {
+                    assert!(lock_file(path, "uchg"));
+                    locked.push(path.clone());
+                }
             }
             // A folder below a chosen item has to be emptied first, so
             // `before_removal` closes the one above it.
@@ -193,7 +215,11 @@ pub(super) fn hold(paths: &[PathBuf], chosen: &[PathBuf]) -> Held {
         for (folder, mode) in &modes {
             fs::set_permissions(folder, fs::Permissions::from_mode(*mode)).unwrap();
         }
-        Held { closed }
+        Held {
+            closed,
+            #[cfg(target_os = "macos")]
+            locked,
+        }
     }
 }
 
@@ -214,6 +240,10 @@ impl Drop for Held {
             // One that was removed needs nothing back.
             let _ = fs::set_permissions(folder, was.clone());
         }
+        #[cfg(target_os = "macos")]
+        for path in &self.locked {
+            lock_file(path, "nouchg");
+        }
     }
 }
 
@@ -223,9 +253,9 @@ const CONSENT: Consents = Consents {
 };
 
 /// How many files the normal run counts for one that is held below a chosen
-/// folder. On Unix it cannot even be looked at there, so it is listed as an
+/// folder. On Linux it cannot even be looked at there, so it is listed as an
 /// entry that failed, not known to be a file.
-const HELD_FILE: u64 = if cfg!(windows) { 1 } else { 0 };
+const HELD_FILE: u64 = if cfg!(target_os = "linux") { 0 } else { 1 };
 
 impl Fixture {
     fn helper(&self) -> MutexGuard<'_, FakeHelper> {
