@@ -65,6 +65,7 @@ crates/
 ├── knockknock/
 │   └── src/
 │       ├── core/
+│       │   ├── admin_helper/
 │       │   ├── computer/
 │       │   ├── elevation/
 │       │   ├── pin/
@@ -140,6 +141,7 @@ Security-sensitive checks must also exist in `src/core/` and the deletion engine
 
 `src/core/` owns the application rules and is the only place in the `knockknock` crate that may name the deletion engine.
 
+* `admin_helper` - starts the administrator helper and returns the channel to it; no screen uses it yet.
 * `boundary_tests` - checks that nothing outside `core/` names the deletion engine.
 * `browser_data` - finds which browsers a chosen file or folder concerns, so such an item is deleted only while they are closed.
 * `computer` - chooses the computer a session works on (this one, or a stand-in for tests/demo) and provides browsers, review, run, and restart-as-administrator access.
@@ -638,9 +640,9 @@ It does not:
 * change unsupported storage into supported storage;
 * change a deletion result.
 
-### Administrator helper (not started by the application yet)
+### Administrator helper (not used by a run yet)
 
-`knockknock-engine::elevated` is the part of a one-time helper that deletes reviewed items with rights the application does not have. `knockknock-helper` is the same as a small program for Linux and macOS, on standard input and output. The application does not build, ship or start it yet.
+`knockknock-engine::elevated` is the part of a one-time helper that deletes reviewed items with rights the application does not have. `knockknock-helper` is the same as a small program for Linux and macOS, on standard input and output; it first writes one greeting line. `core/admin_helper` can start either one, but no run or screen calls it, and packaging does not ship `knockknock-helper` yet.
 
 * One request per start, bound to it by its SHA-256. Unknown fields and versions, extra data and requests over the size and item limits are refused.
 * A request lists items with the volume and file number found for them. An item that is no longer that one is refused. A folder is never walked: it is removed only if it is empty.
@@ -648,6 +650,14 @@ It does not:
 * The helper writes no journal file. It sends each crash record to the application before the first byte of a file is written; without the acknowledgement the file is not touched. A file in a folder whose path is not text gets no record and is removed under its own name.
 * The application accepts a result only as far as the messages before it show it. An item without an accepted answer is reported as failed, with its content not known.
 * Stop is taken between items. A closed channel lets the current file finish and starts nothing more.
+
+Starting it asks once for administrator rights and runs one program with one checked argument, without a shell:
+
+* **Windows:** the application's own `.exe`, held against replacement, through `runas` with a hidden option, the request hash and a random pipe name. That start is handled before anything else in the program and refused without administrator rights. The application creates the pipe: one instance, this computer only, open to the user, administrators and SYSTEM. It accepts only the process the prompt started; the helper accepts only a pipe served by its own program file. The wait ends if the helper process ends.
+* **Linux:** the helper file beside the application is read into a sealed memory file, and `pkexec` (system folders only, empty environment, no terminal prompt) runs it through `/proc/<application>/fd/<n>`. The channel is its standard input and output.
+* **macOS:** one authorization. Root makes a folder with a random name in `/private/var/run` and copies the bundled helper into it. The copy is started only if it and its folder belong to root, others cannot write them, and its SHA-256 is that of the bundled helper. Copy and folder are removed as soon as it runs or fails to.
+
+A read or write waits as long as the helper takes; there is no timeout. The channel has a closer that ends those waits. It does not end the helper process, which ends when it next finds the channel closed.
 
 ## Tray and Notifications
 

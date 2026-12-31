@@ -460,6 +460,12 @@ Elevation does not:
 
 On Windows, "Retry as administrator" starts the application's own `.exe` again. While KnockKnock runs, other programs cannot replace that file. A program that replaced it before KnockKnock was started is not noticed: the file is not signed, so the Windows prompt cannot name its publisher.
 
+The administrator helper can be started but is not used by a run yet. Where it is started:
+
+* A helper that stays silent is not ended by the application, which lacks the rights to; closing the channel only ends the application's waiting.
+* Linux: without `pkexec`, without a graphical prompt agent, or with `vm.memfd_noexec=2`, it cannot be started. A security module can also refuse it.
+* macOS: it relies on a function Apple has deprecated and may remove. The copy in `/private/var/run` can stay behind until the next restart of the computer if the application is ended in the middle of the start.
+
 ## Compliance
 
 KnockKnock may be one component in an authorized data-retention or disposal process.

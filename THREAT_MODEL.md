@@ -260,6 +260,15 @@ The browser is confirmed closed before each browser file is written, so one that
 
 A drive swapped for another with the same device number and mount path, or a swap while the password prompt is open, may not be detected by the identity check.
 
+## Administrator Helper Start
+
+The application can start the helper with administrator rights; no run does so yet. The risk is that something else runs with those rights, or gives the helper a request.
+
+* The program that is started cannot be replaced while the prompt is open: held open on Windows, a sealed copy in memory on Linux, a root-owned copy checked by hash on macOS.
+* On Linux and macOS the helper file is taken as it is beside the application when the start begins. Whoever can write the application's files before that can replace it, as they can replace the application.
+* The request is bound to the start by its hash, so another process cannot substitute one. A process that already controls the running application can start the helper with its own request, within what the helper allows: exact items, system protection on, and one administrator prompt.
+* On Windows another process of the user can only make the start fail by connecting to the pipe first.
+
 ## PIN Model
 
 The PIN is an application authorization mechanism and an input to persisted-target protection. It is optional; without one, presets are kept in memory only and anyone at the open app can start or stop a deletion.
