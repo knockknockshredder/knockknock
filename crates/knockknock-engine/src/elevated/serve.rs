@@ -110,7 +110,10 @@ where
             return Err(channel.refuse(format!("item {number} cannot be asked for")));
         }
         asked[index] = true;
-        let outcome = delete(&mut run, &request.items[index]);
+        let item = &request.items[index];
+        // `check` saw that it is there.
+        let chosen = Path::new(&request.roots[item.root as usize]);
+        let outcome = delete(&mut run, item, chosen);
         channel.send(&Reply::Done {
             item: number,
             outcome,
@@ -138,7 +141,7 @@ fn accept<R: Read, W: Write>(
     Ok((request, locations))
 }
 
-fn delete(run: &mut ExactRun<'_>, item: &Item) -> Outcome {
+fn delete(run: &mut ExactRun<'_>, item: &Item, chosen: &Path) -> Outcome {
     let path = Path::new(&item.path);
     // The path only names the item; `path` is what is opened.
     let request = ExecuteRootRequest {
@@ -149,7 +152,7 @@ fn delete(run: &mut ExactRun<'_>, item: &Item) -> Outcome {
             Kind::Folder => TargetKind::Directory,
         },
     };
-    let result = run.delete(&request, path, (item.volume, item.id));
+    let result = run.delete(&request, path, chosen, (item.volume, item.id));
     Outcome {
         status: result.status,
         root_removed: result.root_removed,

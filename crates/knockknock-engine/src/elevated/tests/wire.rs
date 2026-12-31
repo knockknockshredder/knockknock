@@ -120,3 +120,19 @@ fn only_a_whole_lower_case_hash_is_taken() {
     // `from_str_radix` alone would take a sign.
     assert_eq!(hash_argument(&"+f".repeat(32)), None);
 }
+
+#[test]
+fn an_item_outside_what_it_names_as_chosen_is_refused() {
+    let request = request(vec![made_up("a", TargetKind::File)]);
+    let elsewhere = made_up("b", TargetKind::File).path;
+    let chosen = [("a", elsewhere.as_path())].into();
+    assert!(matches!(
+        Prepared::within(request, &chosen),
+        Err(RequestError::Outside)
+    ));
+    // As a request the helper receives, built by someone else.
+    assert!(matches!(
+        parse(&altered("\"root\":0", "\"root\":1")),
+        Err(RequestError::Outside)
+    ));
+}
