@@ -23,10 +23,15 @@ fn connect(request: HelperRequest) -> Session {
 }
 
 pub(super) fn connect_prepared(prepared: Prepared) -> Session {
+    connect_for(prepared, None)
+}
+
+/// A helper that was started for `user`, as pkexec tells it.
+pub(super) fn connect_for(prepared: Prepared, user: Option<u32>) -> Session {
     let expected = prepared.digest;
     let (helper_reads, app_writes) = pipe();
     let (app_reads, helper_writes) = pipe();
-    std::thread::spawn(move || serve(helper_reads, helper_writes, &expected, None));
+    std::thread::spawn(move || serve(helper_reads, helper_writes, &expected, user));
     HelperSession::connect(prepared, app_reads, app_writes)
 }
 

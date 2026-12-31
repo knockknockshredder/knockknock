@@ -1,12 +1,14 @@
 //! A real bind mount inside a chosen folder, in a user and mount namespace of
 //! its own, which needs no rights. Skipped where the system allows none.
 
-use super::round_trip::connect_prepared;
+use super::round_trip::connect_for;
 use super::{item, quiet, request, Sandbox};
 use crate::elevated::Prepared;
 use crate::shredder::types::FailureReason;
 use std::process::Command;
 
+/// Holds the user outside the namespace. Inside, this process is root, to whom
+/// that user's home is the home of another account.
 const INSIDE: &str = "KNOCKKNOCK_IN_MOUNT_NAMESPACE";
 
 fn namespace() -> Command {
@@ -17,8 +19,8 @@ fn namespace() -> Command {
 
 #[test]
 fn a_bind_mount_inside_the_chosen_folder_is_not_entered() {
-    if std::env::var_os(INSIDE).is_some() {
-        return delete_behind_a_bind_mount();
+    if let Ok(user) = std::env::var(INSIDE) {
+        return delete_behind_a_bind_mount(user.parse().unwrap());
     }
     if !namespace()
         .arg("true")
@@ -29,18 +31,21 @@ fn a_bind_mount_inside_the_chosen_folder_is_not_entered() {
         return;
     }
     let name = "elevated::tests::mounts::a_bind_mount_inside_the_chosen_folder_is_not_entered";
+    // SAFETY: getuid takes no arguments and cannot fail.
+    let user = unsafe { libc::getuid() };
     let output = namespace()
         .arg(std::env::current_exe().unwrap())
         .args(["--exact", name, "--nocapture"])
-        .env(INSIDE, "1")
+        .env(INSIDE, user.to_string())
         .output()
         .unwrap();
     let said = String::from_utf8_lossy(&output.stdout);
-    assert!(output.status.success(), "{said}");
+    let errors = String::from_utf8_lossy(&output.stderr);
+    assert!(output.status.success(), "{said}{errors}");
     assert!(said.contains("1 passed"), "{said}");
 }
 
-fn delete_behind_a_bind_mount() {
+fn delete_behind_a_bind_mount(user: u32) {
     let sandbox = Sandbox::new();
     sandbox.folder("chosen");
     let bound = sandbox.folder("chosen/bound");
@@ -57,7 +62,7 @@ fn delete_behind_a_bind_mount() {
     let chosen = sandbox.path("chosen");
     let request = request(vec![item(&through)]);
     let chosen = [("kept", chosen.as_path())].into();
-    let mut session = connect_prepared(Prepared::within(request, &chosen).unwrap());
+    let mut session = connect_for(Prepared::within(request, &chosen).unwrap(), Some(user));
     let (progress, cancel) = quiet();
     let files = session.delete_files(&sandbox.journal, &progress, &cancel);
 
