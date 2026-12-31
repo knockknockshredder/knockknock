@@ -51,6 +51,12 @@ fn driver_start() -> (Result<Session, Failure>, Option<ui::self_check::Request>)
 }
 
 pub fn run() {
+    // First of all: as the administrator helper this program opens no window
+    // and touches no setting, data folder or lock.
+    #[cfg(windows)]
+    if let Some(code) = core::admin_helper::run_if_helper(std::env::args_os().skip(1)) {
+        std::process::exit(code);
+    }
     start_error::watch();
     #[cfg(windows)]
     core::elevation::hold_program();

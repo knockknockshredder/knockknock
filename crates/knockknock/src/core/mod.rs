@@ -11,6 +11,7 @@ macro_rules! fault {
     };
 }
 
+pub mod admin_helper;
 #[cfg(test)]
 mod boundary_tests;
 mod browser_data;
