@@ -262,7 +262,7 @@ A drive swapped for another with the same device number and mount path, or a swa
 
 ## Administrator Helper Start
 
-The application can start the helper with administrator rights; no run does so yet. The risk is that something else runs with those rights, or gives the helper a request.
+With consent in the review, a run starts the helper with administrator rights. The risk is that something else runs with those rights, or gives the helper a request.
 
 * The program that is started cannot be replaced while the prompt is open: held open on Windows, a sealed copy in memory on Linux, a root-owned copy checked by hash on macOS.
 * On Linux and macOS the helper file is taken as it is beside the application when the start begins. Whoever can write the application's files before that can replace it, as they can replace the application.

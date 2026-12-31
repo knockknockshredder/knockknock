@@ -462,8 +462,10 @@ On Windows, "Retry as administrator" starts the application's own `.exe` again. 
 
 The review's count of items that need administrator rights is an estimate from their permissions at that moment. It can be too low: entries whose permissions this user may not read (for example, much of another user's profile) are not counted. Files in use, protection by other software, and macOS privacy controls are not looked at. Administrator rights may still not be enough for a counted file.
 
-The administrator helper can be started but is not used by a run yet. Where it is started:
+With the checkbox in the review, one administrator prompt lets a helper delete the reviewed files and folders that need these rights. It does not cover links, protected system locations, browser data, or the Recycle Bin / Trash, and it takes at most 100,000 entries in one run. The rest goes through the normal deletion and is listed if it fails.
 
+* An entry that changed since the review is refused by the helper. The normal deletion may still delete what took its place inside a chosen folder, if this user may.
+* Without the helper's answer for a file, the file is reported as not deleted, even if it is gone.
 * A helper that stays silent is not ended by the application, which lacks the rights to; closing the channel only ends the application's waiting.
 * Linux: without `pkexec`, without a graphical prompt agent, or with `vm.memfd_noexec=2`, it cannot be started. A security module can also refuse it.
 * macOS: it relies on a function Apple has deprecated and may remove. The copy in `/private/var/run` can stay behind until the next restart of the computer if the application is ended in the middle of the start.

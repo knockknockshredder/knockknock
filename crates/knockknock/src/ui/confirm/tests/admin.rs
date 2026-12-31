@@ -85,121 +85,77 @@ async fn nothing_is_said_when_nothing_needs_them(cx: &mut TestAppContext) {
     assert_eq!(admin_line(&app, cx), None);
 }
 
-fn set_covered(app: &App_, cx: &mut TestAppContext, covered: usize, total: usize) {
-    app.update(cx, |view, _, _| {
-        let confirm = view.confirm_mut().unwrap();
-        let crate::ui::confirm::Stage::Ready(shown) = &mut confirm.stage else {
-            panic!("no review");
-        };
-        shown.admin_covered = covered;
-        shown.admin_total = total;
-    });
+fn needing(files: usize) -> Fixture {
+    let fixture = Fixture::new();
+    fixture.computer.set_admin_files(found(&fixture, files));
+    fixture.computer.set_declining_helper();
+    fixture
 }
 
-fn admin_rights_checked(app: &App_, cx: &mut TestAppContext) -> bool {
+fn ticked(app: &App_, cx: &mut TestAppContext) -> bool {
     app.read(cx, |view| view.confirm().unwrap().admin_rights)
 }
 
+fn notes(app: &App_, cx: &mut TestAppContext) -> Vec<String> {
+    app.read(cx, |view| {
+        let report = view.deletion.as_ref().unwrap().report.as_ref().unwrap();
+        report.notes.iter().map(|note| note.to_string()).collect()
+    })
+}
+
+const NOT_GIVEN: &str = "Administrator rights not given";
+
 #[gpui_kit::test]
-async fn admin_rights_checkbox_absent_when_covered_is_zero(cx: &mut TestAppContext) {
+async fn nothing_is_offered_where_no_helper_can_be_started(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     fixture.computer.set_admin_files(found(&fixture, 2));
     let app = opened(fixture.session(), cx).await;
+
     ask(&app, cx);
 
-    assert_eq!(
-        app.read(cx, |view| {
-            let Some(crate::ui::confirm::Stage::Ready(shown)) = view.confirm().map(|c| &c.stage)
-            else {
-                panic!("no review");
-            };
-            shown.admin_covered
-        }),
-        0
-    );
+    assert!(admin_line(&app, cx).is_some());
     assert!(!on_screen(&app, cx, "confirm-admin-rights"));
 }
 
-#[gpui_kit::test]
-async fn admin_rights_checkbox_shows_both_texts(cx: &mut TestAppContext) {
-    let fixture = Fixture::new();
-    fixture.computer.set_admin_files(found(&fixture, 2));
-    let app = opened(fixture.session(), cx).await;
-    ask(&app, cx);
-
-    set_covered(&app, cx, 2, 2);
-    assert!(on_screen(&app, cx, "confirm-admin-rights"));
-
-    assert_eq!(
-        crate::ui::confirm::view::admin_rights_label(2, 2),
-        "Delete them with administrator rights"
-    );
-    assert_eq!(
-        crate::ui::confirm::view::admin_rights_label(1, 2),
-        "Delete 1 of them with administrator rights"
-    );
+#[test]
+fn the_offer_names_how_many_it_covers() {
+    let label = crate::ui::confirm::view::admin_rights_label;
+    assert_eq!(label(1), "Delete 1 item with administrator rights");
+    assert_eq!(label(1234), "Delete 1,234 items with administrator rights");
 }
 
 #[gpui_kit::test]
-async fn admin_rights_checkbox_off_by_default_and_resets_on_new_review(cx: &mut TestAppContext) {
-    let fixture = Fixture::new();
-    fixture.computer.set_admin_files(found(&fixture, 2));
+async fn the_consent_is_never_ticked_by_the_app(cx: &mut TestAppContext) {
+    let fixture = needing(2);
     let app = opened(fixture.session(), cx).await;
     ask(&app, cx);
-    set_covered(&app, cx, 2, 2);
-    assert!(!admin_rights_checked(&app, cx));
+    assert!(!ticked(&app, cx));
 
     app.click(cx, "confirm-admin-rights");
-    assert!(admin_rights_checked(&app, cx));
+    assert!(ticked(&app, cx));
 
     app.click(cx, "confirm-cancel");
     ask(&app, cx);
-    set_covered(&app, cx, 2, 2);
-    assert!(!admin_rights_checked(&app, cx));
+    assert!(!ticked(&app, cx));
 }
 
+/// The stand-in declines, so the report tells whether it was asked at all.
 #[gpui_kit::test]
-async fn admin_rights_tick_reaches_run_as_consent(cx: &mut TestAppContext) {
-    let fixture = Fixture::new();
-    fixture.computer.set_admin_files(found(&fixture, 2));
-    let app = opened(fixture.session(), cx).await;
-    ask(&app, cx);
-    set_covered(&app, cx, 2, 2);
-    app.click(cx, "confirm-admin-rights");
-    assert!(admin_rights_checked(&app, cx));
+async fn only_a_tick_asks_for_administrator_rights(cx: &mut TestAppContext) {
+    for tick in [false, true] {
+        let fixture = needing(2);
+        let app = opened(fixture.session(), cx).await;
+        ask(&app, cx);
+        if tick {
+            app.click(cx, "confirm-admin-rights");
+        }
 
-    // The consent is built from the ticked checkbox at confirm time.
-    app.read(cx, |view| {
-        let confirm = view.confirm().unwrap();
-        let crate::ui::confirm::Stage::Ready(shown) = &confirm.stage else {
-            panic!("no review");
-        };
-        assert!(confirm.admin_rights && shown.admin_covered > 0);
-    });
+        app.click(cx, "confirm-delete");
+        wait_for_report(&app, cx);
 
-    app.click(cx, "confirm-delete");
-    wait_for_report(&app, cx);
-    assert!(fixture.chosen.iter().all(|path| !path.exists()));
-}
-
-#[gpui_kit::test]
-async fn admin_rights_without_tick_does_not_consent(cx: &mut TestAppContext) {
-    let fixture = Fixture::new();
-    fixture.computer.set_admin_files(found(&fixture, 2));
-    let app = opened(fixture.session(), cx).await;
-    ask(&app, cx);
-    set_covered(&app, cx, 2, 2);
-    assert!(!admin_rights_checked(&app, cx));
-
-    app.read(cx, |view| {
-        let confirm = view.confirm().unwrap();
-        let crate::ui::confirm::Stage::Ready(shown) = &confirm.stage else {
-            panic!("no review");
-        };
-        assert!(!(confirm.admin_rights && shown.admin_covered > 0));
-    });
-
-    app.click(cx, "confirm-delete");
-    wait_for_report(&app, cx);
-    assert!(fixture.chosen.iter().all(|path| !path.exists()));
+        assert_eq!(notes(&app, cx).iter().any(|note| note == NOT_GIVEN), tick);
+        // The normal run goes on either way.
+        assert!(fixture.chosen.iter().all(|path| !path.exists()));
+        assert!(fixture.neighbour.exists());
+    }
 }

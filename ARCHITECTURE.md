@@ -629,6 +629,8 @@ KnockKnock normally executes with the current user's permissions.
 
 On Windows, the application can request administrator elevation when an operation fails because of insufficient permissions. It restarts itself with one fixed argument. The program file stays open without write or delete sharing for the whole run, so nothing can take its place before the prompt, and the libraries it is linked with load only from System32.
 
+With consent in the review, a one-time helper deletes the reviewed entries that need administrator rights; see "Administrator rights in a run".
+
 Optional free-space cleanup runs the platform's system trim tool through the operating system's own elevation prompt, one volume at a time. It does not install a resident privileged helper.
 
 Elevation is explicit.

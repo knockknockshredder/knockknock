@@ -80,6 +80,7 @@ This distinction matters:
 - **Hard-link blocking** — targets with multiple hard links are refused.
 - **Log path display** — optional numbered or partially hidden file paths in operation logs.
 - **Real-time progress** — per-file progress and status during deletion.
+- **Administrator rights when needed** — the review says how many items need them; tick the checkbox, and after one system prompt a one-time helper deletes only those.
 - **Administrator retry** — on Windows, items that fail because of permissions can be offered for retry as administrator.
 
 ---

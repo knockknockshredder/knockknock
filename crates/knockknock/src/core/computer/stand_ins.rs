@@ -29,6 +29,9 @@ pub(in crate::core) struct StandIns {
     pub file_vault: Mutex<Option<bool>>,
     /// What needs administrator rights. Nothing unless a test says so.
     pub admin_files: Mutex<AdminFiles>,
+    /// Whether there is a helper to ask for. It declines every time.
+    #[cfg(test)]
+    pub helper: std::sync::atomic::AtomicBool,
 }
 
 impl StandIns {
@@ -44,6 +47,8 @@ impl StandIns {
             prompt: Mutex::default(),
             file_vault: Mutex::default(),
             admin_files: Mutex::default(),
+            #[cfg(test)]
+            helper: Default::default(),
         };
         let profiles = stand_ins.browsers.iter().flat_map(|browser| {
             let paths = browser.profiles.iter().map(|profile| &profile.path);
@@ -125,6 +130,15 @@ impl StandIns {
     pub fn admin_files(&self) -> AdminFiles {
         let found = self.admin_files.lock();
         found.unwrap_or_else(PoisonError::into_inner).clone()
+    }
+
+    /// A folder has no administrator. A stand-in that deleted with other rights
+    /// than the demo's own would show nothing true.
+    pub fn has_helper(&self) -> bool {
+        #[cfg(test)]
+        return self.helper.load(std::sync::atomic::Ordering::SeqCst);
+        #[cfg(not(test))]
+        false
     }
 
     pub fn profiles(&self, browser_id: &str) -> Vec<PathBuf> {

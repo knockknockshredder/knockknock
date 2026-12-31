@@ -113,6 +113,14 @@ impl Computer {
             .unwrap_or_else(std::sync::PoisonError::into_inner)
     }
 
+    /// Let the administrator helper be asked for; the answer is no.
+    #[cfg(test)]
+    pub fn set_declining_helper(&self) {
+        let stand_ins = self.stand_ins.as_ref().expect("a stand-in computer");
+        let helper = &stand_ins.helper;
+        helper.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+
     /// Lets this stand-in computer offer the restart, with a prompt that opens
     /// nothing.
     #[cfg(test)]

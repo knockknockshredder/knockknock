@@ -40,7 +40,7 @@ impl Runner {
             trash(stand_ins),
             Prompts {
                 clean: clean(),
-                helper: helper(),
+                helper: Box::new(Helper(stand_ins.clone())),
             },
         );
         // A record could name files anywhere, so nothing is recovered: it counts
@@ -165,21 +165,21 @@ fn trash(stand_ins: &Arc<StandIns>) -> Trash {
     }
 }
 
-/// A folder has no administrator. A stand-in that deleted with other rights than
-/// the demo's own would show nothing true.
-fn helper() -> Box<dyn Starter> {
-    Box::new(NoHelper)
-}
+/// Opens no prompt and never starts anything.
+struct Helper(Arc<StandIns>);
 
-struct NoHelper;
-
-impl Starter for NoHelper {
+impl Starter for Helper {
     fn availability(&self) -> Result<(), Unavailable> {
-        Err(Unavailable::NoPrompt)
+        if self.0.has_helper() {
+            Ok(())
+        } else {
+            Err(Unavailable::NoPrompt)
+        }
     }
 
     fn start(&self, _argument: &str) -> Result<Channel, NoStart> {
-        Err(NoStart::Unavailable(Unavailable::NoPrompt))
+        self.availability().map_err(NoStart::Unavailable)?;
+        Err(NoStart::Declined)
     }
 }
 

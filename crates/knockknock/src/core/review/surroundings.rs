@@ -80,7 +80,7 @@ impl Surroundings {
     pub fn demo(stand_ins: &std::sync::Arc<StandIns>) -> Self {
         let (trash, listed, profiles) = (stand_ins.clone(), stand_ins.clone(), stand_ins.clone());
         let (engine, data, running) = (stand_ins.clone(), stand_ins.clone(), stand_ins.clone());
-        let admin = stand_ins.clone();
+        let (admin, helper) = (stand_ins.clone(), stand_ins.clone());
         Self {
             trash: Box::new(move || {
                 Ok(TrashReport {
@@ -130,7 +130,7 @@ impl Surroundings {
             running: Box::new(move |browser, _| running.running(browser) == State::Open),
             admin: Box::new(move |_, _, _| Some(admin.admin_files())),
             // A folder has no administrator: there is nothing to start.
-            helper: Box::new(|| false),
+            helper: Box::new(move || helper.has_helper()),
         }
     }
 }

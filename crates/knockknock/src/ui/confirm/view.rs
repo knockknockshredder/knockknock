@@ -319,12 +319,7 @@ impl Shredder {
                     this.child(self.render_lines(confirm, shown, window, cx))
                 })
                 .when(shown.button.is_some() && shown.admin_covered > 0, |this| {
-                    this.child(self.render_admin_rights(
-                        confirm,
-                        shown.admin_covered,
-                        shown.admin_total,
-                        cx,
-                    ))
+                    this.child(self.render_admin_rights(confirm, shown.admin_covered, cx))
                 })
                 .when(
                     shown.button.is_some() && shown.review.free_space_cleanup_offered(),
@@ -412,12 +407,11 @@ impl Shredder {
         &self,
         confirm: &Confirm,
         covered: usize,
-        total: usize,
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         self.render_consent_row(
             "confirm-admin-rights",
-            admin_rights_label(covered, total),
+            admin_rights_label(covered),
             confirm.admin_rights,
             cx,
             |confirm| confirm.admin_rights = !confirm.admin_rights,
@@ -497,15 +491,12 @@ impl Shredder {
     }
 }
 
-pub(super) fn admin_rights_label(covered: usize, total: usize) -> String {
-    if covered < total {
-        format!(
-            "Delete {} of them with administrator rights",
-            format::count(covered as u64)
-        )
-    } else {
-        "Delete them with administrator rights".to_owned()
-    }
+/// It names the number: the count above can hold more, and other lines can
+/// stand between the two.
+pub(super) fn admin_rights_label(covered: usize) -> String {
+    let items = if covered == 1 { "item" } else { "items" };
+    let covered = format::count(covered as u64);
+    format!("Delete {covered} {items} with administrator rights")
 }
 
 /// A button of the dialog, with a focus kept by the dialog.
