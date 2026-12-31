@@ -316,6 +316,8 @@ impl LogBook {
                 self.stopped = true;
                 self.push_text("Stopping".to_owned());
             }
+            // What the interface says about these is not written yet.
+            RunEvent::WaitingForPermission | RunEvent::WithoutAdminRights(_) => {}
             RunEvent::CleaningUp => {
                 self.push_text("Cleaning free space".to_owned());
             }

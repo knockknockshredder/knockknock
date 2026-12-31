@@ -54,7 +54,10 @@ fn a_panic_while_the_results_are_counted_still_finishes_the_run() {
         engine,
         stand_ins(&fixture.browsers, fixture.root.clone()),
         trash::stand_in(&fixture.trash, &fixture.hooks),
-        cleanup::stand_in(&fixture.cleanup),
+        Prompts {
+            clean: cleanup::stand_in(&fixture.cleanup),
+            helper: admin::stand_in(&fixture.helper),
+        },
     );
     fixture.file("a.txt");
     fixture.file("b.txt");

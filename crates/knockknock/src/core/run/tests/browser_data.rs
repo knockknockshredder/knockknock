@@ -281,7 +281,10 @@ fn the_real_check_does_not_stop_over_a_folder_that_is_already_deleted() {
         tapped(&fixture.hooks),
         browsers,
         trash::stand_in(&fixture.trash, &fixture.hooks),
-        cleanup::stand_in(&fixture.cleanup),
+        Prompts {
+            clean: cleanup::stand_in(&fixture.cleanup),
+            helper: admin::stand_in(&fixture.helper),
+        },
     );
     let review = fixture.review();
 

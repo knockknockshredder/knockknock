@@ -17,10 +17,12 @@ pub use knockknock_engine::cleanup::{CleanupStatus, CleanupStepDto};
 use super::RunEvent;
 
 /// What the user agreed to beyond the deletion, in this confirmation. No stored
-/// setting fills it, and it counts only if the review offered it.
+/// setting fills it, and each counts only if the review offered it.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct Consents {
     pub free_space_cleanup: bool,
+    /// Delete what needs administrator rights with them.
+    pub admin_rights: bool,
 }
 
 /// What became of the free-space cleanup of a run.

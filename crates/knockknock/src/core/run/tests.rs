@@ -24,6 +24,7 @@ use crate::core::scan::{Event, Places, Scanner};
 use crate::core::test_dir::temp_dir;
 use crate::core::vault::{Item, PathKind};
 
+mod admin;
 mod after;
 mod browser_data;
 mod browsers;
@@ -51,6 +52,8 @@ struct Hooks {
     before: Mutex<Option<Box<dyn FnMut() + Send>>>,
     /// Called for every step, before the engine takes it.
     step: Mutex<Option<OnStep>>,
+    /// What the engine is kept from while it works: what needs the rights.
+    locked: Mutex<Vec<PathBuf>>,
 }
 
 type OnStep = Box<dyn FnMut(&Path, &str) + Send>;
@@ -186,6 +189,7 @@ fn tapped(hooks: &Arc<Hooks>) -> Engine {
                 inner: progress,
                 hooks: hooks.clone(),
             });
+            let _held = admin::hold(&hooks.locked.lock().unwrap());
             match closed {
                 Some(closed) => execute_roots_while_closed(
                     request, policy, protection, tap, cancel, journal, closed,
@@ -209,6 +213,7 @@ struct Fixture {
     trash: Arc<Mutex<trash::FakeTrash>>,
     cleanup: Arc<Mutex<cleanup::FakeCleanup>>,
     drives: Arc<Drives>,
+    helper: Arc<Mutex<admin::FakeHelper>>,
     id: PresetId,
 }
 
@@ -254,6 +259,7 @@ impl Fixture {
             drives.clone(),
         );
         let hooks = Arc::new(Hooks::default());
+        let helper = Arc::default();
         let runner = Runner::with(
             dir.clone(),
             presets.clone(),
@@ -261,7 +267,10 @@ impl Fixture {
             tapped(&hooks),
             stand_ins(&browsers, root.clone()),
             trash::stand_in(&trash, &hooks),
-            cleanup::stand_in(&cleanup),
+            Prompts {
+                clean: cleanup::stand_in(&cleanup),
+                helper: admin::stand_in(&helper),
+            },
         );
         let (id, _) = presets.create("list").unwrap();
         fs::write(root.join("neighbour.txt"), b"not selected").unwrap();
@@ -277,6 +286,7 @@ impl Fixture {
             trash,
             cleanup,
             drives,
+            helper,
             id,
         }
     }

@@ -14,8 +14,10 @@ use super::browsers::{Browsers, Closed};
 use super::cleanup::Clean;
 use super::trash::Trash;
 use super::{
-    blank, system_engine, CleanupStatus, CleanupStepDto, Engine, FileFailureDto, RootStatus, Runner,
+    blank, system_engine, CleanupStatus, CleanupStepDto, Engine, FileFailureDto, Prompts,
+    RootStatus, Runner,
 };
+use crate::core::admin_helper::{Channel, StartError as NoStart, Starter, Unavailable};
 use crate::core::computer::{Running, StandIns};
 use crate::core::review::Reviews;
 use crate::core::scan::{FailureReason, TrashReason};
@@ -36,7 +38,10 @@ impl Runner {
             engine(stand_ins),
             browsers(stand_ins),
             trash(stand_ins),
-            clean(),
+            Prompts {
+                clean: clean(),
+                helper: helper(),
+            },
         );
         // A record could name files anywhere, so nothing is recovered: it counts
         // as done, with nothing removed.
@@ -157,6 +162,24 @@ fn trash(stand_ins: &Arc<StandIns>) -> Trash {
                 ))
             },
         ),
+    }
+}
+
+/// A folder has no administrator. A stand-in that deleted with other rights than
+/// the demo's own would show nothing true.
+fn helper() -> Box<dyn Starter> {
+    Box::new(NoHelper)
+}
+
+struct NoHelper;
+
+impl Starter for NoHelper {
+    fn availability(&self) -> Result<(), Unavailable> {
+        Err(Unavailable::NoPrompt)
+    }
+
+    fn start(&self, _argument: &str) -> Result<Channel, NoStart> {
+        Err(NoStart::Unavailable(Unavailable::NoPrompt))
     }
 }
 

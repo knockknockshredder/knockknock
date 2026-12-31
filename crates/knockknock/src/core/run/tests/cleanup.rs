@@ -34,6 +34,7 @@ pub(super) fn stand_in(fake: &Arc<Mutex<FakeCleanup>>) -> Clean {
 
 const CONSENT: Consents = Consents {
     free_space_cleanup: true,
+    admin_rights: false,
 };
 
 fn step(volume: &str, status: CleanupStatus) -> CleanupStepDto {

@@ -141,7 +141,7 @@ Security-sensitive checks must also exist in `src/core/` and the deletion engine
 
 `src/core/` owns the application rules and is the only place in the `knockknock` crate that may name the deletion engine.
 
-* `admin_helper` - starts the administrator helper and returns the channel to it; no screen uses it yet.
+* `admin_helper` - starts the administrator helper and returns the channel to it, for a run with consent.
 * `boundary_tests` - checks that nothing outside `core/` names the deletion engine.
 * `browser_data` - finds which browsers a chosen file or folder concerns, so such an item is deleted only while they are closed.
 * `computer` - chooses the computer a session works on (this one, or a stand-in for tests/demo) and provides browsers, review, run, and restart-as-administrator access.
@@ -642,7 +642,9 @@ It does not:
 
 ### What needs administrator rights
 
-While a review is made, `scan/access` looks at every chosen file, everything in chosen folders, and what a browser profile item deletes, off the interface thread and cancelled with the review. The review says how many entries this user may not delete by their permissions but the same user with administrator rights (root on Linux and macOS) could, and lists their paths. The bin and the clipboard are not looked at. The line only informs; it changes nothing about what a run does.
+While a review is made, `scan/access` looks at every chosen file, everything in chosen folders, and what a browser profile item deletes, off the interface thread and cancelled with the review. The review says how many entries this user may not delete by their permissions but the same user with administrator rights (root on Linux and macOS) could, and lists their paths. The bin and the clipboard are not looked at. The line only informs; no screen asks for consent yet.
+
+The count is made for a review (`Reviews::count`). The review keeps, under its id, the entries the helper may be given, each with the identity found then, and `take` hands them over with the run. A newer or discarded review never gets an older list, and the interface passes no path in. Left out, and so to the normal run: entries in protected locations (the data folder too), links, what browser profile items delete, chosen items that hold browser data, and everything when the helper cannot be started.
 
 The rule follows what the engine opens each entry with:
 
@@ -651,9 +653,21 @@ The rule follows what the engine opens each entry with:
 
 Links are not followed and other volumes are not entered. An entry whose permissions cannot be read is not counted, so the number can be too low. Being counted does not mean administrator rights are enough to delete it.
 
-### Administrator helper (not used by a run yet)
+### Administrator rights in a run
 
-`knockknock-engine::elevated` is the part of a one-time helper that deletes reviewed items with rights the application does not have. `knockknock-helper` is the same as a small program for Linux and macOS, on standard input and output; it first writes one greeting line. `core/admin_helper` can start either one, but no run or screen calls it, and packaging does not ship `knockknock-helper` yet.
+The helper is started only with `Consents::admin_rights`, only for a run that passed the PIN and review checks, and only if something of the chosen files and folders without browser data is in the list. Otherwise the run is the one described above. The order, in `run/admin.rs`:
+
+1. The prompt, asked once. Declined or failed, or a helper that takes no request: an event with the reason, then the normal run alone.
+2. The helper deletes the files.
+3. The normal run over the chosen roots, without those the helper removed.
+4. The helper removes the folders that are empty by then.
+5. If it removed one and there was no Stop, the normal run once more over the roots that are still there.
+
+`run/merge.rs` makes one result per chosen root: counts are added, the content status is the worst of all passes, and the failures are those of the last pass that looked. An item without a believed helper answer stays failed, also when it is gone. A Stop while the prompt is open sends the helper nothing.
+
+### Administrator helper
+
+`knockknock-engine::elevated` is the part of a one-time helper that deletes reviewed items with rights the application does not have. `knockknock-helper` is the same as a small program for Linux and macOS, on standard input and output; it first writes one greeting line. `core/admin_helper` starts either one. Packaging does not ship `knockknock-helper` yet, so Linux and macOS builds report no helper.
 
 * One request per start, bound to it by its SHA-256. Unknown fields and versions, extra data and requests over the size and item limits are refused.
 * A request lists items with the volume and file number found for them. An item that is no longer that one is refused. A folder is never walked: it is removed only if it is empty.
@@ -668,7 +682,7 @@ Starting it asks once for administrator rights and runs one program with one che
 * **Linux:** the helper file beside the application is read into a sealed memory file, and `pkexec` (system folders only, empty environment, no terminal prompt) runs it through `/proc/<application>/fd/<n>`. The channel is its standard input and output.
 * **macOS:** one authorization. Root makes a folder with a random name in `/private/var/run` and copies the bundled helper into it. The copy is started only if it and its folder belong to root, others cannot write them, and its SHA-256 is that of the bundled helper. Copy and folder are removed as soon as it runs or fails to.
 
-A read or write waits as long as the helper takes; there is no timeout. The channel has a closer that ends those waits. It does not end the helper process, which ends when it next finds the channel closed.
+A read or write waits as long as the helper takes; there is no timeout, so a Stop during a file takes effect when the file is finished. Closing the channel ends the helper when it next reads.
 
 ## Tray and Notifications
 

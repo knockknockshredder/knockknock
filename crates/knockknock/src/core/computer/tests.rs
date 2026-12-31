@@ -141,6 +141,7 @@ fn a_demo_run_deletes_only_inside_its_folder_and_asks_this_computer_nothing() {
     let (sender, events) = channel();
     let consents = Consents {
         free_space_cleanup: true,
+        admin_rights: false,
     };
     runner
         .start(review.id(), &[id], None, consents, sender)
@@ -221,6 +222,7 @@ fn a_confirmation_starts_nothing_once_the_presets_or_the_settings_differ() {
                 None,
                 Consents {
                     free_space_cleanup: false,
+                    admin_rights: false,
                 },
                 sender,
             )
@@ -251,6 +253,7 @@ fn a_confirmation_of_what_is_still_there_runs() {
     let (sender, events) = channel();
     let consents = Consents {
         free_space_cleanup: false,
+        admin_rights: false,
     };
     runner
         .confirm(review.id(), &[id], None, consents, sender)

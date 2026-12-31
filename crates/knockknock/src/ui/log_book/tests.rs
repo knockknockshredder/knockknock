@@ -671,6 +671,7 @@ fn real_run_paths_match_file_lines() {
             None,
             Consents {
                 free_space_cleanup: false,
+                admin_rights: false,
             },
             tx,
         )

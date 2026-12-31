@@ -756,6 +756,7 @@ fn real_run_paths_match_items() {
             None,
             Consents {
                 free_space_cleanup: false,
+                admin_rights: false,
             },
             tx,
         )

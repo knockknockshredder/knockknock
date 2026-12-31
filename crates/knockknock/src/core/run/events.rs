@@ -18,6 +18,7 @@ pub use knockknock_engine::shredder::root_execution::types::{
 pub use knockknock_engine::shredder::types::{FileOutcome, RecoverableReason, WriteCheckOutcome};
 
 use super::{Cleanup, ListUpdate, Totals};
+pub use crate::core::admin_helper::StartError as NoAdminRights;
 use crate::core::review::{LeftOut, Retry};
 use crate::core::scan::{EntryName, FailureReason};
 
@@ -74,6 +75,12 @@ pub enum RunEvent {
     /// folders only when their whole deletion is over; a browser profile's
     /// follows as soon as that profile is done.
     Item(Box<RootResultDto>),
+    /// An administrator prompt may be open. Nothing is deleted until it is
+    /// answered.
+    WaitingForPermission,
+    /// The helper was not started, or took no request: what needs the rights is
+    /// left to the normal run.
+    WithoutAdminRights(NoAdminRights),
     /// A Stop was accepted.
     Stopping,
     /// The deletion is over and the free-space cleanup begins. An

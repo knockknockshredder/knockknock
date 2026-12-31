@@ -281,6 +281,8 @@ impl RunProgress {
             RunEvent::Stopping => {
                 self.phase = Phase::Stopping;
             }
+            // What the interface says about these is not written yet.
+            RunEvent::WaitingForPermission | RunEvent::WithoutAdminRights(_) => {}
             RunEvent::CleaningUp => {
                 self.phase = Phase::CleaningUp;
             }

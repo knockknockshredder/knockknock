@@ -337,6 +337,7 @@ impl Shredder {
         let id = shown.review.id();
         let consents = Consents {
             free_space_cleanup: confirm.cleanup && shown.review.free_space_cleanup_offered(),
+            admin_rights: false,
         };
         // Of a try-again only these take part.
         let again = confirm.retry.is_some().then(|| {

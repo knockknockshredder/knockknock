@@ -1,8 +1,10 @@
 //! The only way to start a deletion and to stop one.
 //!
+//! - `admin`: files and folders that need administrator rights.
 //! - `browsers`: the browser profiles of a run.
 //! - `cleanup`: the free-space cleanup at the end of a run.
 //! - `events`: what a run tells the interface.
+//! - `merge`: one result for an item that several passes looked at.
 //! - `outcome`: what leaves the presets after a run, and its totals.
 //! - `recovery`: what an earlier start left part way.
 //! - `trash`: the Recycle Bin or Trash of a run.
@@ -16,11 +18,13 @@
 //! free-space cleanup. What is gone leaves the presets right after the files
 //! and folders.
 
+mod admin;
 mod browsers;
 mod cleanup;
 #[cfg(any(test, feature = "driver"))]
 mod demo;
 mod events;
+mod merge;
 mod outcome;
 mod recovery;
 #[cfg(test)]
@@ -54,6 +58,7 @@ use browsers::{Browsers, Guarded};
 use cleanup::{Clean, Removed};
 use trash::Trash;
 
+use super::admin_helper::{self, Starter};
 use super::browser_data;
 use super::data_dir::{NoRun, Restart, RunClaim};
 use super::elevation::RestartError;
@@ -126,6 +131,13 @@ fn system_engine() -> Engine {
     )
 }
 
+/// What of a run can open an administrator prompt: never the real ones in a
+/// test or a demo.
+struct Prompts {
+    clean: Clean,
+    helper: Box<dyn Starter>,
+}
+
 struct Active {
     run: u64,
     /// Kept from every other run of the data folder.
@@ -153,6 +165,7 @@ struct Shared {
     browsers: Browsers,
     trash: Trash,
     clean: Clean,
+    helper: Box<dyn Starter>,
     /// What the one recovery of this app start did.
     recovery: Mutex<Option<Recovered>>,
     state: Mutex<State>,
@@ -184,7 +197,10 @@ impl Runner {
     pub(in crate::core) fn new(dir: DataDir, presets: PresetStore, reviews: Reviews) -> Self {
         let trash = Trash::system();
         let browsers = Browsers::system();
-        let clean = cleanup::system();
+        let prompts = Prompts {
+            clean: cleanup::system(),
+            helper: admin_helper::system(),
+        };
         Self::with(
             dir,
             presets,
@@ -192,7 +208,7 @@ impl Runner {
             system_engine(),
             browsers,
             trash,
-            clean,
+            prompts,
         )
     }
 
@@ -203,7 +219,7 @@ impl Runner {
         engine: Engine,
         browsers: Browsers,
         trash: Trash,
-        clean: Clean,
+        prompts: Prompts,
     ) -> Self {
         Self(Arc::new(Shared {
             pins: PinStore::new(dir.clone()),
@@ -213,7 +229,8 @@ impl Runner {
             engine,
             browsers,
             trash,
-            clean,
+            clean: prompts.clean,
+            helper: prompts.helper,
             recovery: Mutex::default(),
             state: Mutex::default(),
         }))
@@ -408,19 +425,33 @@ impl Runner {
         let mut removed = Removed::default();
         let mut unknown = Vec::new();
         if !plain.is_empty() {
-            let request = ExecuteRootsRequest {
-                roots: plain.clone(),
-            };
             let done = unpanicked(|| {
-                let batch = (self.0.engine)(
-                    request,
-                    run.policy,
-                    &run.protection,
-                    reporter.clone(),
-                    &slot.cancel,
-                    journal,
-                    None,
-                );
+                let normal = |roots, progress| {
+                    (self.0.engine)(
+                        ExecuteRootsRequest { roots },
+                        run.policy,
+                        &run.protection,
+                        progress,
+                        &slot.cancel,
+                        journal,
+                        None,
+                    )
+                };
+                let admin = admin::taken(consents, &run.admin, &plain);
+                let batch = if admin.is_empty() {
+                    normal(plain.clone(), reporter.clone())
+                } else {
+                    admin::Rights {
+                        starter: &*self.0.helper,
+                        run: &run,
+                        data: self.0.dir.path(),
+                        cancel: &slot.cancel,
+                        journal,
+                        progress: reporter.clone(),
+                        events: &events,
+                    }
+                    .delete(admin, &plain, &normal)
+                };
                 report(batch, &events, &mut items, &mut removed);
             });
             if done.is_none() {
