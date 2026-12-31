@@ -96,8 +96,10 @@ impl Shredder {
             .map(|(_, text)| text)
             .collect();
             // A deletion that broke off has no lines, and may have left all.
-            return if parts.is_empty() && !report.alarm {
-                "Nothing left".into()
+            // One of only empty folders or the clipboard overwrote no file.
+            let overwritten = report.files(Group::Overwritten) > 0;
+            return if parts.is_empty() && overwritten && !report.alarm {
+                "All files overwritten".into()
             } else {
                 parts.join(". ")
             };

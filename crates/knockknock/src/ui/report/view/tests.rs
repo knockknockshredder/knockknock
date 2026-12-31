@@ -93,10 +93,29 @@ async fn tabs_and_find_choose_the_lines(cx: &mut TestAppContext) {
 }
 
 #[gpui_kit::test]
-async fn a_deletion_that_broke_off_never_says_nothing_is_left(cx: &mut TestAppContext) {
+async fn a_deletion_that_broke_off_never_says_all_was_overwritten(cx: &mut TestAppContext) {
     let (_dir, app) = shown(Report::broke_off(None), cx).await;
 
-    app.read(cx, |view| assert_ne!(view.hint(), "Nothing left"));
+    app.read(cx, |view| assert_eq!(view.hint(), ""));
+}
+
+#[gpui_kit::test]
+async fn the_map_says_all_files_overwritten_only_when_files_were(cx: &mut TestAppContext) {
+    let all = Report::new(&reported(vec![item_result()]), None);
+    assert!(all.files(Group::Overwritten) > 0);
+    let (_dir, app) = shown(all, cx).await;
+    app.read(cx, |view| assert_eq!(view.hint(), "All files overwritten"));
+
+    // An empty folder is deleted, but nothing in it was overwritten.
+    let mut folder = folder_result();
+    folder.files_overwritten = 0;
+    folder.files_failed = 0;
+    folder.files_may_be_recoverable = 0;
+    folder.files_not_started = 0;
+    folder.bytes_overwritten = 0;
+    folder.failures.clear();
+    let (_dir, app) = shown(Report::new(&reported(vec![folder]), None), cx).await;
+    app.read(cx, |view| assert_eq!(view.hint(), ""));
 }
 
 #[gpui_kit::test]
