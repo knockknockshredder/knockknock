@@ -23,7 +23,6 @@ mod windows_pipe;
 pub(crate) use windows_helper::run_if_helper;
 
 use std::io::{self, Read, Write};
-use std::sync::Arc;
 
 use super::elevation;
 
@@ -60,31 +59,13 @@ impl From<io::Error> for StartError {
     }
 }
 
-/// Ends the reads and writes of a [`Channel`] that wait for a helper which is
-/// alive but says nothing. It does not end that process: dropping the reader and
-/// the writer closes the channel, and the helper ends when it reads again.
-#[derive(Clone)]
-pub struct Closer(Arc<dyn Fn() + Send + Sync>);
-
-impl Closer {
-    pub fn new(close: impl Fn() + Send + Sync + 'static) -> Self {
-        Self(Arc::new(close))
-    }
-
-    pub fn close(&self) {
-        (self.0)();
-    }
-}
-
 /// A running helper. Dropping the reader and the writer closes the channel.
 ///
 /// A read waits as long as the helper takes: overwriting a large file has no
-/// known duration. Stop is only passed on between two items, so whoever stops a
-/// run must call [`Closer::close`] to give up on a helper that stays silent.
+/// known duration, so there is no time limit.
 pub struct Channel {
     pub reader: Box<dyn Read + Send>,
     pub writer: Box<dyn Write + Send>,
-    pub closer: Closer,
 }
 
 /// Where the helper comes from. Tests and the demo put a stand-in here.
@@ -164,18 +145,6 @@ mod tests {
                 "{wrong}"
             );
         }
-    }
-
-    #[test]
-    fn closing_is_passed_on_by_every_copy() {
-        let closed = Arc::new(std::sync::atomic::AtomicUsize::new(0));
-        let count = closed.clone();
-        let closer = Closer::new(move || {
-            count.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        });
-        closer.clone().close();
-        closer.close();
-        assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
 
     /// The real prompt. CI answers it with a rule on a runner that is thrown

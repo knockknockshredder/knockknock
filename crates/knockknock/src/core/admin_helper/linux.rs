@@ -81,7 +81,7 @@ fn start_with(pkexec: Option<&Path>, helper: &[u8], argument: &str) -> Result<Ch
     else {
         return Err(StartError::Failed("a stream is missing".to_owned()));
     };
-    let mut channel = unix_channel::channel(stdout.into(), stdin.into())?;
+    let mut channel = unix_channel::channel(stdout.into(), stdin.into());
     if !unix_channel::greeted(&mut channel) {
         drop(channel);
         let mut said = String::new();

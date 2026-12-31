@@ -1,7 +1,6 @@
 //! The pipe, its checks and the helper over it, without a prompt: the helper
 //! is this test program, started as a normal child process.
 
-use std::io::{Read as _, Write as _};
 use std::os::windows::io::AsHandle as _;
 use std::process::{Child, Command, Stdio};
 
@@ -28,13 +27,13 @@ const HASH: &str = "000000000000000000000000000000000000000000000000000000000000
 const CHILD: &str = "core::admin_helper::windows_helper::tests::helper_child";
 
 /// The arguments that make this test program act as the helper.
-fn child_arguments(role: &str, hash: &str, pipe: &str) -> [String; 4] {
+fn child_arguments(hash: &str, pipe: &str) -> [String; 4] {
     [
         CHILD.to_owned(),
         "--exact".to_owned(),
         "--ignored".to_owned(),
         // A second filter, which matches no test and carries the words.
-        format!("kk:{role}:{hash}:{pipe}"),
+        format!("kk:{hash}:{pipe}"),
     ]
 }
 
@@ -46,14 +45,10 @@ fn helper_child() {
     else {
         return;
     };
-    let [role, hash, pipe] = words.split(':').collect::<Vec<_>>()[..] else {
+    let [hash, pipe] = words.split(':').collect::<Vec<_>>()[..] else {
         panic!("{words}");
     };
-    if role == "silent" {
-        let mut channel = connect(pipe, &own_image().unwrap()).unwrap();
-        // Says nothing, and ends when the app closes the channel.
-        channel.read_to_end(&mut Vec::new()).unwrap();
-    } else if elevation::elevated() == Some(true) {
+    if elevation::elevated() == Some(true) {
         let arguments = [hash.into(), pipe.into()];
         assert_eq!(run(&arguments, elevation::elevated()), SERVED);
     } else {
@@ -62,9 +57,9 @@ fn helper_child() {
     }
 }
 
-fn child(role: &str, hash: &str, pipe: &str) -> Child {
+fn child(hash: &str, pipe: &str) -> Child {
     Command::new(std::env::current_exe().unwrap())
-        .args(child_arguments(role, hash, pipe))
+        .args(child_arguments(hash, pipe))
         .stdout(Stdio::null())
         .spawn()
         .unwrap()
@@ -135,7 +130,7 @@ fn a_child_process_serves_a_request_over_the_pipe() {
     let mut helper = None;
     delete_one_file(|argument| {
         start(argument, |pipe| {
-            let process = child("serve", argument, pipe);
+            let process = child(argument, pipe);
             let started = handle(&process);
             helper = Some(process);
             Ok(started)
@@ -159,7 +154,7 @@ fn the_administrator_prompt_starts_the_helper() {
     delete_one_file(|argument| {
         start(argument, |pipe| {
             let program = std::env::current_exe().unwrap();
-            let parameters = child_arguments("serve", argument, pipe).join(" ");
+            let parameters = child_arguments(argument, pipe).join(" ");
             started(elevation::run_as(
                 &program,
                 &parameters,
@@ -169,29 +164,6 @@ fn the_administrator_prompt_starts_the_helper() {
         })
         .unwrap()
     });
-}
-
-#[test]
-fn closing_ends_the_wait_for_a_helper_that_says_nothing() {
-    let mut helper = None;
-    let mut channel = start(HASH, |pipe| {
-        let process = child("silent", HASH, pipe);
-        let started = handle(&process);
-        helper = Some(process);
-        Ok(started)
-    })
-    .unwrap();
-    let closer = channel.closer.clone();
-    let closing = std::thread::spawn(move || closer.close());
-    let read = channel.reader.read(&mut [0]);
-    assert_eq!(
-        read.unwrap_err().kind(),
-        std::io::ErrorKind::ConnectionAborted
-    );
-    closing.join().unwrap();
-    assert!(channel.writer.write_all(b"request").is_err());
-    drop(channel);
-    assert!(helper.unwrap().wait().unwrap().success());
 }
 
 #[test]

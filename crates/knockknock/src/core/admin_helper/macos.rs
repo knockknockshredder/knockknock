@@ -329,7 +329,7 @@ fn launch(
 ) -> Result<Channel, StartError> {
     let (socket, pid) = authorization.start(copy, &[argument.as_bytes()])?;
     let to_helper = socket.as_fd().try_clone_to_owned()?;
-    let mut channel = unix_channel::channel(socket, to_helper)?;
+    let mut channel = unix_channel::channel(socket, to_helper);
     if let Some(pid) = pid {
         // Collects the helper when it ends, which the app does not wait for.
         std::thread::spawn(move || reap(pid));

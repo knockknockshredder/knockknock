@@ -1,5 +1,6 @@
-//! The app's end of the named pipe: one instance for one process, and waits that
-//! the app or the end of that process can cut short.
+//! The app's end of the named pipe: one instance for one process. The wait for
+//! it to connect ends when that process does; every later one ends with the
+//! pipe.
 
 use std::io::{self, Read, Write};
 use std::os::windows::io::{AsRawHandle as _, FromRawHandle as _, OwnedHandle};
@@ -25,12 +26,12 @@ use windows_sys::Win32::System::Pipes::{
     PIPE_TYPE_BYTE, PIPE_WAIT,
 };
 use windows_sys::Win32::System::Threading::{
-    CreateEventW, GetCurrentProcess, GetProcessId, OpenProcessToken, SetEvent,
-    WaitForMultipleObjects, WaitForSingleObject, INFINITE,
+    CreateEventW, GetCurrentProcess, GetProcessId, OpenProcessToken, WaitForMultipleObjects,
+    WaitForSingleObject, INFINITE,
 };
 use windows_sys::Win32::System::IO::{CancelIoEx, GetOverlappedResult, OVERLAPPED};
 
-use super::{Channel, Closer, StartError};
+use super::{Channel, StartError};
 
 /// Room per direction, so that a report is not held up until the app reads it.
 /// One message of the protocol is far smaller.
@@ -81,10 +82,7 @@ impl Server {
     /// Wait for `helper` to connect. The wait ends when that process does, and
     /// any other process that connects ends the attempt.
     pub(super) fn accept(self, helper: &OwnedHandle) -> Result<Channel, StartError> {
-        let pipe = Arc::new(Pipe {
-            handle: self.0,
-            closed: Arc::new(event()?),
-        });
+        let pipe = Arc::new(Pipe(self.0));
         let operation = event()?;
         let waited = pipe.transfer(&operation, helper.as_raw_handle(), |handle, state| {
             // SAFETY: the handle is an open overlapped pipe, and `state`
@@ -106,7 +104,7 @@ impl Server {
         }
         let mut client = 0;
         // SAFETY: the handle is open and `client` is writable.
-        if unsafe { GetNamedPipeClientProcessId(pipe.handle.as_raw_handle(), &mut client) } == 0 {
+        if unsafe { GetNamedPipeClientProcessId(pipe.0.as_raw_handle(), &mut client) } == 0 {
             return Err(io::Error::last_os_error().into());
         }
         // SAFETY: the process handle is open. It keeps the id from being given
@@ -116,7 +114,6 @@ impl Server {
                 "another process connected to the pipe".to_owned(),
             ));
         }
-        let closed = pipe.closed.clone();
         Ok(Channel {
             reader: Box::new(End {
                 pipe: pipe.clone(),
@@ -125,10 +122,6 @@ impl Server {
             writer: Box::new(End {
                 pipe,
                 operation: event()?,
-            }),
-            closer: Closer::new(move || {
-                // SAFETY: the event is open for as long as this closer holds it.
-                unsafe { SetEvent(closed.as_raw_handle()) };
             }),
         })
     }
@@ -145,25 +138,18 @@ fn event() -> io::Result<OwnedHandle> {
     Ok(unsafe { OwnedHandle::from_raw_handle(event) })
 }
 
-struct Pipe {
-    handle: OwnedHandle,
-    closed: Arc<OwnedHandle>,
-}
+struct Pipe(OwnedHandle);
 
 impl Pipe {
-    /// Run one overlapped operation to its end, or cancel it when the channel is
-    /// closed or `stop` is signalled. Returns the bytes moved.
+    /// Run one overlapped operation to its end, or cancel it when `stop` is
+    /// signalled; a null `stop` never is. Returns the bytes moved.
     fn transfer(
         &self,
         operation: &OwnedHandle,
         stop: HANDLE,
         start: impl FnOnce(HANDLE, *mut OVERLAPPED) -> i32,
     ) -> io::Result<usize> {
-        let handle = self.handle.as_raw_handle();
-        // SAFETY: the event is open; a zero wait only asks.
-        if unsafe { WaitForSingleObject(self.closed.as_raw_handle(), 0) } == WAIT_OBJECT_0 {
-            return Err(io::ErrorKind::ConnectionAborted.into());
-        }
+        let handle = self.0.as_raw_handle();
         // SAFETY: OVERLAPPED is plain data for which all zeroes is valid.
         let mut state: OVERLAPPED = unsafe { std::mem::zeroed() };
         state.hEvent = operation.as_raw_handle();
@@ -175,8 +161,8 @@ impl Pipe {
                 return Err(io::Error::from_raw_os_error(error as i32));
             }
         }
-        let watched = [operation.as_raw_handle(), self.closed.as_raw_handle(), stop];
-        let count = if stop.is_null() { 2 } else { 3 };
+        let watched = [operation.as_raw_handle(), stop];
+        let count = if stop.is_null() { 1 } else { 2 };
         // SAFETY: the first `count` handles are open for the whole wait. Of
         // several that are signalled the first is named, so a result that is
         // there is taken.
