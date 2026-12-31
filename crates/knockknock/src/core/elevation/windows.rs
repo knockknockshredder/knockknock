@@ -48,7 +48,7 @@ pub(super) fn hold(program: &Path) -> io::Result<File> {
 }
 
 /// Whether this process has administrator rights; `None` if that cannot be read.
-pub(super) fn elevated() -> Option<bool> {
+pub(crate) fn elevated() -> Option<bool> {
     token_value::<TOKEN_ELEVATION>(TokenElevation).map(|token| token.TokenIsElevated != 0)
 }
 
@@ -64,56 +64,75 @@ impl System for Windows {
     /// The program is passed as its own string, never as part of a command
     /// line, so no character in its path needs quoting.
     fn run_as_admin(&self, program: &Path, argument: &str) -> Result<(), RestartError> {
-        if !matches!(PROGRAM.get(), Some(Ok(_))) {
+        if !program_held() {
             return Err(RestartError::Failed(
                 "the program file is not protected against replacement".to_owned(),
             ));
         }
-        let verb = wide("runas".as_ref());
-        let file = wide(program.as_os_str());
-        let parameters = wide(argument.as_ref());
-        // Not the current folder of this copy, which can be anywhere. The
-        // program's own folder is searched for its libraries anyway.
-        let directory = wide(program.parent().unwrap_or(program).as_os_str());
-
-        // SAFETY: COM is initialized for this thread as ShellExecuteExW asks,
-        // and released below only if this call initialized it.
-        let com = unsafe {
-            CoInitializeEx(
-                std::ptr::null(),
-                (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
-            )
-        };
-        // SAFETY: SHELLEXECUTEINFOW is plain data for which all zeroes is valid.
-        let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
-        info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
         // NOASYNC: the calling thread may end right after. NO_UI: a failure is
         // reported by the app, not by a system dialog.
-        info.fMask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
-        info.lpVerb = verb.as_ptr();
-        info.lpFile = file.as_ptr();
-        info.lpParameters = parameters.as_ptr();
-        info.lpDirectory = directory.as_ptr();
-        info.nShow = SW_SHOWNORMAL;
-
-        // SAFETY: every string is NUL terminated and outlives the call, and no
-        // process handle is asked for.
-        let answer = unsafe {
-            if ShellExecuteExW(&mut info) != 0 {
-                Ok(())
-            } else {
-                match GetLastError() {
-                    ERROR_CANCELLED => Err(RestartError::Declined),
-                    error => Err(RestartError::Failed(format!("error {error}"))),
-                }
-            }
-        };
-        if com >= 0 {
-            // SAFETY: balances the successful CoInitializeEx above.
-            unsafe { CoUninitialize() };
+        let mask = SEE_MASK_NOASYNC | SEE_MASK_FLAG_NO_UI;
+        match run_as(program, argument, mask, SW_SHOWNORMAL) {
+            Ok(_) => Ok(()),
+            Err(ERROR_CANCELLED) => Err(RestartError::Declined),
+            Err(error) => Err(RestartError::Failed(format!("error {error}"))),
         }
-        answer
     }
+}
+
+/// `program` through the administrator prompt. Returns the process handle, null
+/// unless `mask` asks for it, or the Windows error number if nothing started.
+/// `parameters` is one command line: pass only what needs no quoting.
+pub(crate) fn run_as(
+    program: &Path,
+    parameters: &str,
+    mask: u32,
+    show: i32,
+) -> Result<HANDLE, u32> {
+    let verb = wide("runas".as_ref());
+    let file = wide(program.as_os_str());
+    let parameters = wide(parameters.as_ref());
+    // Not the current folder of this copy, which can be anywhere. The program's
+    // own folder is searched for its libraries anyway.
+    let directory = wide(program.parent().unwrap_or(program).as_os_str());
+
+    // SAFETY: COM is initialized for this thread as ShellExecuteExW asks, and
+    // released below only if this call initialized it.
+    let com = unsafe {
+        CoInitializeEx(
+            std::ptr::null(),
+            (COINIT_APARTMENTTHREADED | COINIT_DISABLE_OLE1DDE) as u32,
+        )
+    };
+    // SAFETY: SHELLEXECUTEINFOW is plain data for which all zeroes is valid.
+    let mut info: SHELLEXECUTEINFOW = unsafe { std::mem::zeroed() };
+    info.cbSize = std::mem::size_of::<SHELLEXECUTEINFOW>() as u32;
+    info.fMask = mask;
+    info.lpVerb = verb.as_ptr();
+    info.lpFile = file.as_ptr();
+    info.lpParameters = parameters.as_ptr();
+    info.lpDirectory = directory.as_ptr();
+    info.nShow = show;
+
+    // SAFETY: every string is NUL terminated and outlives the call. A process
+    // handle that was asked for belongs to the caller.
+    let answer = unsafe {
+        if ShellExecuteExW(&mut info) != 0 {
+            Ok(info.hProcess)
+        } else {
+            Err(GetLastError())
+        }
+    };
+    if com >= 0 {
+        // SAFETY: balances the successful CoInitializeEx above.
+        unsafe { CoUninitialize() };
+    }
+    answer
+}
+
+/// Whether [`hold_program`] holds the program file.
+pub(crate) fn program_held() -> bool {
+    matches!(PROGRAM.get(), Some(Ok(_)))
 }
 
 /// The prompt elevates this same user only from the limited half of an
