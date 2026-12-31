@@ -31,6 +31,7 @@ mod browsers;
 mod cleanup;
 mod elevation;
 mod panics;
+mod passes;
 mod recovery;
 mod shared;
 mod stop;

@@ -38,6 +38,8 @@ pub(super) struct Known {
     pub unanswered: HashSet<PathBuf>,
     /// The files some pass reported as deleted.
     pub deleted: HashMap<PathBuf, FileOutcome>,
+    /// The failures of these paths count as files.
+    pub failed_files: HashSet<PathBuf>,
 }
 
 /// One result for each of `roots`.
@@ -93,9 +95,16 @@ fn one(
         .filter(|result| result.root_removed)
         .map(|result| Path::new(&result.requested_path))
         .collect();
-    // What the last normal pass says.
+    // What the last normal pass says, and what it did not get to.
     let looked_again = second.is_some();
-    let last = second.as_ref().or(first.as_ref());
+    let (carried, carried_files) = match (&first, &second) {
+        (Some(first), Some(second)) => {
+            let (result, files) = carried(first, second, known);
+            (Some(result), files)
+        }
+        _ => (None, 0),
+    };
+    let last = carried.as_ref().or(second.as_ref()).or(first.as_ref());
     let last_status = last.map(|result| result.status);
     let last_not_started = last.map(|result| result.files_not_started);
     let root_removed_by_helper = removed_by_helper.contains(path);
@@ -107,7 +116,11 @@ fn one(
     // A Stop can keep the last pass from looking again. Without it, only the
     // removed item itself shows that nothing keeps its folders any more.
     let settled = looked_again || root_removed;
-    let (failures, files_failed) = failures(last, settled, &helper, &removed_by_helper, known);
+    let Failures {
+        lines,
+        files,
+        added_and_there,
+    } = failures(last, settled, &helper, &removed_by_helper, known);
     let helper_not_started = helper.iter().map(|result| result.files_not_started).sum();
 
     let mut total = blank(
@@ -131,9 +144,14 @@ fn one(
         };
         *count = count.saturating_sub(1);
     }
-    total.files_failed = files_failed;
-    total.files_not_started = last_not_started.unwrap_or(helper_not_started);
-    total.failures = failures;
+    total.files_failed = files;
+    // A stopped pass counts every file it left, also one that had failed
+    // before and is listed as that.
+    total.files_not_started = match last_not_started {
+        Some(left) => left.saturating_sub(carried_files + added_and_there),
+        None => helper_not_started,
+    };
+    total.failures = lines;
     total.root_removed = root_removed;
 
     let recoverable = total.files_may_be_recoverable > 0
@@ -169,14 +187,51 @@ fn one(
     total
 }
 
-/// What is still failed, one line for each path, and how many files that is.
+/// `later` with the failures of `earlier` that it says nothing about, and how
+/// many files those are. A pass that was stopped, or could not open a folder,
+/// did not look at them again: they stay unless the entry is deleted or gone.
+fn carried(earlier: &RootResultDto, later: &RootResultDto, known: &Known) -> (RootResultDto, u64) {
+    let mut result = later.clone();
+    let mut files = 0;
+    if !later.root_removed {
+        let named: HashSet<&str> = later
+            .failures
+            .iter()
+            .map(|failure| failure.path.as_str())
+            .collect();
+        for failure in &earlier.failures {
+            let path = Path::new(&failure.path);
+            if named.contains(failure.path.as_str())
+                || known.deleted.contains_key(path)
+                || gone(path)
+            {
+                continue;
+            }
+            result.failures.push(failure.clone());
+            files += u64::from(known.failed_files.contains(path));
+        }
+    }
+    result.files_failed += files;
+    (result, files)
+}
+
+/// What is still failed.
+struct Failures {
+    /// One for each path.
+    lines: Vec<FileFailureDto>,
+    /// How many files that is.
+    files: u64,
+    /// The files among them that only the helper listed and that are there.
+    added_and_there: u64,
+}
+
 fn failures(
     last: Option<&RootResultDto>,
     settled: bool,
     helper: &[RootResultDto],
     removed_by_helper: &HashSet<&Path>,
     known: &Known,
-) -> (Vec<FileFailureDto>, u64) {
+) -> Failures {
     let last_failures = last.map_or(&[][..], |result| &result.failures);
     let last_removed_root = last.is_some_and(|result| result.root_removed);
     let names = |path: &Path| {
@@ -197,6 +252,7 @@ fn failures(
         .cloned()
         .collect();
     let mut files_failed = last.map_or(0, |result| result.files_failed);
+    let mut added_and_there = 0;
     for result in helper {
         let item = Path::new(&result.requested_path);
         let folder = known.folder_items.contains(item);
@@ -219,10 +275,15 @@ fn failures(
             // it already.
             if !folder && !names(item) {
                 files_failed += 1;
+                added_and_there += u64::from(!gone(item));
             }
         }
     }
-    (failures, files_failed)
+    Failures {
+        lines: failures,
+        files: files_failed,
+        added_and_there,
+    }
 }
 
 fn gone(path: &Path) -> bool {
@@ -265,6 +326,10 @@ impl Held {
 
     pub fn deleted(&self) -> HashMap<PathBuf, FileOutcome> {
         self.files().deleted.clone()
+    }
+
+    pub fn failed(&self) -> HashSet<PathBuf> {
+        self.files().failed.keys().cloned().collect()
     }
 
     /// Report the files that are still failed.

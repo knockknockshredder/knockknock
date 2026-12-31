@@ -169,6 +169,7 @@ impl Rights<'_> {
                 .collect(),
             unanswered,
             deleted: held.deleted(),
+            failed_files: held.failed(),
         };
         let passes = Passes {
             files,
