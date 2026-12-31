@@ -55,12 +55,8 @@ impl Shredder {
         .absolute()
         .size_0()
     }
-    /// The preset whose zone of the map is under the pointer, when there are
-    /// several to tell apart.
+    /// The preset whose zone of the map is under the pointer.
     pub(super) fn hovered_part(&self) -> Option<&Part> {
-        if self.selected.len() < 2 {
-            return None;
-        }
         let mut shown = self.selection.parts.iter().filter(|part| part.mapped > 0);
         shown.nth(self.hovered_panel?)
     }

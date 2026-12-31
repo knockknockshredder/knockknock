@@ -360,7 +360,7 @@ pub fn paint(
             at(panel.x, layout.label_height),
             size(px(panel.width), px(layout.height - layout.label_height)),
         );
-        let line = if look.hovered_panel == Some(panel_index) && layout.label_height > 0. {
+        let line = if look.hovered_panel == Some(panel_index) {
             theme::MUTED
         } else {
             theme::FRAME_LINE

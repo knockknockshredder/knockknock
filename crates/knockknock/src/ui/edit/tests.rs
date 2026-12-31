@@ -770,6 +770,45 @@ async fn the_whole_zone_of_a_preset_on_the_map_means_that_preset(cx: &mut TestAp
 }
 
 #[gpui_kit::test]
+async fn the_zone_of_the_only_preset_means_that_preset(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let one = path_item(&file(dir.path(), "court.txt"), PathKind::File);
+    let session = session(dir.path(), empty_computer(dir.path()));
+    preset(&session, "Sources", vec![one]);
+    let app = open(session, cx).await;
+    app.wait(cx, |view| {
+        view.counting.is_none() && view.selection.files == 1
+    });
+    app.update(cx, |view, _, _| view.hovered_panel = Some(0));
+    app.read(cx, |view| {
+        assert_eq!(view.hovered_part().map(|part| part.preset), Some(0));
+        assert!(
+            view.hint().starts_with("Sources, 1 file"),
+            "{}",
+            view.hint()
+        );
+    });
+}
+
+#[gpui_kit::test]
+async fn a_row_is_lit_only_while_the_pointer_is_on_it(cx: &mut TestAppContext) {
+    let dir = temp_dir();
+    let one = path_item(&file(dir.path(), "a.txt"), PathKind::File);
+    let other = path_item(&file(dir.path(), "b.txt"), PathKind::File);
+    let session = session(dir.path(), empty_computer(dir.path()));
+    preset(&session, "Sources", vec![one, other]);
+    let app = open(session, cx).await;
+    app.wait(cx, |view| view.selection.files == 2);
+
+    app.act(cx, |window, cx| window.hover(("row", 0usize), cx));
+    assert_eq!(app.read(cx, |view| view.hovered), Some(0));
+    app.act(cx, |window, cx| window.hover(("row", 1usize), cx));
+    assert_eq!(app.read(cx, |view| view.hovered), Some(1));
+    app.act(cx, |window, cx| window.hover("find", cx));
+    assert_eq!(app.read(cx, |view| view.hovered), None);
+}
+
+#[gpui_kit::test]
 async fn find_shows_what_is_deep_inside_a_folder(cx: &mut TestAppContext) {
     let dir = temp_dir();
     let folder = dir.path().join("papers");

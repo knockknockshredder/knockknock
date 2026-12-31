@@ -707,6 +707,28 @@ async fn the_delete_button_stays_clear_of_the_main_button_at_1200_by_800(cx: &mu
 }
 
 #[gpui_kit::test]
+async fn a_long_report_summary_stays_clear_of_the_buttons(cx: &mut TestAppContext) {
+    for screen in [(900., 600.), (1200., 800.)] {
+        let fixture = Fixture::new();
+        let app = open_sized(fixture.session(), screen, cx).await;
+        app.wait(cx, |view| view.selection.files == 2);
+        ask(&app, cx);
+        app.click(cx, "confirm-delete");
+        wait_for_report(&app, cx);
+        app.update(cx, |view, _, cx| {
+            let report = view.deletion.as_mut().unwrap().report.as_mut().unwrap();
+            report.sub = "Old file names may stay in disk records. ".repeat(8);
+            cx.notify();
+        });
+        let summary = bounds(&app, cx, "summary");
+        let close = bounds(&app, cx, "close-report");
+        assert!(!summary.intersects(&close), "{summary:?} {close:?}");
+        assert!(summary.right() <= px(screen.0), "{summary:?}");
+        assert!(summary.size.height > px(40.), "wraps: {summary:?}");
+    }
+}
+
+#[gpui_kit::test]
 async fn selection_stays_the_same_object_during_a_real_run(cx: &mut TestAppContext) {
     let fixture = Fixture::new();
     let app = opened(fixture.session(), cx).await;

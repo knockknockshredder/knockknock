@@ -120,7 +120,11 @@ impl Shredder {
                                 .items_center()
                                 .gap(px(8.))
                                 .text_color(theme::MUTED)
-                                .child(sub)
+                                .child(
+                                    // A report says all of it, on more lines
+                                    // if needed, never under the buttons.
+                                    div().id("summary").min_w_0().child(sub).test_support(),
+                                )
                                 .when(counting, |this| this.child(counting_spinner())),
                         )
                     }),

@@ -3,6 +3,7 @@
 use std::collections::HashSet;
 use std::ops::Range;
 
+use gpui_kit::base::TestSupportExt as _;
 use gpui_kit::component::scroll::Scrollbar;
 use gpui_kit::component::Icon;
 use gpui_kit::{
@@ -380,12 +381,20 @@ impl Shredder {
         row_shell(0.)
             .id(("row", i))
             .when(hovered, |this| this.bg(theme::ROW_HOVER))
-            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
-                if *inside && this.hovered != Some(i) && !this.running() {
+            .on_mouse_move(cx.listener(move |this, _, _, cx| {
+                if this.hovered != Some(i) && !this.running() {
                     this.hovered = Some(i);
                     cx.notify();
                 }
             }))
+            .on_hover(cx.listener(move |this, inside: &bool, _, cx| {
+                // The next row may have taken over already.
+                if !inside && this.hovered == Some(i) {
+                    this.hovered = None;
+                    cx.notify();
+                }
+            }))
+            .test_support()
             .child(if expands {
                 let label = format!(
                     "{} what is in {}",
@@ -483,8 +492,13 @@ impl Shredder {
             .min_h_0()
             .role(Role::List)
             .aria_label("Files")
-            .on_scroll(cx.listener(|this, _, _, _| {
+            .on_scroll(cx.listener(|this, _, _, cx| {
                 this.follow_deletion = false;
+                // A row that scrolls out of view cannot say that the pointer
+                // left it.
+                if this.hovered.take().is_some() {
+                    cx.notify();
+                }
             }))
             .child(
                 uniform_list(
