@@ -1,14 +1,18 @@
 //! Deletes the items of one request with the rights it was started with, over
 //! stdin and stdout, and ends. Its only argument is the hash of that request.
-//! Nothing but protocol messages goes to stdout.
+//! Nothing but a greeting and protocol messages goes to stdout.
 
 use std::process::ExitCode;
 
 #[cfg(unix)]
 fn main() -> ExitCode {
+    use std::io::Write as _;
+
     let arguments: Vec<_> = std::env::args_os().skip(1).collect();
     let hash = match arguments.as_slice() {
-        [hash] => hash.to_str().and_then(hash_bytes),
+        [hash] => hash
+            .to_str()
+            .and_then(knockknock_engine::elevated::hash_argument),
         _ => None,
     };
     let Some(expected) = hash else {
@@ -24,12 +28,17 @@ fn main() -> ExitCode {
             return ExitCode::from(2);
         }
     };
-    let served = knockknock_engine::elevated::serve(
-        std::io::stdin(),
-        std::io::stdout(),
-        &expected,
-        Some(user),
-    );
+    // Tells the app that the prompt is over and this program runs.
+    let mut stdout = std::io::stdout();
+    if let Err(error) = stdout
+        .write_all(knockknock_engine::elevated::GREETING)
+        .and_then(|()| stdout.flush())
+    {
+        eprintln!("{error}");
+        return ExitCode::FAILURE;
+    }
+    let served =
+        knockknock_engine::elevated::serve(std::io::stdin(), stdout, &expected, Some(user));
     match served {
         Ok(()) => ExitCode::SUCCESS,
         Err(error) => {
@@ -44,23 +53,6 @@ fn main() -> ExitCode {
 fn main() -> ExitCode {
     eprintln!("knockknock-helper is not used on this system");
     ExitCode::FAILURE
-}
-
-#[cfg(any(unix, test))]
-fn hash_bytes(text: &str) -> Option<[u8; 32]> {
-    let digits = text.as_bytes();
-    if digits.len() != 64
-        || !digits
-            .iter()
-            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
-    {
-        return None;
-    }
-    let mut hash = [0; 32];
-    for (byte, pair) in hash.iter_mut().zip(digits.chunks(2)) {
-        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
-    }
-    Some(hash)
 }
 
 /// Whose home to protect. pkexec runs this program as root and names the user
@@ -79,18 +71,7 @@ fn invoking_user(real: u32, pkexec: Option<std::ffi::OsString>) -> Result<u32, &
 
 #[cfg(test)]
 mod tests {
-    use super::{hash_bytes, invoking_user};
-
-    #[test]
-    fn only_a_whole_lower_case_hash_is_taken() {
-        let text = format!("{}ff", "0".repeat(62));
-        assert_eq!(hash_bytes(&text).unwrap()[31], 0xff);
-        for wrong in ["", "ff", &"0".repeat(65), &"G".repeat(64), &"A".repeat(64)] {
-            assert_eq!(hash_bytes(wrong), None, "{wrong}");
-        }
-        // `from_str_radix` alone would take a sign.
-        assert_eq!(hash_bytes(&"+f".repeat(32)), None);
-    }
+    use super::invoking_user;
 
     #[test]
     fn the_user_pkexec_names_counts_only_for_root() {

@@ -17,7 +17,14 @@ mod tests;
 mod windows;
 
 #[cfg(windows)]
-pub(crate) use windows::hold_program;
+pub(crate) use windows::{elevated, hold_program, program_held, run_as};
+
+/// Whether the administrator prompt would elevate this same user. The restart
+/// and the administrator helper are offered under the same conditions.
+#[cfg(windows)]
+pub(crate) fn same_user_prompt() -> Result<(), Unavailable> {
+    windows::Windows.may_restart()
+}
 
 /// Whether what this app starts could get administrator rights with it. True
 /// also when that cannot be read.

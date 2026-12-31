@@ -14,12 +14,16 @@ mod tests;
 
 pub use client::HelperSession;
 pub use serve::{serve, ServeError};
-pub use wire::{Prepared, RequestError, MAX_ITEMS, MAX_REQUEST_BYTES};
+pub use wire::{hash_argument, Prepared, RequestError, MAX_ITEMS, MAX_REQUEST_BYTES};
 
 use crate::shredder::errors::ShredError;
 use crate::shredder::root_execution::NodeKind;
 use crate::shredder::types::{DeletionPolicy, FailureReason, TargetKind};
 use std::path::{Path, PathBuf};
+
+/// What the helper program writes before anything else, for a starter that has
+/// no other way to know that it runs: a prompt may still be open.
+pub const GREETING: &[u8] = b"knockknock-helper\n";
 
 /// Which item was reviewed, whatever has its name later.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

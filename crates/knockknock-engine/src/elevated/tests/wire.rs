@@ -107,3 +107,16 @@ fn a_frame_that_is_too_long_or_cut_off_is_an_error() {
     assert!(read_frame(&mut &sent[..0], 3).unwrap().is_none());
     assert!(write_frame(&mut Vec::new(), b"abcd", 3).is_err());
 }
+
+#[test]
+fn only_a_whole_lower_case_hash_is_taken() {
+    use crate::elevated::hash_argument;
+
+    let text = format!("{}ff", "0".repeat(62));
+    assert_eq!(hash_argument(&text).unwrap()[31], 0xff);
+    for wrong in ["", "ff", &"0".repeat(65), &"G".repeat(64), &"A".repeat(64)] {
+        assert_eq!(hash_argument(wrong), None, "{wrong}");
+    }
+    // `from_str_radix` alone would take a sign.
+    assert_eq!(hash_argument(&"+f".repeat(32)), None);
+}

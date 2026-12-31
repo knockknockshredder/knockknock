@@ -91,9 +91,9 @@ jobs:
           # Minimum number of passed tests. Update it when tests are added or
           # removed; do not lower it to hide missing tests.
           case "${{ matrix.system }}" in
-            windows) minimum=590 ;;
-            macos) minimum=582 ;;
-            x11 | wayland) minimum=579 ;;
+            windows) minimum=606 ;;
+            macos) minimum=592 ;;
+            x11 | wayland) minimum=592 ;;
             *) echo "::error::no recorded test count for ${{ matrix.system }}"; exit 1 ;;
           esac
           log="$RUNNER_TEMP/app-tests.log"
@@ -104,6 +104,52 @@ jobs:
             echo "::error::App test count $count is lower than recorded minimum $minimum"
             exit 1
           fi
+
+      # The runner already has administrator rights, so the call that shows the
+      # prompt on a user's computer starts the helper without one.
+      - name: Start the administrator helper (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          set -euo pipefail
+          cargo test -p knockknock --lib -- --ignored --exact \
+            core::admin_helper::windows_helper::tests::the_administrator_prompt_starts_the_helper \
+            2>&1 | tee "$RUNNER_TEMP/admin-helper.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/admin-helper.log"
+
+      # The real pkexec, which a rule that exists only on this runner answers.
+      # Ubuntu 22.04 has polkit 0.105, which reads this form of rule.
+      - name: Start the administrator helper through pkexec (Ubuntu)
+        if: matrix.system == 'wayland'
+        run: |
+          set -euo pipefail
+          sudo apt-get install -y policykit-1
+          sudo tee /etc/polkit-1/localauthority/50-local.d/knockknock-ci.pkla >/dev/null <<EOF
+          [knockknock ci]
+          Identity=unix-user:$(id -un)
+          Action=org.freedesktop.policykit.exec
+          ResultAny=yes
+          ResultInactive=yes
+          ResultActive=yes
+          EOF
+          sudo systemctl restart polkit
+
+          cargo build -p knockknock-helper
+          tests="$(cargo test -p knockknock --lib --no-run --message-format=json \
+            | jq -r 'select(.executable != null and .profile.test) | .executable')"
+          test -x "$tests"
+          # The app looks for the helper beside its own program.
+          cp target/debug/knockknock-helper "$(dirname "$tests")/"
+
+          folder="$(mktemp -d -p "$HOME")"
+          echo secret >"$folder/file"
+          sudo chown -R root:root "$folder"
+          sudo chmod 755 "$folder"
+          KNOCKKNOCK_PROMPT_FILE="$folder/file" "$tests" --ignored --exact \
+            core::admin_helper::tests::the_prompt_starts_the_helper_which_deletes_a_root_owned_file \
+            2>&1 | tee "$RUNNER_TEMP/pkexec.log"
+          grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/pkexec.log"
+          sudo rm -rf "$folder" /etc/polkit-1/localauthority/50-local.d/knockknock-ci.pkla
 
       # `driver-in-release` lets the script below drive this build. It exists
       # only on this command line and the binary is not uploaded.

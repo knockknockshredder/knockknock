@@ -249,6 +249,23 @@ pub(super) fn parse(bytes: &[u8]) -> Result<Request, RequestError> {
     Ok(request)
 }
 
+/// The hash in the form [`Prepared::argument`] gives it, and no other.
+pub fn hash_argument(text: &str) -> Option<[u8; 32]> {
+    let digits = text.as_bytes();
+    if digits.len() != 64
+        || !digits
+            .iter()
+            .all(|byte| matches!(byte, b'0'..=b'9' | b'a'..=b'f'))
+    {
+        return None;
+    }
+    let mut hash = [0; 32];
+    for (byte, pair) in hash.iter_mut().zip(digits.chunks(2)) {
+        *byte = u8::from_str_radix(std::str::from_utf8(pair).ok()?, 16).ok()?;
+    }
+    Some(hash)
+}
+
 /// A request as it will be sent, with the hash the helper is started with.
 #[derive(Debug)]
 pub struct Prepared {

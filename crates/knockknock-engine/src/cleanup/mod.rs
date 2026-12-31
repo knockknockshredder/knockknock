@@ -6,6 +6,8 @@
 
 #[cfg(any(target_os = "linux", windows))]
 mod elevation;
+#[cfg(target_os = "linux")]
+pub use elevation::system_tool;
 mod trim;
 
 use crate::shredder::cancel::{get_global_token, CancellationToken};
