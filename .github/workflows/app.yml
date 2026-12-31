@@ -145,8 +145,8 @@ jobs:
           echo secret >"$folder/file"
           sudo chown -R root:root "$folder"
           sudo chmod 755 "$folder"
-          KNOCKKNOCK_PKEXEC_TEST="$folder/file" "$tests" --ignored --exact \
-            core::admin_helper::linux::tests::pkexec_starts_the_helper_which_deletes_a_root_owned_file \
+          KNOCKKNOCK_PROMPT_FILE="$folder/file" "$tests" --ignored --exact \
+            core::admin_helper::tests::the_prompt_starts_the_helper_which_deletes_a_root_owned_file \
             2>&1 | tee "$RUNNER_TEMP/pkexec.log"
           grep -q '^test result: ok\. 1 passed' "$RUNNER_TEMP/pkexec.log"
           sudo rm -rf "$folder" /etc/polkit-1/localauthority/50-local.d/knockknock-ci.pkla

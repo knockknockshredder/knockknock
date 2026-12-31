@@ -146,14 +146,15 @@ fn a_child_process_serves_a_request_over_the_pipe() {
     assert!(helper.unwrap().wait().unwrap().success());
 }
 
-/// The call that would show the prompt, where there is none to show.
+/// The call that shows the prompt. CI runs it where the process already has
+/// administrator rights, so none appears; a person can run it too, and then has
+/// to set `KNOCKKNOCK_PROMPT=1`.
 #[test]
-#[ignore = "only for a runner that already has administrator rights"]
+#[ignore = "opens the administrator prompt"]
 fn the_administrator_prompt_starts_the_helper() {
-    assert_eq!(
-        elevation::elevated(),
-        Some(true),
-        "this would open the administrator prompt"
+    assert!(
+        elevation::elevated() == Some(true) || std::env::var_os("KNOCKKNOCK_PROMPT").is_some(),
+        "this would open the administrator prompt; set KNOCKKNOCK_PROMPT=1 to see it"
     );
     delete_one_file(|argument| {
         start(argument, |pipe| {

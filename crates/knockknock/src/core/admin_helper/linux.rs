@@ -187,46 +187,4 @@ mod tests {
             Err(StartError::Declined)
         ));
     }
-
-    /// The real prompt, so only where a rule answers it: CI, on a runner that
-    /// is thrown away. `KNOCKKNOCK_PKEXEC_TEST` names a root-owned file.
-    #[test]
-    #[ignore = "opens the administrator prompt"]
-    fn pkexec_starts_the_helper_which_deletes_a_root_owned_file() {
-        use knockknock_engine::elevated::{
-            identify, HelperItem, HelperRequest, HelperSession, Prepared,
-        };
-        use knockknock_engine::shredder::cancel::CancellationToken;
-        use knockknock_engine::shredder::journal::JournalStore;
-        use knockknock_engine::shredder::progress::NoopProgressReporter;
-        use knockknock_engine::shredder::types::{DeletionPolicy, RootStatus};
-
-        let file = PathBuf::from(std::env::var_os("KNOCKKNOCK_PKEXEC_TEST").unwrap());
-        let (kind, identity) = identify(&file).unwrap();
-        let prepared = Prepared::new(HelperRequest {
-            policy: DeletionPolicy::default(),
-            items: vec![HelperItem {
-                target_id: "file".into(),
-                path: file.clone(),
-                kind,
-                identity,
-            }],
-            homes: Vec::new(),
-            folders: Vec::new(),
-        })
-        .unwrap();
-        let channel = Linux.start(&prepared.argument()).unwrap();
-        let journal = tempfile::tempdir().unwrap();
-        let mut session = HelperSession::connect(prepared, channel.reader, channel.writer);
-        let result = session.delete_files(
-            &JournalStore::at(journal.path().join("journal.json")),
-            &NoopProgressReporter,
-            &CancellationToken::new(),
-        );
-        assert!(
-            result.roots[0].status <= RootStatus::MayBeRecoverable,
-            "{result:?}"
-        );
-        assert!(!file.exists());
-    }
 }

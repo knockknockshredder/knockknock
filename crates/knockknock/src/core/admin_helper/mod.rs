@@ -177,4 +177,50 @@ mod tests {
         closer.close();
         assert_eq!(closed.load(std::sync::atomic::Ordering::SeqCst), 2);
     }
+
+    /// The real prompt. CI answers it with a rule on a runner that is thrown
+    /// away; a person can run it too. `KNOCKKNOCK_PROMPT_FILE` names a
+    /// root-owned file that is to be deleted, and `knockknock-helper` has to be
+    /// beside the test program.
+    #[cfg(any(target_os = "linux", target_os = "macos"))]
+    #[test]
+    #[ignore = "opens the administrator prompt"]
+    fn the_prompt_starts_the_helper_which_deletes_a_root_owned_file() {
+        use knockknock_engine::elevated::{
+            identify, HelperItem, HelperRequest, HelperSession, Prepared,
+        };
+        use knockknock_engine::shredder::cancel::CancellationToken;
+        use knockknock_engine::shredder::journal::JournalStore;
+        use knockknock_engine::shredder::progress::NoopProgressReporter;
+        use knockknock_engine::shredder::types::{DeletionPolicy, RootStatus};
+
+        let file = std::env::var_os("KNOCKKNOCK_PROMPT_FILE").unwrap();
+        let file = std::path::PathBuf::from(file);
+        let (kind, identity) = identify(&file).unwrap();
+        let prepared = Prepared::new(HelperRequest {
+            policy: DeletionPolicy::default(),
+            items: vec![HelperItem {
+                target_id: "file".into(),
+                path: file.clone(),
+                kind,
+                identity,
+            }],
+            homes: Vec::new(),
+            folders: Vec::new(),
+        })
+        .unwrap();
+        let channel = system().start(&prepared.argument()).unwrap();
+        let journal = tempfile::tempdir().unwrap();
+        let mut session = HelperSession::connect(prepared, channel.reader, channel.writer);
+        let result = session.delete_files(
+            &JournalStore::at(journal.path().join("journal.json")),
+            &NoopProgressReporter,
+            &CancellationToken::new(),
+        );
+        assert!(
+            result.roots[0].status <= RootStatus::MayBeRecoverable,
+            "{result:?}"
+        );
+        assert!(!file.exists());
+    }
 }
