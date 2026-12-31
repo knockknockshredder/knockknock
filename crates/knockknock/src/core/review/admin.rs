@@ -3,6 +3,7 @@
 //! and shows it, and never names what is to be deleted with the rights.
 
 use std::collections::HashMap;
+use std::path::{Path, PathBuf};
 
 use knockknock_engine::elevated::{identify, HelperItem, MAX_ITEMS};
 use knockknock_engine::shredder::policy::{ProtectedLocations, TargetCheck};
@@ -63,9 +64,9 @@ impl Reviews {
     }
 
     /// The entries the helper is given: those of chosen files and folders that
-    /// hold no browser data. Links, what is protected and what cannot be told
-    /// apart from another item are left to the normal run. `None` when
-    /// cancelled.
+    /// hold no browser data. Links, what is protected, what lies behind a mount
+    /// inside a chosen folder and what cannot be told apart from another item
+    /// are left to the normal run. `None` when cancelled.
     fn covered(
         &self,
         included: &[&ReviewItem],
@@ -86,7 +87,10 @@ impl Reviews {
             let Some(entry) = of.get(&found.item) else {
                 continue;
             };
-            if !matches!(entry.item, Item::Path { .. }) || !entry.browser_data.is_empty() {
+            let Item::Path { path: chosen, .. } = &entry.item else {
+                continue;
+            };
+            if !entry.browser_data.is_empty() {
                 continue;
             }
             for path in &found.paths {
@@ -97,7 +101,11 @@ impl Reviews {
                 if covered.len() == MAX_ITEMS {
                     return Some(covered);
                 }
-                if check.check(path).is_err() {
+                // The normal run does not cross it either, and a count that
+                // names it would promise what the helper refuses.
+                if behind_mount(path, Path::new(chosen), &locations.mount_roots)
+                    || check.check(path).is_err()
+                {
                     continue;
                 }
                 if let Ok((kind, identity)) = identify(path) {
@@ -111,5 +119,34 @@ impl Reviews {
             }
         }
         Some(covered)
+    }
+}
+
+/// Whether a mount inside `chosen` lies on the way to `path`, or is `path`.
+fn behind_mount(path: &Path, chosen: &Path, mounts: &[PathBuf]) -> bool {
+    mounts
+        .iter()
+        .any(|mount| mount != chosen && mount.starts_with(chosen) && path.starts_with(mount))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_mount_inside_the_chosen_item_keeps_an_entry_from_the_helper() {
+        let mounts: Vec<PathBuf> = ["disk", "disk/chosen/bound", "disk/chosen-too"]
+            .iter()
+            .map(PathBuf::from)
+            .collect();
+        let behind =
+            |path: &str, chosen: &str| behind_mount(Path::new(path), Path::new(chosen), &mounts);
+        assert!(behind("disk/chosen/bound", "disk/chosen"));
+        assert!(behind("disk/chosen/bound/deep/file", "disk/chosen"));
+        // The chosen item is on the mount, or is one, or the mount is beside it.
+        assert!(!behind("disk/chosen/file", "disk/chosen"));
+        assert!(!behind("disk/chosen/bound/file", "disk/chosen/bound"));
+        assert!(!behind("disk/chosen/bound/file", "disk/chosen/bound/file"));
+        assert!(!behind("disk/chosen/bound-not", "disk/chosen"));
     }
 }

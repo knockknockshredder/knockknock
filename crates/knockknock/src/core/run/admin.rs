@@ -66,14 +66,14 @@ impl Rights<'_> {
         roots: &[ExecuteRootRequest],
         normal: &Normal<'_>,
     ) -> BatchRootResult {
-        match self.connect(items.clone()) {
+        match self.connect(items.clone(), roots) {
             Some(session) => self.in_order(session, &items, roots, normal),
             None => normal(roots.to_vec(), self.progress.clone()),
         }
     }
 
     /// The helper, asked for once. `None` when there is none to ask anything.
-    fn connect(&self, items: Vec<HelperItem>) -> Option<Session> {
+    fn connect(&self, items: Vec<HelperItem>, roots: &[ExecuteRootRequest]) -> Option<Session> {
         let failed = |why| {
             let _ = self.events.send(RunEvent::WithoutAdminRights(why));
         };
@@ -83,7 +83,11 @@ impl Rights<'_> {
             &self.run.protection.locations,
             self.data,
         );
-        let prepared = match Prepared::new(request) {
+        let chosen = roots
+            .iter()
+            .map(|root| (root.target_id.as_str(), Path::new(&root.path)))
+            .collect();
+        let prepared = match Prepared::within(request, &chosen) {
             Ok(prepared) => prepared,
             Err(error) => {
                 failed(StartError::Failed(error.to_string()));
